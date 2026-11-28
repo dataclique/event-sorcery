@@ -203,7 +203,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     );
     drop(original);
 
-    // The first worker went away with an unresolved submission; the replacement must reconcile.
+    // Only the abandoned claim is persisted; the replacement cannot infer whether submit ran.
     let external = Arc::new(ExternalProbe::default());
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let check_at = SystemTime::now() + Duration::from_secs(2);
