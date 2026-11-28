@@ -204,7 +204,11 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     let job_key = job_id.to_string();
     let external = Arc::new(ExternalProbe::default());
     let original = JobRuntime::build(backend.clone()).await.unwrap();
-    let monitor = build_supervised_worker!(original, JobWorkerConfig::default(), Clock::system(), {
+    // The test drops a worker, not its process. Any surviving renewal must
+    // write the same deadline, so it cannot race the replacement's clock.
+    let first_claim_at = SystemTime::now();
+    let clock = Clock::from_fn(move || first_claim_at.into());
+    let monitor = build_supervised_worker!(original, JobWorkerConfig::default(), clock, {
         SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
     });
     // Drop the worker after the fake service accepts the request, before it returns a verdict.
