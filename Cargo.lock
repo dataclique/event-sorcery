@@ -137,6 +137,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "backon"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
+dependencies = [
+ "fastrand",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -401,7 +410,7 @@ dependencies = [
 [[package]]
 name = "cqrs-es"
 version = "0.5.0"
-source = "git+https://github.com/dataclique/cqrs?rev=cb0020add5dcff06f1ece3816fce9e4319004b87#cb0020add5dcff06f1ece3816fce9e4319004b87"
+source = "git+https://github.com/dataclique/cqrs?rev=c2bdadc483f7b54b1820a9a2a265781fe050c298#c2bdadc483f7b54b1820a9a2a265781fe050c298"
 dependencies = [
  "async-trait",
  "serde",
@@ -614,19 +623,20 @@ dependencies = [
 
 [[package]]
 name = "event-sorcery"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "apalis-core",
  "async-trait",
+ "backon",
  "chrono",
  "cqrs-es",
  "criterion",
+ "event-sorcery-core",
  "futures-util",
  "indexed-query",
  "proptest",
  "serde",
  "serde_json",
- "sqlite-es",
  "sqlx",
  "thiserror",
  "tokio",
@@ -640,8 +650,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "event-sorcery-core"
+version = "0.6.0"
+dependencies = [
+ "cqrs-es",
+ "indexed-query",
+ "sqlx",
+ "thiserror",
+]
+
+[[package]]
 name = "event-sorcery-ffi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cbindgen",
  "ciborium",
@@ -650,6 +670,7 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
  "serde_json",
+ "sqlite-es",
  "sqlx",
  "thiserror",
  "tokio",
@@ -1056,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "indexed-query"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cqrs-es",
  "thiserror",
@@ -1309,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "postgr-es"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "cqrs-es",
@@ -1328,7 +1349,7 @@ dependencies = [
 [[package]]
 name = "postgres-es"
 version = "0.5.0"
-source = "git+https://github.com/dataclique/cqrs?rev=cb0020add5dcff06f1ece3816fce9e4319004b87#cb0020add5dcff06f1ece3816fce9e4319004b87"
+source = "git+https://github.com/dataclique/cqrs?rev=c2bdadc483f7b54b1820a9a2a265781fe050c298#c2bdadc483f7b54b1820a9a2a265781fe050c298"
 dependencies = [
  "cqrs-es",
  "futures",
@@ -1766,16 +1787,24 @@ dependencies = [
 
 [[package]]
 name = "sqlite-es"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "apalis-core",
+ "async-trait",
  "chrono",
  "cqrs-es",
+ "criterion",
+ "event-sorcery",
+ "event-sorcery-core",
+ "futures-util",
  "indexed-query",
  "serde",
  "serde_json",
  "sqlx",
  "thiserror",
  "tokio",
+ "tower-layer",
+ "tower-service",
  "tracing",
 ]
 
@@ -2008,6 +2037,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sync_wrapper"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+
+[[package]]
 name = "synstructure"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2195,7 +2230,10 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
 dependencies = [
+ "futures-core",
+ "futures-util",
  "pin-project-lite",
+ "sync_wrapper",
  "tokio",
  "tokio-util",
  "tower-layer",

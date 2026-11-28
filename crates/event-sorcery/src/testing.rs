@@ -22,6 +22,82 @@ use crate::dependency::HasEntity;
 use crate::lifecycle::{Lifecycle, LifecycleError, ReactorBridge};
 use crate::reactor::Reactor;
 
+/// Runs the library claim planner for adapter conformance tests.
+///
+/// Times are Unix milliseconds for `now_ms` and a duration for `lease_ms`.
+/// A winning decision carries its event sequence, not the private job state.
+pub fn plan_test_claim(
+    job_id: &str,
+    read: Option<crate::ClaimRead>,
+    now_ms: i64,
+    lease_ms: i64,
+    max_claims: u32,
+) -> crate::ClaimDecision<i64> {
+    use crate::ClaimDecision::{Abandon, Claim, Skip};
+
+    let worker = crate::job::WorkerId::new("conformance");
+    match crate::job::plan_claim(job_id, read, &worker, now_ms, lease_ms, max_claims) {
+        Claim {
+            event,
+            payload,
+            lease_until_ms,
+            won,
+        } => Claim {
+            event,
+            payload,
+            lease_until_ms,
+            won: won.claim_seq,
+        },
+        Abandon { event, payload } => Abandon { event, payload },
+        Skip => Skip,
+    }
+}
+
+/// Failures from the job queue conformance helpers.
+#[derive(Debug, thiserror::Error)]
+pub enum RecoveredJobQueryError {
+    /// Native startup could not recover or register the queue projection.
+    #[error(transparent)]
+    Reconcile(#[from] crate::ReconcileError),
+    /// Reading the recovered projection failed; the source retains the original error.
+    #[error("reading the recovered job queue failed: {0}")]
+    Projection(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The recovered job state could not be serialized for an assertion.
+    #[error(transparent)]
+    Serialize(#[from] serde_json::Error),
+}
+
+impl From<crate::ProjectionError<crate::job::JobState>> for RecoveredJobQueryError {
+    fn from(source: crate::ProjectionError<crate::job::JobState>) -> Self {
+        Self::Projection(Box::new(source))
+    }
+}
+
+/// Recovers the canonical job queue and reads one row through the typed projection.
+/// The serialized state is for adapter conformance assertions, not a public job model.
+pub async fn recover_job_queue_row(
+    backend: &impl crate::ProjectedStoreBackend,
+    job_id: &crate::JobId,
+) -> Result<Option<serde_json::Value>, RecoveredJobQueryError> {
+    let projection = backend
+        .reconcile_projected::<crate::job::JobState>()
+        .await?;
+    let state = projection.load(job_id).await?;
+
+    Ok(state.map(serde_json::to_value).transpose()?)
+}
+
+/// Finds job IDs through the canonical queue's indexed projection after recovery.
+pub async fn find_recovered_jobs(
+    backend: &impl crate::ProjectedStoreBackend,
+    predicate: &indexed_query::Predicate,
+) -> Result<Vec<String>, RecoveredJobQueryError> {
+    let projection = backend
+        .reconcile_projected::<crate::job::JobState>()
+        .await?;
+    Ok(projection.find(predicate, None, 10).await?)
+}
+
 struct EncodedTestJob {
     kind: crate::job::JobKind,
     payload: serde_json::Value,
@@ -327,11 +403,9 @@ where
 
 /// In-memory event store for unit tests.
 ///
-/// Provides the same typed-ID interface as [`Store`](crate::Store) but backed
-/// by an in-memory store instead of SQLite. Also exposes
-/// [`load`](Self::load) for inspecting aggregate state after
-/// commands, which production [`Store`](crate::Store) intentionally omits
-/// (use projections instead).
+/// Provides the same typed-ID interface as [`Store`](crate::Store). Its
+/// [`load`](Self::load) reads aggregate state from memory rather than the
+/// configured persistence backend.
 pub struct TestStore<Entity: EventSourced> {
     mem_store: mem_store::MemStore<Lifecycle<Entity>>,
     cqrs: CqrsFramework<Lifecycle<Entity>, mem_store::MemStore<Lifecycle<Entity>>>,

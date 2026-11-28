@@ -68,6 +68,33 @@ in
       inherit cargoArtifacts;
       cargoExtraArgs = testCargoArgs;
       cargoBuildExtraArgs = "--all-targets";
+      preBuild = ''
+        for package in event-sorcery postgr-es; do
+          echo "Checking backend isolation for $package"
+          cargo check ''${CARGO_PROFILE:+--profile $CARGO_PROFILE} \
+            --locked --offline --package "$package" --lib --no-default-features
+          cargo check ''${CARGO_PROFILE:+--profile $CARGO_PROFILE} \
+            --locked --offline --package "$package" --lib
+        done
+
+        for package in event-sorcery-core event-sorcery sqlite-es postgr-es; do
+          case "$package" in
+            event-sorcery-core|event-sorcery)
+              forbidden='sqlite-es|postgr-es|postgres-es|sqlx-sqlite|sqlx-postgres|libsqlite3-sys'
+              ;;
+            sqlite-es) forbidden='postgr-es|postgres-es|sqlx-postgres' ;;
+            postgr-es) forbidden='sqlite-es|sqlx-sqlite|libsqlite3-sys' ;;
+          esac
+
+          graph="$TMPDIR/$package-dependencies"
+          cargo tree --locked --offline --package "$package" --all-features \
+            --edges normal,dev,build --prefix none --format '{p}' > "$graph"
+          if grep -E "^($forbidden) v" "$graph"; then
+            echo "Unexpected database adapter or driver in $package dependencies" >&2
+            exit 1
+          fi
+        done
+      '';
     }
   );
 

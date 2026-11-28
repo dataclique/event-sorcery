@@ -2,9 +2,12 @@
 
 PostgreSQL persistence integration for `event-sorcery`, built on the maintained
 CQRS fork's `postgres-es` adapter. Event, snapshot, replay, and ordinary view
-I/O delegate to that adapter. This crate adds atomic job writes, startup
-recovery, and indexed view queries; entity definitions and shared
-schema/snapshot policy remain in `event-sorcery`.
+I/O delegate to that adapter. This crate adds atomic job writes, native store
+startup and projection recovery, and indexed view queries. Entity definitions
+and shared schema and snapshot policy remain in `event-sorcery`.
+
+PostgreSQL supports atomic job enqueue. The adapter exposes neither worker
+startup nor a public job-queue recovery entry point.
 
 ## Public API
 
@@ -107,11 +110,92 @@ applied again. Out-of-order delivery retries without advancing past missing
 history; `catch_up` repairs a remaining lag. Use framework delivery rather than
 mixing direct, unsequenced `Reactor::react` calls into a native projection.
 
+## Standalone durable enqueue
+
+`PostgresEventRepository::enqueue` is the low-level entry point for an already
+encoded job that has no application command transaction to join. Apply the
+library migrations first. The repository commits the enqueue event and initial
+queue row in one transaction.
+
+The routing key identifies which job implementation should handle the payload.
+For a Rust `StandaloneJob`, it must match that implementation's `KIND` (for
+example, `"send-email"`). It is persisted in job history and used by workers to
+select jobs. It is not the job instance's `JobId` or a worker name. This erased
+entry point cannot check that the payload matches the job implementation or that
+a worker is registered for the key.
+
+```rust
+use cqrs_es::persist::PersistenceError;
+use sqlx::PgPool;
+
+use event_sorcery::{JobId, JobSeed, StandaloneJob};
+use postgr_es::PostgresEventRepository;
+
+async fn enqueue_job<Job: StandaloneJob>(
+    pool: PgPool,
+    job_id: JobId,
+    job: Job,
+    run_at_ms: i64,
+) -> Result<(), PersistenceError> {
+    let payload = serde_json::to_value(job)?;
+    PostgresEventRepository { pool }
+        .enqueue(JobSeed::new(job_id, Job::KIND, payload, run_at_ms))
+        .await
+}
+```
+
+`run_at_ms` is the scheduled Unix timestamp in milliseconds. Supply a fresh job
+identity for a new enqueue; reusing an existing identity returns a persistence
+error rather than creating another job. Enqueue records durable intent; it does
+not execute the job's external effects.
+
+### Queue recovery contract
+
+The `job` event stream is authoritative; `job_queue_projection` is derived
+state. The adapter's PostgreSQL conformance tests exercise the library-owned job
+fold through native projection recovery and indexed reads, without starting a
+worker. The tests use the same indexed `find` contract as other native
+projections: they locate a recovered job by `status`, `run_at` (Unix
+milliseconds), and whether `lease_until` is unset.
+
+Recovery restores the lifecycle and the scheduled time of pending or claimed
+jobs. Catch-up leaves an existing lease column intact; recreating a missing row
+leaves that column unset. The deadline recorded in a claim event is audit data,
+not a lease that replay can restore. A failed or cancelled recovery does not
+publish a partial queue or advance the schema registry.
+
+### Job ownership
+
+`PostgresBackend` implements `EventBackend`. A claim locks the job's queue row,
+reads its current lease, and lets the library decide whether to claim, skip, or
+abandon the job. The claim event, queue version, and lease commit in one
+transaction. An abandoned job records a terminal event and clears the lease. The
+claim budget is separate from the job's failure-attempt counter.
+
+Renewal changes only the lease, in Unix milliseconds. It requires a claimed row
+whose version matches the claim event sequence. Once a reclaim or settlement
+advances the row, the old sequence cannot renew it. A lease past its deadline is
+eligible for reclaim; the deadline alone does not change the sequence that
+fences renewal.
+
 ## Migrations
 
-`PostgresBackend::bootstrap_persistence` applies `MIGRATOR`. Applications may
-also run `MIGRATOR.run(&pool).await?` directly. Apply the complete migration set
-from this crate's `migrations/` directory; application view tables are separate.
+Use `PostgresBackend::bootstrap_persistence` to apply the library migrations
+from a pool. Bootstrap failures return `PostgresBackendError::Migration`, which
+retains the underlying SQLx migration error. Bootstrap closes its migration
+connection on drop, so failure or cancellation cannot return a connection
+holding the migration advisory lock to the pool.
+
+Apply the complete migration set from this crate's `migrations/` directory, as
+well as your application's migrations. If one application migrator includes both
+sets, run it instead of library bootstrap. If the library and application run
+separate migrators on the same database, give them distinct migration history
+tables from the first run. For example, leave the library on `_sqlx_migrations`
+and configure the application migrator with
+`dangerous_set_table_name("_app_sqlx_migrations")`. Sharing the default table
+makes either migrator reject versions present only in the other set
+(`VersionMissing`), regardless of execution order. Do not rename an existing
+history table without preserving its migration records.
 
 The backend crates watch their migration directories so SQL-only changes rebuild
 the embedded migrator.
