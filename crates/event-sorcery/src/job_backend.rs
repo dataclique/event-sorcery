@@ -1061,6 +1061,8 @@ where
         async move {
             let lost = Arc::new(AtomicBool::new(false));
             let cancel = CancellationToken::new();
+            // A dropped worker future must not keep its claim alive.
+            let _cancel_on_drop = cancel.drop_guard_ref();
             let renew = tokio::spawn(renew_loop(
                 backend,
                 config.clone(),
@@ -1155,6 +1157,7 @@ async fn renew_loop<Backend: EventBackend>(
 ) {
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => break,
             () = sleep(config.renew_interval) => {
                 let new_lease = clock.now() + lease_delta(config.lease_duration);

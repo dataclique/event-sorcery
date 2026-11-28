@@ -207,8 +207,18 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     // The test drops a worker, not its process. Any surviving renewal must
     // write the same deadline, so it cannot race the replacement's clock.
     let first_claim_at = SystemTime::now();
-    let clock = Clock::from_fn(move || first_claim_at.into());
-    let monitor = build_supervised_worker!(original, JobWorkerConfig::default(), clock, {
+    let clock_reads = Arc::new(Notify::new());
+    let observed_clock = Arc::clone(&clock_reads);
+    let clock = Clock::from_fn(move || {
+        observed_clock.notify_one();
+        first_claim_at.into()
+    });
+    let renew_interval = Duration::from_millis(25);
+    let config = JobWorkerConfig {
+        renew_interval,
+        ..JobWorkerConfig::default()
+    };
+    let monitor = build_supervised_worker!(original, config, clock, {
         SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
     });
     // Drop the worker after the fake service accepts the request, before it returns a verdict.
@@ -222,6 +232,15 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     .expect("the original worker must reach the external submission");
     assert_eq!(external.accepted_job.get(), Some(&job_id));
     assert_eq!(external.submissions.load(Ordering::Relaxed), 1);
+    // Drain the claim-time clock notification before checking for a renewal tick.
+    clock_reads.notified().await;
+    assert_eq!(
+        timeout(renew_interval * 4, clock_reads.notified())
+            .await
+            .ok(),
+        None,
+        "the dropped worker must not keep renewing its lease"
+    );
     let (version, lease_until): (i64, i64) =
         sqlx::query_as("SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1")
             .bind(&job_key)
