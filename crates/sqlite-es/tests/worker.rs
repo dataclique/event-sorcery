@@ -193,7 +193,7 @@ mod tests {
             JobSettlementResult::Applied
         );
         assert_eq!(
-            runtime.poll_jobs(TestJob::KIND, 1_000, 10).await.unwrap(),
+            runtime.poll_jobs(TestJob::KIND, 60_001, 10).await.unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(
