@@ -14,9 +14,9 @@ use tokio::time::timeout;
 
 use event_sorcery::{
     Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
-    DispatchedJob, Effect, EventSourced, Job, JobClaimResult, JobContext, JobFailure, JobInput,
-    JobOutcome, JobRuntime, JobWorkerConfig, Label, Nil, PersistenceBackend, Reconciliation,
-    StoreBuilder, build_supervised_worker, fx, jobs,
+    DispatchedJob, Effect, EventSourced, Job, JobClaimResult, JobContext, JobFailure, JobId,
+    JobInput, JobOutcome, JobRuntime, JobWorkerConfig, Label, Nil, PersistenceBackend,
+    Reconciliation, StoreBuilder, build_supervised_worker, fx, jobs,
 };
 use postgr_es::PostgresBackend;
 
@@ -123,8 +123,8 @@ impl EventSourced for Request {
     }
 }
 
-#[derive(Default)]
 struct ExternalProbe {
+    accepted_job: JobId,
     submissions: AtomicUsize,
     reconciliations: AtomicUsize,
 }
@@ -157,9 +157,12 @@ impl Job for SubmitRequest {
 
     fn reconcile(
         &self,
-        _context: &JobContext,
+        context: &JobContext,
         input: &Self::Input,
     ) -> impl Future<Output = Result<Reconciliation<u32>, JobFailure<Rejected>>> + Send {
+        if context.job_id() != input.accepted_job {
+            return ready(Ok(Reconciliation::NotSubmitted));
+        }
         let prior_checks = input.reconciliations.fetch_add(1, Ordering::Relaxed);
         ready(Ok(if prior_checks == 0 {
             Reconciliation::Indeterminate(Duration::from_secs(10))
@@ -201,10 +204,13 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
         matches!(original.claim_job(job_id, "interrupted", run_at, 1, 10).await.unwrap(),
         JobClaimResult::Claimed(claim) if claim.handle.is_first_execution())
     );
+    // Simulate an external service accepting the first claim's request without a visible verdict.
+    let external = Arc::new(ExternalProbe {
+        accepted_job: job_id,
+        submissions: AtomicUsize::new(0),
+        reconciliations: AtomicUsize::new(0),
+    });
     drop(original);
-
-    // Only the abandoned claim is persisted; the replacement cannot infer whether submit ran.
-    let external = Arc::new(ExternalProbe::default());
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let check_at = SystemTime::now() + Duration::from_secs(2);
     let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || check_at.into()), {
