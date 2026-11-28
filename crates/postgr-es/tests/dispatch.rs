@@ -3,20 +3,20 @@
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::{
-    future::ready,
+    future::{pending, ready},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
-use tokio::time::timeout;
+use tokio::{sync::Notify, time::timeout};
 
 use event_sorcery::{
     Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
-    DispatchedJob, Effect, EventSourced, Job, JobClaimResult, JobContext, JobFailure, JobId,
-    JobInput, JobOutcome, JobRuntime, JobWorkerConfig, Label, Nil, PersistenceBackend,
-    Reconciliation, StoreBuilder, build_supervised_worker, fx, jobs,
+    DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobInput, JobOutcome,
+    JobRuntime, JobWorkerConfig, Label, Nil, PersistenceBackend, Reconciliation, StoreBuilder,
+    build_supervised_worker, fx, jobs,
 };
 use postgr_es::PostgresBackend;
 
@@ -123,8 +123,10 @@ impl EventSourced for Request {
     }
 }
 
+#[derive(Default)]
 struct ExternalProbe {
-    accepted_job: JobId,
+    accepted_job: OnceLock<JobId>,
+    accepted: Notify,
     submissions: AtomicUsize,
     reconciliations: AtomicUsize,
 }
@@ -148,11 +150,18 @@ impl Job for SubmitRequest {
 
     fn submit(
         &self,
-        _context: &JobContext,
+        context: &JobContext,
         input: &Self::Input,
     ) -> impl Future<Output = Result<JobOutcome<u32>, JobFailure<Rejected>>> + Send {
         input.submissions.fetch_add(1, Ordering::Relaxed);
-        ready(Ok(JobOutcome::Done(99)))
+        let accepted = input.accepted_job.set(context.job_id());
+        async move {
+            if accepted.is_err() {
+                return Err(JobFailure::Terminal(Rejected));
+            }
+            input.accepted.notify_one();
+            pending().await
+        }
     }
 
     fn reconcile(
@@ -160,7 +169,7 @@ impl Job for SubmitRequest {
         context: &JobContext,
         input: &Self::Input,
     ) -> impl Future<Output = Result<Reconciliation<u32>, JobFailure<Rejected>>> + Send {
-        if context.job_id() != input.accepted_job {
+        if input.accepted_job.get() != Some(&context.job_id()) {
             return ready(Ok(Reconciliation::NotSubmitted));
         }
         let prior_checks = input.reconciliations.fetch_add(1, Ordering::Relaxed);
@@ -193,26 +202,33 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
         panic!("expected a durable dispatch");
     };
     let job_key = job_id.to_string();
+    let external = Arc::new(ExternalProbe::default());
     let original = JobRuntime::build(backend.clone()).await.unwrap();
-    let run_at: i64 =
-        sqlx::query_scalar("SELECT run_at FROM job_queue_projection WHERE view_id = $1")
+    let monitor = build_supervised_worker!(original, JobWorkerConfig::default(), Clock::system(), {
+        SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
+    });
+    // Drop the worker after the fake service accepts the request, before it returns a verdict.
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = Box::pin(monitor.run()) => panic!("worker exited before acceptance: {result:?}"),
+            () = external.accepted.notified() => {},
+        }
+    })
+    .await
+    .expect("the original worker must reach the external submission");
+    assert_eq!(external.accepted_job.get(), Some(&job_id));
+    assert_eq!(external.submissions.load(Ordering::Relaxed), 1);
+    let (version, lease_until): (i64, i64) =
+        sqlx::query_as("SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1")
             .bind(&job_key)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(
-        matches!(original.claim_job(job_id, "interrupted", run_at, 1, 10).await.unwrap(),
-        JobClaimResult::Claimed(claim) if claim.handle.is_first_execution())
-    );
-    // Simulate an external service accepting the first claim's request without a visible verdict.
-    let external = Arc::new(ExternalProbe {
-        accepted_job: job_id,
-        submissions: AtomicUsize::new(0),
-        reconciliations: AtomicUsize::new(0),
-    });
-    drop(original);
+    assert_eq!(version, 2);
+
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
-    let check_at = SystemTime::now() + Duration::from_secs(2);
+    let check_at =
+        SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(lease_until).unwrap() + 1);
     let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || check_at.into()), {
         SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
     });
@@ -223,7 +239,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(external.submissions.load(Ordering::Relaxed), 0);
+    assert_eq!(external.submissions.load(Ordering::Relaxed), 1);
     assert_eq!(external.reconciliations.load(Ordering::Relaxed), 1);
     assert!(
         matches!(origin.load(&origin_id).await.unwrap().unwrap().submission,
@@ -261,7 +277,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(external.submissions.load(Ordering::Relaxed), 0);
+    assert_eq!(external.submissions.load(Ordering::Relaxed), 1);
     assert_eq!(external.reconciliations.load(Ordering::Relaxed), 2);
     let settled = origin.load(&origin_id).await.unwrap().unwrap();
     let DispatchedJob::Confirmed(verdict) = settled.submission else {
