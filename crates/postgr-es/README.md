@@ -178,6 +178,30 @@ advances the row, the old sequence cannot renew it. A lease past its deadline is
 eligible for reclaim; the deadline alone does not change the sequence that
 fences renewal.
 
+### Run a worker
+
+After applying the library and application migrations, build one job runtime and
+share it across workers. For example, if `SendEmail` implements `StandaloneJob`
+and `email_client` is its input:
+
+```rust,ignore
+use event_sorcery::{Clock, JobRuntime, JobWorkerConfig, build_supervised_worker};
+use postgr_es::PostgresBackend;
+
+let runtime = JobRuntime::build(PostgresBackend { pool }).await?;
+let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::system(), {
+    SendEmail => email_client,
+});
+monitor.run().await?;
+```
+
+Startup recovers the queue before polling begins. Pending jobs retain their
+scheduled times, and workers can reclaim expired claims. A displaced worker
+cannot settle a reclaimed job. For dispatched jobs, a replacement worker
+reconciles an earlier submission; an indeterminate result defers the job without
+resubmitting it or consuming a retry attempt. Durable settlement does not
+guarantee exactly-once external effects.
+
 ## Migrations
 
 Use `PostgresBackend::bootstrap_persistence` to apply the library migrations
