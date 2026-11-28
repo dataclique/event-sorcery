@@ -102,6 +102,11 @@ impl PostgresEventRepository {
         Won: Send,
     {
         let mut transaction = self.pool.begin().await?;
+        // Rebuild takes its table lock before touching rows. Avoid a lock upgrade
+        // after acquiring a row that rebuild may need to delete.
+        sqlx::query("LOCK TABLE job_queue_projection IN ROW EXCLUSIVE MODE")
+            .execute(&mut *transaction)
+            .await?;
         let row = sqlx::query_as::<_, (i64, String, Option<i64>)>(
             "SELECT version, payload::text, lease_until
              FROM job_queue_projection WHERE view_id = $1 FOR UPDATE",
@@ -176,8 +181,12 @@ impl PostgresEventRepository {
         new_lease_until_ms: i64,
     ) -> Result<LeaseRenewal, sqlx::Error> {
         let updated = sqlx::query(
-            "UPDATE job_queue_projection SET lease_until = $3
-             WHERE view_id = $1 AND version = $2 AND status = 'claimed'",
+            "UPDATE job_queue_projection SET lease_until = GREATEST(lease_until, $3)
+             WHERE view_id = $1 AND version = $2 AND status = 'claimed'
+               AND NOT EXISTS (
+                   SELECT 1 FROM events
+                   WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence > $2
+               )",
         )
         .bind(job_id)
         .bind(claim_seq)
@@ -2011,6 +2020,10 @@ mod tests {
             second.renew_job(job_key, 1, lease_until_ms).await.unwrap(),
             Lost
         ));
+        assert!(matches!(
+            second.renew_job(job_key, 2, lease_until_ms).await.unwrap(),
+            Held
+        ));
         let row: (i64, String, i64) = sqlx::query_as(
             "SELECT version, status, lease_until FROM job_queue_projection WHERE view_id = $1",
         )
@@ -2058,7 +2071,7 @@ mod tests {
 
         let (left, right, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(
-                first.claim_job(job_key, |read| decide(job_key, read)),
+                Box::pin(first.claim_job(job_key, |read| decide(job_key, read))),
                 async {
                     wait_for_blocker(
                         pool,
@@ -2067,12 +2080,23 @@ mod tests {
                         "%UPDATE job_queue_projection%",
                     )
                     .await;
-                    second
-                        .claim_job(job_key, |read| decide(job_key, read))
-                        .await
+                    Box::pin(second.claim_job(job_key, |read| decide(job_key, read))).await
                 },
                 async {
                     wait_for_blocker(pool, second_pid, first_pid, "%FOR UPDATE").await;
+                    let has_write_lock: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1
+                         AND relation = 'job_queue_projection'::regclass
+                         AND mode = 'RowExclusiveLock' AND granted)",
+                    )
+                    .bind(second_pid)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                    assert!(
+                        has_write_lock,
+                        "claim must acquire its table write lock before waiting for the row"
+                    );
                     blocker.rollback().await.unwrap();
                 },
             )
@@ -2505,6 +2529,13 @@ mod tests {
             .await
             .unwrap();
         transaction.commit().await.unwrap();
+        assert!(matches!(
+            repository
+                .renew_job(&job_key, claim_sequence, run_at + 20_000)
+                .await
+                .unwrap(),
+            event_sorcery::LeaseRenewal::Lost
+        ));
         assert_eq!(
             recover_job_queue_row(&backend, &job_id).await.unwrap(),
             Some(json!({"Done": {"kind": "standalone"}}))
