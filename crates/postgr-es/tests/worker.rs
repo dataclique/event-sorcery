@@ -7,7 +7,7 @@ use std::{cell::Cell, future::ready, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 
 use event_sorcery::{
-    Clock, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
+    Clock, DeadReason, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
     JobSettlementResult, JobWorkerConfig, Label, PersistenceBackend, StandaloneJob,
     build_supervised_worker,
 };
@@ -225,6 +225,135 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
             "JobClaimed",
             "JobSucceeded"
         ]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
+    let writer_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let backend = PostgresBackend {
+        pool: writer_pool.clone(),
+    };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+    let job_id = JobId::new();
+    let run_at = 1_700_000_000_000_i64;
+    let lease_ms = 1_000;
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            WorkerProbe::KIND.to_owned(),
+            serde_json::json!({"value": 7}),
+            run_at,
+        )
+        .await
+        .unwrap();
+    let JobClaimResult::Claimed(claim) = runtime
+        .claim_job(job_id, "interrupted", run_at, lease_ms, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected initial claim");
+    };
+
+    let canonical_before = event_types(&pool, job_id).await.unwrap();
+    assert_eq!(canonical_before, ["JobEnqueued", "JobClaimed"]);
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&writer_pool)
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    // The AFTER INSERT trigger holds the settlement after the success event was inserted.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_job_success() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(782341, 11);
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER hold_job_success AFTER INSERT ON events FOR EACH ROW
+         WHEN (NEW.aggregate_type = 'job' AND NEW.event_type = 'JobSucceeded')
+         EXECUTE FUNCTION hold_job_success();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+                .bind(writer_pid)
+                .bind(blocker_pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if waiting {
+                break;
+            }
+            assert!(
+                !pending.is_finished(),
+                "settlement returned before hitting the trigger"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("settlement must reach its success-event insert");
+    pending.abort();
+    assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
+    blocker.rollback().await.unwrap();
+
+    let job_key = job_id.to_string();
+    let stored: (i64, String, i64) = timeout(
+        Duration::from_secs(5),
+        sqlx::query_as(
+            "SELECT version, status, lease_until FROM job_queue_projection WHERE view_id = $1",
+        )
+        .bind(&job_key)
+        .fetch_one(&writer_pool),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
+    assert_eq!(event_types(&pool, job_id).await.unwrap(), canonical_before);
+
+    let restarted = JobRuntime::build(backend).await.unwrap();
+    let JobClaimResult::Claimed(reclaimed) = restarted
+        .claim_job(job_id, "recovered", run_at + lease_ms + 1, lease_ms, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected the interrupted job to be reclaimed after lease expiry");
+    };
+    assert_eq!(reclaimed.handle.attempt(), 0);
+    assert!(!reclaimed.handle.is_first_execution());
+    assert_eq!(
+        restarted
+            .dead_letter_job(
+                reclaimed.handle,
+                DeadReason::Rejected,
+                "terminal".to_owned()
+            )
+            .await
+            .unwrap(),
+        JobSettlementResult::Applied
+    );
+    assert_eq!(
+        event_types(&pool, job_id).await.unwrap(),
+        ["JobEnqueued", "JobClaimed", "JobClaimed", "JobDead"]
     );
 }
 
