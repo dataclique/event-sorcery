@@ -438,6 +438,112 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
     );
 }
 
+#[sqlx::test(migrations = false)]
+async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(pool: PgPool) {
+    let writer_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let backend = PostgresBackend {
+        pool: writer_pool.clone(),
+    };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+    let observer = JobRuntime::build(backend).await.unwrap();
+    let run_at = 1_700_000_000_000_i64;
+    let lease_ms = 1_000;
+    let job_id = JobId::new();
+    let job_key = job_id.to_string();
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            WorkerProbe::KIND.to_owned(),
+            serde_json::json!({"value": 7}),
+            run_at,
+        )
+        .await
+        .unwrap();
+    let JobClaimResult::Claimed(claim) = runtime
+        .claim_job(job_id, "interrupted", run_at, lease_ms, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected initial claim");
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_settled_queue_row() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(782341, 11);
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER hold_settled_queue_row AFTER UPDATE ON job_queue_projection FOR EACH ROW
+         WHEN (OLD.version = 2 AND NEW.version = 3) EXECUTE FUNCTION hold_settled_queue_row();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&writer_pool)
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
+    tokio::select! {
+        blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+            blocked.expect("settlement must reach the queue update").unwrap();
+        },
+        result = &mut pending => panic!("settlement returned before blocking: {result:?}"),
+    }
+    let events_while_blocked = event_types(&pool, job_id).await.unwrap();
+    pending.abort();
+    assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
+    blocker.rollback().await.unwrap();
+
+    assert_eq!(events_while_blocked, ["JobEnqueued", "JobClaimed"]);
+    let stored: (i64, String, i64) = sqlx::query_as(
+        "SELECT version, status, lease_until FROM job_queue_projection WHERE view_id = $1",
+    )
+    .bind(&job_key)
+    .fetch_one(&writer_pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
+    assert_eq!(
+        event_types(&pool, job_id).await.unwrap(),
+        events_while_blocked
+    );
+
+    sqlx::query("DROP TRIGGER hold_settled_queue_row ON job_queue_projection")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired_at = run_at + lease_ms + 1;
+    assert_eq!(
+        observer
+            .poll_jobs(WorkerProbe::KIND, expired_at, 10)
+            .await
+            .unwrap(),
+        [job_key]
+    );
+    let JobClaimResult::Claimed(_) = observer
+        .claim_job(job_id, "recovered", expired_at, lease_ms, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("an already-running runtime must be able to reclaim the rolled-back settlement");
+    };
+}
+
 async fn install_success_blocker(pool: &PgPool) -> Result<(), sqlx::Error> {
     // The AFTER INSERT trigger holds the settlement after the success event was inserted.
     sqlx::raw_sql(
