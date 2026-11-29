@@ -3,8 +3,19 @@
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use std::{cell::Cell, future::ready, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
+use std::{
+    cell::Cell,
+    future::ready,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::timeout,
+};
 
 use event_sorcery::{
     Clock, DeadReason, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
@@ -271,46 +282,20 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
         .fetch_one(&mut *blocker)
         .await
         .unwrap();
-    // The AFTER INSERT trigger holds the settlement after the success event was inserted.
-    sqlx::raw_sql(
-        "CREATE FUNCTION hold_job_success() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             PERFORM pg_advisory_xact_lock(782341, 11);
-             RETURN NEW;
-         END;
-         $$;
-         CREATE TRIGGER hold_job_success AFTER INSERT ON events FOR EACH ROW
-         WHEN (NEW.aggregate_type = 'job' AND NEW.event_type = 'JobSucceeded')
-         EXECUTE FUNCTION hold_job_success();",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    install_success_blocker(&pool).await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
-                .bind(writer_pid)
-                .bind(blocker_pid)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            if waiting {
-                break;
-            }
-            assert!(
-                !pending.is_finished(),
-                "settlement returned before hitting the trigger"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
+    tokio::select! {
+        blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+            blocked.expect("settlement must reach its success-event insert").unwrap();
+        },
+        result = &mut pending => {
+            panic!("settlement returned before hitting the trigger: {result:?}");
         }
-    })
-    .await
-    .expect("settlement must reach its success-event insert");
+    }
     pending.abort();
     assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
     blocker.rollback().await.unwrap();
@@ -355,6 +340,138 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
         event_types(&pool, job_id).await.unwrap(),
         ["JobEnqueued", "JobClaimed", "JobClaimed", "JobDead"]
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgPool) {
+    let writer_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let backend = PostgresBackend {
+        pool: writer_pool.clone(),
+    };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let run_at = 1_700_000_000_000_i64;
+    let initial = UNIX_EPOCH + Duration::from_millis(u64::try_from(run_at).unwrap());
+    let lease_ms = 30_000;
+    let job_id = JobId::new();
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            WorkerProbe::KIND.to_owned(),
+            serde_json::json!({"value": 7}),
+            run_at,
+        )
+        .await
+        .unwrap();
+    install_success_blocker(&pool).await.unwrap();
+    let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&writer_pool)
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let advance_clock = Arc::new(AtomicBool::new(false));
+    let renewal_started = Arc::new(Notify::new());
+    let clock = Clock::from_fn({
+        let advance_clock = Arc::clone(&advance_clock);
+        let renewal_started = Arc::clone(&renewal_started);
+        move || {
+            if advance_clock.load(Ordering::Relaxed) {
+                renewal_started.notify_one();
+                (initial + Duration::from_secs(1)).into()
+            } else {
+                initial.into()
+            }
+        }
+    });
+    let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
+    let config = JobWorkerConfig {
+        max_concurrency: 1,
+        lease_duration: Duration::from_millis(u64::try_from(lease_ms).unwrap()),
+        renew_interval: Duration::from_millis(25),
+        ..JobWorkerConfig::default()
+    };
+    let monitor = build_supervised_worker!(runtime, config, clock, { WorkerProbe => sender });
+    let mut worker = Box::pin(monitor.run());
+    tokio::select! {
+        blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+            blocked.expect("worker must reach its success-event insert").unwrap();
+        },
+        result = &mut worker => panic!("worker exited before acknowledgement blocked: {result:?}"),
+    }
+    assert_eq!(received.try_recv().unwrap(), (job_id, 7));
+    // Only the spawned renewer is polled now. The only writer connection is
+    // still occupied by acknowledgement, so the renewal cannot send SQL.
+    advance_clock.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(5), renewal_started.notified())
+        .await
+        .expect("the renewer must attempt to extend the lease during acknowledgement");
+    drop(worker);
+    blocker.rollback().await.unwrap();
+
+    let lease_until: i64 =
+        sqlx::query_scalar("SELECT lease_until FROM job_queue_projection WHERE view_id = $1")
+            .bind(job_id.to_string())
+            .fetch_one(&writer_pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        lease_until,
+        run_at + lease_ms,
+        "cancelled renewal extended the lease"
+    );
+    assert_eq!(
+        event_types(&pool, job_id).await.unwrap(),
+        ["JobEnqueued", "JobClaimed"]
+    );
+}
+
+async fn install_success_blocker(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // The AFTER INSERT trigger holds the settlement after the success event was inserted.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_job_success() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(782341, 11);
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER hold_job_success AFTER INSERT ON events FOR EACH ROW
+         WHEN (NEW.aggregate_type = 'job' AND NEW.event_type = 'JobSucceeded')
+         EXECUTE FUNCTION hold_job_success();",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn wait_for_success_block(
+    pool: &PgPool,
+    writer_pid: i32,
+    blocker_pid: i32,
+) -> Result<(), sqlx::Error> {
+    loop {
+        let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+            .bind(writer_pid)
+            .bind(blocker_pid)
+            .fetch_one(pool)
+            .await?;
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn event_types(pool: &PgPool, job_id: JobId) -> Result<Vec<String>, sqlx::Error> {

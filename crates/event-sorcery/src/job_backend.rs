@@ -1155,23 +1155,30 @@ async fn renew_loop<Backend: EventBackend>(
     cancel: CancellationToken,
     lost: Arc<AtomicBool>,
 ) {
+    let job_id = ctx.job_id.to_string();
     loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            () = sleep(config.renew_interval) => {
-                let new_lease = clock.now() + lease_delta(config.lease_duration);
-                match backend.renew(&ctx.job_id.to_string(), ctx.claim_seq, new_lease.timestamp_millis()).await {
-                    Ok(LeaseRenewal::Lost) => {
-                        error!(job_id = %ctx.job_id, claim_seq = ctx.claim_seq, "lease lost; stopping renewal");
-                        lost.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    Ok(LeaseRenewal::Held) => {}
-                    Err(error) => {
-                        warn!(?error, "lease renewal transient error");
-                    }
-                }
+            () = sleep(config.renew_interval) => {},
+        }
+
+        let new_lease = clock.now() + lease_delta(config.lease_duration);
+        // This cancels a pending pool wait, not necessarily a write already sent to the database.
+        let renewal = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            renewal = backend.renew(&job_id, ctx.claim_seq, new_lease.timestamp_millis()) => renewal,
+        };
+        match renewal {
+            Ok(LeaseRenewal::Lost) => {
+                error!(job_id = %ctx.job_id, claim_seq = ctx.claim_seq, "lease lost; stopping renewal");
+                lost.store(true, Ordering::Relaxed);
+                break;
+            }
+            Ok(LeaseRenewal::Held) => {}
+            Err(error) => {
+                warn!(?error, "lease renewal transient error");
             }
         }
     }
