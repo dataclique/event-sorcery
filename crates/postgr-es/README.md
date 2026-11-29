@@ -200,7 +200,11 @@ scheduled times, and workers can reclaim expired claims. A displaced worker
 cannot settle a reclaimed job. For dispatched jobs, a replacement worker checks
 whether an earlier submission reached the external system; an indeterminate
 result defers the job without resubmitting it or consuming a retry attempt.
-Durable settlement does not guarantee exactly-once external effects.
+
+A standalone job may repeat an external effect if an earlier attempt performed
+it but did not durably settle. When the provider supports idempotency keys, use
+`JobContext::job_id()` as the key for the same effect on every attempt so the
+provider can deduplicate it.
 
 ## Migrations
 
