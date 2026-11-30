@@ -192,6 +192,22 @@ mod tests {
             event_types(&pool, &job_id).await,
             ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
         );
+        sqlx::query("DELETE FROM job_queue_projection WHERE view_id = ?1")
+            .bind(job_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let restored: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(restored, (3, Some(60_000)));
         assert_eq!(
             runtime.acknowledge_job(claim.handle).await.unwrap(),
             JobSettlementResult::Applied

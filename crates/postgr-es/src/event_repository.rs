@@ -1768,6 +1768,23 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(recorded, ("JobLeaseRenewed".to_owned(), 3, run_at + 2_000));
+        sqlx::query("DELETE FROM job_queue_projection WHERE view_id = $1")
+            .bind(&job_key)
+            .execute(&backend.pool)
+            .await
+            .unwrap();
+        recover_job_queue_row(&backend, &job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let restored: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1",
+        )
+        .bind(&job_key)
+        .fetch_one(&backend.pool)
+        .await
+        .unwrap();
+        assert_eq!(restored, (3, Some(run_at + 2_000)));
     }
 
     #[sqlx::test(migrations = false)]

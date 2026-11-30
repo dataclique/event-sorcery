@@ -149,15 +149,25 @@ impl ProjectionRecoveryStorage for SqliteProjectionRecovery<'_> {
     ) -> Result<(), sqlx::Error> {
         let sequence = i64::try_from(sequence.get())
             .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (view_id, version, payload) VALUES (?1, ?2, ?3)
-             ON CONFLICT(view_id) DO UPDATE SET version = ?2, payload = ?3"
-        )))
-        .bind(aggregate_id)
-        .bind(sequence)
-        .bind(payload)
-        .execute(&mut *self.connection)
-        .await?;
+        let upsert = if table == "job_queue_projection" {
+            format!(
+                "INSERT INTO {table} (view_id, version, payload, lease_until)
+                 VALUES (?1, ?2, ?3, json_extract(?3, '$.Live.Claimed.lease_until'))
+                 ON CONFLICT(view_id) DO UPDATE SET version = excluded.version,
+                     payload = excluded.payload, lease_until = excluded.lease_until"
+            )
+        } else {
+            format!(
+                "INSERT INTO {table} (view_id, version, payload) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(view_id) DO UPDATE SET version = ?2, payload = ?3"
+            )
+        };
+        sqlx::query(AssertSqlSafe(upsert))
+            .bind(aggregate_id)
+            .bind(sequence)
+            .bind(payload)
+            .execute(&mut *self.connection)
+            .await?;
         Ok(())
     }
 }

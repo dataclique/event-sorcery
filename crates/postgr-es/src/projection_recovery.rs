@@ -151,18 +151,29 @@ impl ProjectionRecoveryStorage for PostgresProjectionRecovery<'_> {
         sequence: NonZeroU64,
         payload: &str,
     ) -> Result<(), sqlx::Error> {
+        let job_queue = table == "job_queue_projection";
         let table = quote_identifier(table);
         let sequence = i64::try_from(sequence.get())
             .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (view_id, version, payload) VALUES ($1, $2, $3::jsonb)
-             ON CONFLICT(view_id) DO UPDATE SET version = $2, payload = $3::jsonb"
-        )))
-        .bind(aggregate_id)
-        .bind(sequence)
-        .bind(payload)
-        .execute(&mut *self.connection)
-        .await?;
+        let upsert = if job_queue {
+            format!(
+                "INSERT INTO {table} (view_id, version, payload, lease_until)
+                 VALUES ($1, $2, $3::jsonb, ($3::jsonb #>> '{{Live,Claimed,lease_until}}')::bigint)
+                 ON CONFLICT(view_id) DO UPDATE SET version = excluded.version,
+                     payload = excluded.payload, lease_until = excluded.lease_until"
+            )
+        } else {
+            format!(
+                "INSERT INTO {table} (view_id, version, payload) VALUES ($1, $2, $3::jsonb)
+                 ON CONFLICT(view_id) DO UPDATE SET version = $2, payload = $3::jsonb"
+            )
+        };
+        sqlx::query(AssertSqlSafe(upsert))
+            .bind(aggregate_id)
+            .bind(sequence)
+            .bind(payload)
+            .execute(&mut *self.connection)
+            .await?;
         Ok(())
     }
 }
