@@ -93,6 +93,7 @@ pub struct JobClaimHandle {
     job_id: JobId,
     claim_seq: i64,
     claim_id: crate::job::ClaimId,
+    lease_until_ms: i64,
     attempt: u32,
 }
 
@@ -325,6 +326,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     job_id,
                     claim_seq: won.claim_seq,
                     claim_id: won.claim_id,
+                    lease_until_ms: won.lease_until_ms,
                     attempt: won.attempt,
                 },
                 payload: won.args,
@@ -553,7 +555,8 @@ impl<Backend: EventBackend> JobPoller<Backend> {
         &self,
         job_id: JobId,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
-        self.runtime
+        let result = self
+            .runtime
             .claim_job_as(
                 job_id,
                 &self.worker_id,
@@ -561,7 +564,17 @@ impl<Backend: EventBackend> JobPoller<Backend> {
                 lease_millis(self.config.lease_duration),
                 self.config.max_claims,
             )
-            .await
+            .await?;
+        match result {
+            JobClaimResult::Claimed(claimed)
+                if claimed.handle.lease_until_ms < self.clock.now().timestamp_millis() =>
+            {
+                // The committed claim remains reclaimable; do not execute under an expired lease.
+                warn!(%job_id, "job lease expired before dispatch");
+                Ok(JobClaimResult::Skipped)
+            }
+            other => Ok(other),
+        }
     }
 }
 

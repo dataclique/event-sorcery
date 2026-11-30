@@ -596,6 +596,8 @@ pub(crate) struct WonClaim {
     pub(crate) claim_seq: i64,
     /// This claim attempt's id; the ack fence key.
     pub(crate) claim_id: ClaimId,
+    /// Initial operational lease deadline, in Unix milliseconds.
+    pub(crate) lease_until_ms: i64,
     /// Recorded failures so far.
     pub(crate) attempt: u32,
     /// The job arguments, folded from state.
@@ -817,6 +819,7 @@ pub(crate) fn plan_claim(
         won: WonClaim {
             claim_seq,
             claim_id,
+            lease_until_ms,
             attempt,
             args: payload,
         },
