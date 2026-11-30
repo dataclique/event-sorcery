@@ -690,11 +690,11 @@ pub fn plan_job_renewal(
     else {
         return Err(JobSettlementFoldError::NotClaimed);
     };
-    let deadline =
-        DateTime::from_timestamp_millis(deadline_ms).ok_or(JobSettlementFoldError::InvalidEvent)?;
-    if deadline <= lease_until {
+    if deadline_ms <= lease_until.timestamp_millis() {
         return Ok(None);
     }
+    let deadline =
+        DateTime::from_timestamp_millis(deadline_ms).ok_or(JobSettlementFoldError::InvalidEvent)?;
     let sequence = checkpoint
         .version
         .checked_add(1)

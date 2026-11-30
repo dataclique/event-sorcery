@@ -2342,7 +2342,7 @@ mod tests {
             Lost
         ));
         assert!(matches!(
-            second.renew_job(job_key, 2, lease_until_ms).await.unwrap(),
+            second.renew_job(job_key, 2, i64::MIN).await.unwrap(),
             Held
         ));
         let row: (i64, String, i64) = sqlx::query_as(

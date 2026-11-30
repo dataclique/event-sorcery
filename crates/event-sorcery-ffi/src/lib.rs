@@ -3795,7 +3795,7 @@ mod tests {
             ES_OK
         );
         assert_eq!(renewal, 0);
-        let mut shorter_encoded = encode_request(&(1_u8, OpaqueBytes(token.clone()), 50_000_i64));
+        let mut shorter_encoded = encode_request(&(1_u8, OpaqueBytes(token.clone()), i64::MIN));
         let shorter = caller_buffer(&mut shorter_encoded);
         assert_eq!(
             unsafe {
