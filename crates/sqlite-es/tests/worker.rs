@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn facade_settlement_is_fenced_when_a_reclaimer_holds_the_job() {
+    async fn facade_fences_the_previous_owner_after_the_reclaimer_renews() {
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
@@ -419,7 +419,7 @@ mod tests {
         let JobClaimResult::Claimed(stale) = outcome else {
             panic!("expected the first claim to win");
         };
-        let JobClaimResult::Claimed(_) = runtime
+        let JobClaimResult::Claimed(current) = runtime
             .claim_job(job_id, "w2", 1_000 + 31_000, 30_000, 50)
             .await
             .unwrap()
@@ -428,12 +428,30 @@ mod tests {
         };
 
         assert_eq!(
+            runtime.renew_job(&current.handle, 70_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        assert_eq!(
+            runtime.renew_job(&stale.handle, 90_000).await.unwrap(),
+            JobLeaseResult::Lost
+        );
+        assert_eq!(
+            runtime.renew_job(&current.handle, 80_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        assert_eq!(
             runtime.acknowledge_job(stale.handle).await.unwrap(),
             JobSettlementResult::Fenced
         );
         assert_eq!(
             event_types(&pool, &job_id).await,
-            ["JobEnqueued", "JobClaimed", "JobClaimed"]
+            [
+                "JobEnqueued",
+                "JobClaimed",
+                "JobClaimed",
+                "JobLeaseRenewed",
+                "JobLeaseRenewed"
+            ]
         );
     }
 

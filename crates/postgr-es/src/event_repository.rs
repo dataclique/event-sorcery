@@ -27,6 +27,22 @@ pub struct PostgresEventRepository {
 /// framework persistence. Existing SQLite migrations remain in `sqlite-es`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+const RENEWAL_FENCE: &str = "SELECT EXISTS (
+    SELECT 1 FROM events AS claim
+    CROSS JOIN (
+        SELECT sequence, event_type, payload FROM events
+        WHERE aggregate_type = 'job' AND aggregate_id = $1
+        ORDER BY sequence DESC LIMIT 1
+    ) AS latest
+    WHERE claim.aggregate_type = 'job' AND claim.aggregate_id = $1
+      AND claim.sequence = $2 AND claim.event_type = 'JobClaimed'
+      AND latest.sequence = $3
+      AND (latest.sequence = claim.sequence OR (
+          latest.event_type = 'JobLeaseRenewed'
+          AND latest.payload #>> '{LeaseRenewed,claim_id}' = claim.payload #>> '{Claimed,claim_id}'
+      ))
+)";
+
 impl PersistedEventRepository for PostgresEventRepository {
     async fn get_events<A: Aggregate>(
         &self,
@@ -186,21 +202,20 @@ impl PostgresEventRepository {
             Ok(row) => row,
             Err(error) => return Err(PersistenceError::from(error).into()),
         };
-        let held: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM events
-              WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence = $2
-                AND event_type = 'JobClaimed') AND NOT EXISTS (
-              SELECT 1 FROM events WHERE aggregate_type = 'job' AND aggregate_id = $1
-                AND sequence > $2 AND event_type != 'JobLeaseRenewed')",
-        )
-        .bind(job_id)
-        .bind(claim_seq)
-        .fetch_one(&mut *transaction)
-        .await?;
-        let Some((version, payload)) = row.filter(|_| held) else {
+        let Some((version, payload)) = row else {
             transaction.rollback().await?;
             return Ok(LeaseRenewal::Lost);
         };
+        let held: bool = sqlx::query_scalar(RENEWAL_FENCE)
+            .bind(job_id)
+            .bind(claim_seq)
+            .bind(version)
+            .fetch_one(&mut *transaction)
+            .await?;
+        if !held {
+            transaction.rollback().await?;
+            return Ok(LeaseRenewal::Lost);
+        }
         let checkpoint = ClaimRead {
             version,
             payload,
@@ -1996,6 +2011,66 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((checkpoint, lease), (1, None));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn renewal_fence_reads_only_the_claim_and_stream_tail(pool: PgPool) {
+        let backend = PostgresBackend { pool: pool.clone() };
+        backend.bootstrap_persistence().await.unwrap();
+        let runtime = JobRuntime::build(backend).await.unwrap();
+        let job_id = JobId::new();
+        runtime
+            .enqueue_job_payload(job_id, "standalone".to_owned(), json!({}), 1_000)
+            .await
+            .unwrap();
+        let JobClaimResult::Claimed(claim) = runtime
+            .claim_job(job_id, "worker", 1_000, 30_000, 10)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a live claim");
+        };
+        for deadline in 40_000..40_032 {
+            assert_eq!(
+                runtime.renew_job(&claim.handle, deadline).await.unwrap(),
+                JobLeaseResult::Held
+            );
+        }
+
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        sqlx::query("SET LOCAL enable_bitmapscan = off")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let explain = format!("EXPLAIN (ANALYZE, FORMAT JSON) {}", super::RENEWAL_FENCE);
+        let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
+            .bind(job_id.to_string())
+            .bind(2_i64)
+            .bind(34_i64)
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        let mut visited = 0.0;
+        while let Some(node) = nodes.pop() {
+            if node["Relation Name"] == "events" {
+                let returned = node["Actual Rows"].as_f64().unwrap();
+                let filtered = node["Rows Removed by Filter"].as_f64().unwrap_or_default();
+                let loops = node["Actual Loops"].as_f64().unwrap();
+                visited += loops * (returned + filtered);
+            }
+            if let Some(children) = node["Plans"].as_array() {
+                nodes.extend(children);
+            }
+        }
+        assert!(
+            visited <= 2.0,
+            "only the claim and stream tail should be read: {plan}"
+        );
     }
 
     #[sqlx::test(migrations = false)]
