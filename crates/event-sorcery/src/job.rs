@@ -292,6 +292,12 @@ pub(crate) enum JobEvent {
         #[serde(with = "chrono::serde::ts_milliseconds")]
         lease_until: DateTime<Utc>,
     },
+    /// The current claim extended its deadline.
+    LeaseRenewed {
+        claim_id: ClaimId,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        lease_until: DateTime<Utc>,
+    },
     /// The job ran to success (terminal).
     Succeeded,
     /// An attempt failed with `error`; the job runs again as `attempt` at `run_at`.
@@ -316,6 +322,7 @@ impl JobEvent {
         match self {
             Self::Enqueued { .. } => "JobEnqueued",
             Self::Claimed { .. } => "JobClaimed",
+            Self::LeaseRenewed { .. } => "JobLeaseRenewed",
             Self::Succeeded => "JobSucceeded",
             Self::RetryScheduled { .. } => "JobRetryScheduled",
             Self::Rescheduled { .. } => "JobRescheduled",
@@ -507,6 +514,31 @@ impl EventSourced for JobState {
                 attempt: *attempt,
                 claims: claims + 1,
             },
+            (
+                Self::Claimed {
+                    kind,
+                    payload,
+                    worker,
+                    claim_id: owner,
+                    lease_until: current_deadline,
+                    run_at,
+                    attempt,
+                    claims,
+                },
+                JobEvent::LeaseRenewed {
+                    claim_id,
+                    lease_until,
+                },
+            ) if owner == claim_id && current_deadline < lease_until => Self::Claimed {
+                kind: kind.clone(),
+                payload: payload.clone(),
+                worker: worker.clone(),
+                claim_id: owner.clone(),
+                lease_until: *lease_until,
+                run_at: *run_at,
+                attempt: *attempt,
+                claims: *claims,
+            },
             (Self::Claimed { kind, .. }, JobEvent::Succeeded) => Self::Done { kind: kind.clone() },
             (
                 Self::Claimed {
@@ -649,7 +681,9 @@ impl JobSettlement {
             return Err(JobSettlementFoldError::InvalidEvent);
         }
         match event {
-            JobEvent::Enqueued { .. } | JobEvent::Claimed { .. } => Ok(None),
+            JobEvent::Enqueued { .. }
+            | JobEvent::Claimed { .. }
+            | JobEvent::LeaseRenewed { .. } => Ok(None),
             JobEvent::Succeeded
             | JobEvent::RetryScheduled { .. }
             | JobEvent::Rescheduled { .. }
@@ -1263,6 +1297,32 @@ mod tests {
         };
         assert_eq!(claims, 1);
         assert_eq!(claim_id, ClaimId("c".to_string()));
+    }
+
+    #[test]
+    fn lease_renewal_advances_only_the_deadline_of_the_current_claim() {
+        let state = claimed("current", 3);
+        let renewal = JobEvent::LeaseRenewed {
+            claim_id: ClaimId("current".to_owned()),
+            lease_until: at(200),
+        };
+        let mut expected = state.clone();
+        let JobState::Claimed { lease_until, .. } = &mut expected else {
+            panic!("expected claimed state");
+        };
+        *lease_until = at(200);
+        assert_eq!(JobState::evolve(&state, &renewal).unwrap(), Some(expected));
+
+        let stale = JobEvent::LeaseRenewed {
+            claim_id: ClaimId("previous".to_owned()),
+            lease_until: at(200),
+        };
+        assert_eq!(JobState::evolve(&state, &stale).unwrap(), None);
+        let shortened = JobEvent::LeaseRenewed {
+            claim_id: ClaimId("current".to_owned()),
+            lease_until: at(99),
+        };
+        assert_eq!(JobState::evolve(&state, &shortened).unwrap(), None);
     }
 
     #[test]
