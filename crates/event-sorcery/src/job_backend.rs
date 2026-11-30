@@ -591,6 +591,7 @@ fn build_task<J: StandaloneJob>(claimed: ClaimedJob, config: &JobWorkerConfig) -
         }
     };
     let task = TaskBuilder::new(job)
+        .data(InitialLeaseDeadline(handle.lease_until_ms))
         .data(JobContext {
             job_id,
             claim_seq: handle.claim_seq,
@@ -1024,6 +1025,13 @@ fn settled_worker_outcome<Output>(outcome: JobOutcome<Output>) -> JobOutcome<()>
     }
 }
 
+#[derive(Clone, Copy)]
+struct InitialLeaseDeadline(i64);
+
+#[derive(Debug, thiserror::Error)]
+#[error("job lease expired before execution")]
+struct LeaseExpiredBeforeExecution;
+
 /// See [`AckLayer`].
 pub struct AckService<S, J: StandaloneJob, Backend: EventBackend> {
     inner: S,
@@ -1065,6 +1073,17 @@ where
             );
             return async move { Err(Box::new(error) as BoxDynError) }.boxed();
         }
+        let InitialLeaseDeadline(lease_until_ms) = match task.data().get_checked().copied() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                error!(?error, "job task is missing its initial lease deadline");
+                return async move { Err(Box::new(error) as BoxDynError) }.boxed();
+            }
+        };
+        if lease_until_ms < self.clock.now().timestamp_millis() {
+            warn!(job_id = %ctx.job_id, "job lease expired before execution");
+            return async { Err(Box::new(LeaseExpiredBeforeExecution) as BoxDynError) }.boxed();
+        }
         let jobs = self.jobs.clone();
         let backend = self.backend.clone();
         let config = self.config.clone();
@@ -1072,6 +1091,10 @@ where
         let run = self.inner.call(task);
 
         async move {
+            if lease_until_ms < clock.now().timestamp_millis() {
+                warn!(job_id = %ctx.job_id, "job lease expired before polling the handler");
+                return Err(Box::new(LeaseExpiredBeforeExecution) as BoxDynError);
+            }
             let lost = Arc::new(AtomicBool::new(false));
             let cancel = CancellationToken::new();
             // A dropped worker future must not keep its claim alive.
