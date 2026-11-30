@@ -172,11 +172,18 @@ abandon the job. The claim event, queue version, and lease commit in one
 transaction. An abandoned job records a terminal event and clears the lease. The
 claim budget is separate from the job's failure-attempt counter.
 
-Renewal changes only the lease, in Unix milliseconds. It requires a claimed row
-whose version matches the claim event sequence. Once a reclaim or settlement
-advances the row, the old sequence cannot renew it. A lease past its deadline is
-eligible for reclaim; the deadline alone does not change the sequence that
-fences renewal.
+An extension appends `JobLeaseRenewed` and updates the queue in one transaction.
+The deadline is stored in Unix milliseconds. The original claim sequence stays
+fixed as renewals advance the stream and queue checkpoint. Reclaim and
+settlement end the previous claim's authority to renew. Replay restores the last
+recorded deadline; an expired claim can be reclaimed.
+
+Before upgrading from projection-only renewals, stop all workers that use the
+queue and let in-flight jobs finish or stop. Upgrade all workers together.
+Startup rebuilds the job queue from recorded history. Extensions that the old
+version never recorded are not restored; the initial claim deadline is the only
+recorded one for those claims. Do not run old and new workers against the same
+queue.
 
 ### Run a worker
 
