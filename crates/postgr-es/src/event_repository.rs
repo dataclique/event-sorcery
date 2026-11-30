@@ -7,8 +7,9 @@ use cqrs_es::persist::{
 use serde_json::Value;
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, JobSeed, LeaseRenewal,
-    SnapshotUpdate, StreamIdentity, validate_expected_version,
+    ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, JobSeed, JobSettlement,
+    JobSettlementFoldError, LeaseRenewal, SnapshotUpdate, StreamIdentity,
+    validate_expected_version,
 };
 
 /// Pool-backed PostgreSQL repository for the CQRS persistence contract.
@@ -236,6 +237,7 @@ impl PostgresEventRepository {
 
     async fn commit(&self, request: CommitRequest<'_>) -> Result<(), PersistenceError> {
         let (stream, expected_version, events, snapshot, jobs) = request.check()?.into_parts();
+        let settlement = JobSettlement::from_events(events)?;
         let StreamIdentity {
             aggregate_type,
             aggregate_id,
@@ -245,6 +247,14 @@ impl PostgresEventRepository {
             .execute(&mut *transaction)
             .await
             .map_err(EngineError::from)?;
+
+        let locked_settlement = if let Some(settlement) = settlement {
+            let row = lock_settlement_checkpoint(&mut transaction, &aggregate_id).await?;
+            Some((settlement, row))
+        } else {
+            None
+        };
+        let is_settlement = locked_settlement.is_some();
 
         if let Some(expected_version) = expected_version {
             let actual: i64 = sqlx::query_scalar(
@@ -308,6 +318,18 @@ impl PostgresEventRepository {
             .map_err(write_error)?;
         }
 
+        if let Some((settlement, row)) = locked_settlement {
+            let expected = expected_version.ok_or(SettlementCheckpointError::MissingPredecessor)?;
+            update_settlement_checkpoint(
+                &mut transaction,
+                &aggregate_id,
+                expected,
+                row,
+                settlement,
+            )
+            .await?;
+        }
+
         for job in jobs {
             let event = job.event().map_err(EngineError::from)?;
             append_and_seed_job(&repository, &mut transaction, &event, || {
@@ -316,8 +338,83 @@ impl PostgresEventRepository {
             .await?;
         }
 
-        transaction.commit().await.map_err(write_error)?;
-        Ok(())
+        match transaction.commit().await {
+            Ok(()) => Ok(()),
+            Err(error) if is_settlement => Err(SettlementCheckpointError::from(error).into()),
+            Err(error) => Err(write_error(error).into()),
+        }
+    }
+}
+
+async fn lock_settlement_checkpoint(
+    transaction: &mut sqlx::PgConnection,
+    job_id: &str,
+) -> Result<Option<(i64, String)>, SettlementCheckpointError> {
+    // Follow claim and recovery's table-before-row order before appending.
+    sqlx::query("LOCK TABLE job_queue_projection IN ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
+        .await?;
+    let row = sqlx::query_as(
+        "SELECT version, payload::text FROM job_queue_projection WHERE view_id = $1 FOR UPDATE",
+    )
+    .bind(job_id)
+    .fetch_optional(transaction)
+    .await?;
+    Ok(row)
+}
+
+async fn update_settlement_checkpoint(
+    transaction: &mut sqlx::PgConnection,
+    job_id: &str,
+    expected: usize,
+    row: Option<(i64, String)>,
+    settlement: JobSettlement,
+) -> Result<(), SettlementCheckpointError> {
+    let expected = i64::try_from(expected)?;
+    let (version, checkpoint) = row.ok_or(SettlementCheckpointError::MissingQueueRow)?;
+    if version != expected {
+        return Err(SettlementCheckpointError::Version { version, expected });
+    }
+    let payload = settlement.fold(&checkpoint)?;
+    let updated = sqlx::query(
+        "UPDATE job_queue_projection
+         SET version = version + 1, payload = $2::jsonb, lease_until = NULL
+         WHERE view_id = $1",
+    )
+    .bind(job_id)
+    .bind(payload)
+    .execute(transaction)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(SettlementCheckpointError::UpdateSuppressed);
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SettlementCheckpointError {
+    #[error("job settlement has no event predecessor")]
+    MissingPredecessor,
+    #[error("job settlement has no queue row")]
+    MissingQueueRow,
+    #[error("job queue checkpoint is at {version}, expected {expected}")]
+    Version { version: i64, expected: i64 },
+    #[error("job settlement did not update its locked queue row")]
+    UpdateSuppressed,
+    #[error(transparent)]
+    Sql(#[from] sqlx::Error),
+    #[error(transparent)]
+    Sequence(#[from] std::num::TryFromIntError),
+    #[error(transparent)]
+    Fold(#[from] JobSettlementFoldError),
+}
+
+impl From<SettlementCheckpointError> for PersistenceError {
+    fn from(source: SettlementCheckpointError) -> Self {
+        match source {
+            SettlementCheckpointError::Sql(error) => EngineError::from(error).into(),
+            other => Self::UnknownError(Box::new(other)),
+        }
     }
 }
 

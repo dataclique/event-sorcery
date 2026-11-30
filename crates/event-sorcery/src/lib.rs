@@ -137,8 +137,8 @@ pub use engine::{
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
 pub use job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobStoreError, Label,
-    PreparedPendingJobs, StandaloneJob,
+    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
+    JobStoreError, Label, PreparedPendingJobs, StandaloneJob,
 };
 pub use job_backend::{
     Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,

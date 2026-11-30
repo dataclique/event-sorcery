@@ -629,6 +629,83 @@ pub enum JobStoreError {
     InvalidInstant(i64),
 }
 
+/// A canonical job outcome to apply to an encoded queue checkpoint.
+#[doc(hidden)]
+pub struct JobSettlement(JobEvent);
+
+impl JobSettlement {
+    /// Identifies a settlement command's outcome, excluding enqueue and claim events.
+    pub fn from_events(events: &[SerializedEvent]) -> Result<Option<Self>, JobSettlementFoldError> {
+        let Some(first) = events
+            .first()
+            .filter(|event| event.aggregate_type == JOB_AGGREGATE_TYPE)
+        else {
+            return Ok(None);
+        };
+        let event: JobEvent = serde_json::from_value(first.payload.clone())?;
+        if first.event_type != event.type_name() || first.event_version != JOB_EVENT_VERSION {
+            return Err(JobSettlementFoldError::InvalidEvent);
+        }
+        match event {
+            JobEvent::Enqueued { .. } | JobEvent::Claimed { .. } => Ok(None),
+            JobEvent::Succeeded
+            | JobEvent::RetryScheduled { .. }
+            | JobEvent::Rescheduled { .. }
+            | JobEvent::Dead { .. }
+                if events.len() == 1 =>
+            {
+                Ok(Some(Self(event)))
+            }
+            JobEvent::Succeeded
+            | JobEvent::RetryScheduled { .. }
+            | JobEvent::Rescheduled { .. }
+            | JobEvent::Dead { .. } => Err(JobSettlementFoldError::InvalidEvent),
+        }
+    }
+
+    /// Folds the outcome into the current live claim using the existing job transitions.
+    pub fn fold(self, checkpoint: &str) -> Result<String, JobSettlementFoldError> {
+        let state: Lifecycle<JobState> = serde_json::from_str(checkpoint)?;
+        let Lifecycle::Live(claim @ JobState::Claimed { .. }) = state else {
+            return Err(JobSettlementFoldError::NotClaimed);
+        };
+        let next =
+            JobState::evolve(&claim, &self.0)?.ok_or(JobSettlementFoldError::InvalidEvent)?;
+        Ok(serde_json::to_string(&Lifecycle::Live(next))?)
+    }
+}
+
+/// An invalid settlement event or encoded queue checkpoint.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[doc(hidden)]
+pub enum JobSettlementFoldError {
+    /// The batch is not one canonical job outcome event.
+    #[error("invalid job settlement event")]
+    InvalidEvent,
+    /// The queue checkpoint does not contain a live claim.
+    #[error("job settlement requires a claimed queue checkpoint")]
+    NotClaimed,
+    /// Encoding or decoding the durable job data failed.
+    #[error("invalid job settlement JSON")]
+    Json(#[from] serde_json::Error),
+    /// The job transition rejected the outcome.
+    #[error("cannot apply job settlement")]
+    Apply(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<JobError> for JobSettlementFoldError {
+    fn from(source: JobError) -> Self {
+        Self::Apply(Box::new(source))
+    }
+}
+
+impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
+    fn from(source: JobSettlementFoldError) -> Self {
+        Self::UnknownError(Box::new(source))
+    }
+}
+
 /// Decides what a claim transaction should do, given the row it re-read in-txn.
 ///
 /// The runnable check reads `read.lease_until_ms` -- the renewed projection
