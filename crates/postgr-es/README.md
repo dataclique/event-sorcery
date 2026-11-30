@@ -155,14 +155,14 @@ The `job` event stream is authoritative; `job_queue_projection` is derived
 state. The adapter's PostgreSQL conformance tests exercise the library-owned job
 fold through native projection recovery and indexed reads, without starting a
 worker. The tests use the same indexed `find` contract as other native
-projections: they locate a recovered job by `status`, `run_at` (Unix
-milliseconds), and whether `lease_until` is unset.
+projections: they locate a recovered claim by `status`, `run_at`, and the
+recorded `lease_until` deadline. Both time fields use Unix milliseconds.
 
-Recovery restores the lifecycle and the scheduled time of pending or claimed
-jobs. Catch-up leaves an existing lease column intact; recreating a missing row
-leaves that column unset. The deadline recorded in a claim event is audit data,
-not a lease that replay can restore. A failed or cancelled recovery does not
-publish a partial queue or advance the schema registry.
+When catch-up or rebuild replays a claimed job, it restores `lease_until` from
+`JobClaimed` and any subsequent `JobLeaseRenewed` events for that claim. This
+also restores the deadline when the queue row is missing. Jobs without an active
+claim have `lease_until` unset. A failed or cancelled recovery does not publish
+a partial queue or advance the schema registry.
 
 ### Job ownership
 
