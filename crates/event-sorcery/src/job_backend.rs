@@ -140,7 +140,7 @@ pub enum JobClaimResult {
     Skipped,
 }
 
-/// Result of extending a claim's projection-only lease.
+/// Result of requesting a durable lease extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobLeaseResult {
     /// The existing claim still owns the job.
@@ -958,16 +958,6 @@ fn poll_predicate(kind: &str, now_ms: i64) -> Predicate {
                     column: "lease_until".to_string(),
                     cmp: Cmp::Lt,
                     value: Some(Value::Int(now_ms)),
-                },
-            ],
-            // Claimed but the lease column is NULL (a rebuilt-but-unclaimed row).
-            vec![
-                kind_eq(),
-                status_eq("claimed"),
-                Term {
-                    column: "lease_until".to_string(),
-                    cmp: Cmp::IsNull,
-                    value: None,
                 },
             ],
         ],

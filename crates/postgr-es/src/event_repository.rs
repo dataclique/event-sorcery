@@ -1929,6 +1929,7 @@ mod tests {
                 },
                 payload: json!({"Live": {"Claimed": {"kind": "standalone", "payload": {},
                     "worker": worker, "claim_id": claim_id, "run_at": run_at,
+                    "lease_until": lease_until_ms,
                     "attempt": 0, "claims": 1}}})
                 .to_string(),
                 lease_until_ms,
@@ -2237,7 +2238,7 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(row, (2, "claimed".to_owned(), renewed_deadline));
+        assert_eq!(row, (3, "claimed".to_owned(), renewed_deadline));
         let claims: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT sequence, (payload #>> '{Claimed,lease_until}')::BIGINT FROM events
              WHERE aggregate_type = 'job' AND aggregate_id = $1 AND event_type = 'JobClaimed'",
@@ -2366,7 +2367,7 @@ mod tests {
         // The original event deadline has elapsed, but the renewed lease has not.
         assert!(matches!(claim_at(first_deadline).await.unwrap(), Skip));
         let reclaim_at = first_deadline + 1;
-        assert!(matches!(claim_at(reclaim_at).await.unwrap(), Won(3)));
+        assert!(matches!(claim_at(reclaim_at).await.unwrap(), Won(4)));
         let second_deadline = reclaim_at + lease_ms;
         assert!(matches!(
             repository
@@ -2381,7 +2382,7 @@ mod tests {
             Abandoned
         ));
 
-        for sequence in [3, 4] {
+        for sequence in [4, 5] {
             assert!(matches!(
                 repository
                     .renew_job(&job_key, sequence, second_deadline + 2)
@@ -2401,7 +2402,7 @@ mod tests {
         assert_eq!(
             terminal,
             (
-                4,
+                5,
                 "dead".to_owned(),
                 None,
                 json!({"Live": {"Dead": {"kind": "standalone", "reason": "Abandoned"}}})
@@ -2424,14 +2425,15 @@ mod tests {
             [
                 (1, "JobEnqueued"),
                 (2, "JobClaimed"),
-                (3, "JobClaimed"),
-                (4, "JobDead")
+                (3, "JobLeaseRenewed"),
+                (4, "JobClaimed"),
+                (5, "JobDead")
             ]
         );
     }
 
     #[sqlx::test(migrations = false)]
-    async fn queue_replays_a_claim_without_recreating_its_lease(pool: PgPool) {
+    async fn replay_restores_the_recorded_claim_deadline_not_the_legacy_sidecar(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
@@ -2485,10 +2487,11 @@ mod tests {
         let claimed = json!({"Claimed": {
             "kind": "standalone", "payload": payload, "run_at": run_at,
             "worker": "worker:01HF7YAT000000000000000001",
-            "claim_id": "01HF7YAT000000000000000002", "attempt": 0, "claims": 1
+            "claim_id": "01HF7YAT000000000000000002", "attempt": 0, "claims": 1,
+            "lease_until": audit_deadline
         }});
-        for lease in [Some(renewed_deadline), Some(renewed_deadline), None] {
-            if lease.is_none() {
+        for rebuild in [false, false, true] {
+            if rebuild {
                 let deleted = sqlx::query("DELETE FROM job_queue_projection WHERE view_id = $1")
                     .bind(job_id.to_string())
                     .execute(&pool)
@@ -2507,7 +2510,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(row, (2, lease));
+            assert_eq!(row, (2, Some(audit_deadline)));
         }
 
         // Each decoy differs from the match in exactly one queried column.
@@ -2565,8 +2568,8 @@ mod tests {
                 },
                 Term {
                     column: "lease_until".to_string(),
-                    cmp: Cmp::IsNull,
-                    value: None,
+                    cmp: Cmp::Eq,
+                    value: Some(IndexedValue::Int(audit_deadline)),
                 },
             ]],
         };
@@ -2763,7 +2766,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(row, (3, "done".to_owned(), Some(run_at + lease_ms)));
+        assert_eq!(row, (3, "done".to_owned(), None));
     }
 
     #[sqlx::test(migrations = false)]

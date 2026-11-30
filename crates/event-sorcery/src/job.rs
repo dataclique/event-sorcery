@@ -455,9 +455,8 @@ impl EventSourced for JobState {
     type Jobs = Nil;
 
     const PROJECTION: Table = Table("job_queue_projection");
-    // 2: terminal states carry the job kind so queue rows stay
-    // attributable after completion or death.
-    const SCHEMA_VERSION: u64 = 2;
+    // Rebuild legacy snapshots and queue rows that omitted the recorded lease.
+    const SCHEMA_VERSION: u64 = 3;
     const AGGREGATE_TYPE: &'static str = JOB_AGGREGATE_TYPE;
     const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
     const SNAPSHOT_SIZE: usize = 10;
@@ -794,9 +793,7 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
 
 /// Decides what a claim transaction should do, given the row it re-read in-txn.
 ///
-/// The runnable check reads `read.lease_until_ms` -- the renewed projection
-/// column, NOT a folded event lease -- which is the entire reason the claim is a
-/// backend transaction rather than an `execute(Claim)` command.
+/// The runnable check uses the event-derived deadline in the locked checkpoint.
 pub(crate) fn plan_claim(
     job_id: &str,
     read: Option<ClaimRead>,
@@ -823,13 +820,9 @@ pub(crate) fn plan_claim(
         return ClaimDecision::Skip;
     };
 
-    // Runnable keys on the STATE, not on whether the lease column is set: the
-    // reactor never clears lease_until, so a pending row can carry a stale lease
-    // from a prior claim. A Pending consults run_at; a Claimed consults the lease
-    // column (NULL means a rebuilt-but-unclaimed row, which is reclaimable).
     let runnable = match &state {
         JobState::Pending { run_at, .. } => run_at.timestamp_millis() <= now_ms,
-        JobState::Claimed { .. } => read.lease_until_ms.is_none_or(|lease| lease < now_ms),
+        JobState::Claimed { lease_until, .. } => lease_until.timestamp_millis() < now_ms,
         JobState::Done { .. } | JobState::Dead { .. } => false,
     };
     if !runnable {
