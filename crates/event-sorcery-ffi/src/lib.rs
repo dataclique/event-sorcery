@@ -1347,7 +1347,7 @@ impl ClaimRenewal<'_> {
             drop(registry);
             return Err(AbiError::State("renewing claim is no longer retained"));
         };
-        retained.lease_until_ms = lease_until_ms;
+        retained.lease_until_ms = retained.lease_until_ms.max(lease_until_ms);
         retained.state = ClaimState::Available;
         drop(registry);
         self.state = ClaimOperationState::Completed;
@@ -3795,6 +3795,29 @@ mod tests {
             ES_OK
         );
         assert_eq!(renewal, 0);
+        let mut shorter_encoded = encode_request(&(1_u8, OpaqueBytes(token.clone()), 50_000_i64));
+        let shorter = caller_buffer(&mut shorter_encoded);
+        assert_eq!(
+            unsafe {
+                es_job_renew(
+                    &raw mut store,
+                    &raw const shorter,
+                    &raw mut renewal,
+                    &raw mut error,
+                )
+            },
+            ES_OK
+        );
+        assert_eq!(renewal, 0);
+        let Ok(lease) = EsStore::acquire(&raw mut store) else {
+            panic!("open store must be acquirable");
+        };
+        let retained_token = ClaimToken::try_from(token.clone()).unwrap();
+        assert_eq!(
+            lease.inner.claims.lock().unwrap().retained[&retained_token].lease_until_ms,
+            60_000,
+        );
+        drop(lease);
 
         let mut tampered = token.clone();
         tampered[0] ^= 1;
