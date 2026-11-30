@@ -19,8 +19,8 @@ use tokio::{
 
 use event_sorcery::{
     Clock, DeadReason, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
-    JobSettlementResult, JobWorkerConfig, Label, PersistenceBackend, StandaloneJob,
-    build_supervised_worker,
+    JobRuntimeError, JobSettlementResult, JobWorkerConfig, Label, PersistenceBackend,
+    StandaloneJob, build_supervised_worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -542,6 +542,70 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
     else {
         panic!("an already-running runtime must be able to reclaim the rolled-back settlement");
     };
+}
+
+#[sqlx::test(migrations = false)]
+async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(pool: PgPool) {
+    let backend = PostgresBackend { pool: pool.clone() };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let run_at = 1_700_000_000_000_i64;
+    let job_id = JobId::new();
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            WorkerProbe::KIND.to_owned(),
+            serde_json::json!({"value": 7}),
+            run_at,
+        )
+        .await
+        .unwrap();
+    let JobClaimResult::Claimed(claim) = runtime
+        .claim_job(job_id, "settling", run_at, 1_000, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected an active claim");
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_settlement_append() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'serialization failure at settlement append' USING ERRCODE = '40001';
+         END;
+         $$;
+         CREATE TRIGGER reject_settlement_append BEFORE INSERT ON events FOR EACH ROW
+         WHEN (NEW.aggregate_type = 'job' AND NEW.event_type = 'JobSucceeded')
+         EXECUTE FUNCTION reject_settlement_append();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let failure = runtime
+        .acknowledge_job(claim.handle.clone())
+        .await
+        .unwrap_err();
+    let JobRuntimeError::Aggregate(source) = failure else {
+        panic!("expected a transient aggregate error, got {failure:?}");
+    };
+    let sql_error = source.downcast_ref::<sqlx::Error>().unwrap();
+    assert_eq!(
+        sql_error.as_database_error().unwrap().code().as_deref(),
+        Some("40001")
+    );
+    assert_eq!(
+        event_types(&pool, job_id).await.unwrap(),
+        ["JobEnqueued", "JobClaimed"]
+    );
+
+    sqlx::query("DROP TRIGGER reject_settlement_append ON events")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.acknowledge_job(claim.handle).await.unwrap(),
+        JobSettlementResult::Applied
+    );
 }
 
 async fn install_success_blocker(pool: &PgPool) -> Result<(), sqlx::Error> {

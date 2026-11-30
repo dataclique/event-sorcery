@@ -254,10 +254,14 @@ impl PostgresEventRepository {
         } else {
             None
         };
-        let is_settlement = locked_settlement.is_some();
+        let write_context = if locked_settlement.is_some() {
+            WriteContext::Settlement
+        } else {
+            WriteContext::Ordinary
+        };
 
         if let Some(expected_version) = expected_version {
-            let actual: i64 = sqlx::query_scalar(
+            let actual = match sqlx::query_scalar::<_, i64>(
                 r"
                 SELECT GREATEST(
                     COALESCE((SELECT MAX(sequence) FROM events
@@ -271,7 +275,10 @@ impl PostgresEventRepository {
             .bind(&aggregate_id)
             .fetch_one(&mut *transaction)
             .await
-            .map_err(write_error)?;
+            {
+                Ok(actual) => actual,
+                Err(error) => return Err(write_context.sql_error(error).into()),
+            };
             validate_expected_version(
                 expected_version,
                 usize::try_from(actual).map_err(EngineError::from)?,
@@ -279,11 +286,12 @@ impl PostgresEventRepository {
         }
 
         let repository = self.official();
-        repository
+        if let Err(error) = repository
             .append_serialized_events_in(&mut transaction, &aggregate_type, events)
             .await
-            .map_err(PersistenceError::from)
-            .map_err(adapter_error)?;
+        {
+            return Err(write_context.adapter_error(error.into()));
+        }
         if let Some(snapshot) = snapshot {
             let snapshot = snapshot.prepare(events)?;
             let previous = repository
@@ -299,15 +307,17 @@ impl PostgresEventRepository {
                 current_sequence: snapshot.last_sequence,
                 current_snapshot: snapshot.snapshot_version,
             };
-            let rows = repository
+            let rows = match repository
                 .persist_snapshot_in(&mut transaction, &aggregate_type, &snapshot)
                 .await
-                .map_err(PersistenceError::from)
-                .map_err(adapter_error)?;
+            {
+                Ok(rows) => rows,
+                Err(error) => return Err(write_context.adapter_error(error.into())),
+            };
             if rows != 1 {
                 return Err(EngineError::OptimisticLock.into());
             }
-            sqlx::query(
+            if let Err(error) = sqlx::query(
                 "UPDATE snapshots SET timestamp = CURRENT_TIMESTAMP \
                 WHERE aggregate_type = $1 AND aggregate_id = $2",
             )
@@ -315,7 +325,9 @@ impl PostgresEventRepository {
             .bind(&aggregate_id)
             .execute(&mut *transaction)
             .await
-            .map_err(write_error)?;
+            {
+                return Err(write_context.sql_error(error).into());
+            }
         }
 
         if let Some((settlement, row)) = locked_settlement {
@@ -340,8 +352,7 @@ impl PostgresEventRepository {
 
         match transaction.commit().await {
             Ok(()) => Ok(()),
-            Err(error) if is_settlement => Err(SettlementCheckpointError::from(error).into()),
-            Err(error) => Err(write_error(error).into()),
+            Err(error) => Err(write_context.sql_error(error).into()),
         }
     }
 }
@@ -470,36 +481,52 @@ pub enum PostgresBackendError {
 }
 
 pub(crate) fn adapter_error(error: PersistenceError) -> PersistenceError {
-    match error {
-        PersistenceError::UnknownError(source) => match source.downcast::<sqlx::Error>() {
-            Ok(source) => write_error(*source).into(),
-            Err(source) => PersistenceError::UnknownError(source),
-        },
-        other => other,
-    }
+    WriteContext::Ordinary.adapter_error(error)
 }
 
 fn write_error(error: sqlx::Error) -> EngineError {
-    use EngineError::{OptimisticLock, Sql};
+    WriteContext::Ordinary.sql_error(error)
+}
 
-    match error.as_database_error() {
-        Some(source)
-            if source.code().as_deref() == Some("40001")
-                || source.code().as_deref() == Some("40P01") =>
-        {
-            OptimisticLock
+enum WriteContext {
+    Ordinary,
+    Settlement,
+}
+
+impl WriteContext {
+    fn adapter_error(&self, error: PersistenceError) -> PersistenceError {
+        match error {
+            PersistenceError::UnknownError(source) => match source.downcast::<sqlx::Error>() {
+                Ok(source) => self.sql_error(*source).into(),
+                Err(source) => PersistenceError::UnknownError(source),
+            },
+            other => other,
         }
-        Some(source) if source.is_unique_violation() => {
-            match (source.table(), source.constraint()) {
-                (Some("events"), Some("events_pkey"))
-                | (Some("snapshots"), Some("snapshots_pkey"))
-                | (Some("job_queue_projection"), Some("job_queue_projection_pkey")) => {
-                    OptimisticLock
+    }
+
+    fn sql_error(&self, error: sqlx::Error) -> EngineError {
+        use EngineError::{OptimisticLock, Sql};
+
+        match error.as_database_error() {
+            Some(source) if matches!(source.code().as_deref(), Some("40001" | "40P01")) => {
+                match self {
+                    Self::Ordinary => OptimisticLock,
+                    // A transaction abort does not establish that another claim won.
+                    Self::Settlement => Sql(error),
                 }
-                _ => Sql(error),
             }
+            Some(source) if source.is_unique_violation() => {
+                match (source.table(), source.constraint()) {
+                    (Some("events"), Some("events_pkey"))
+                    | (Some("snapshots"), Some("snapshots_pkey"))
+                    | (Some("job_queue_projection"), Some("job_queue_projection_pkey")) => {
+                        OptimisticLock
+                    }
+                    _ => Sql(error),
+                }
+            }
+            Some(_) | None => Sql(error),
         }
-        Some(_) | None => Sql(error),
     }
 }
 
