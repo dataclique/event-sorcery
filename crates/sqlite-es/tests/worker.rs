@@ -746,6 +746,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_rebuilds_a_current_version_legacy_queue_row() {
+        let pool = create_test_pool().await.unwrap();
+        let backend = SqliteBackend { pool: pool.clone() };
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let job_id = enqueue(&runtime, 1_000).await;
+        let JobClaimResult::Claimed(claimed) = runtime
+            .claim_job(job_id, "legacy", 1_000, 30_000, 50)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a live claim");
+        };
+        drop(runtime);
+        sqlite_es::Reconciler::new(pool.clone())
+            .record_target(&SchemaTarget::new("job", 2, CompactionPolicy::Retain))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE job_queue_projection SET
+                payload = json_remove(payload, '$.Live.Claimed.lease_until'), lease_until = 60000
+             WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let upgraded = JobRuntime::build(backend).await.unwrap();
+        assert_eq!(
+            upgraded.poll_jobs(TestJob::KIND, 31_001, 10).await.unwrap(),
+            [job_id.to_string()]
+        );
+        assert_eq!(
+            upgraded.renew_job(&claimed.handle, 70_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        assert_eq!(
+            event_types(&pool, &job_id).await,
+            ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
+        );
+    }
+
+    #[tokio::test]
     async fn job_queue_rebuilds_from_the_job_event_stream() {
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })

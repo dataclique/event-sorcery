@@ -438,7 +438,11 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         command: JobCommand,
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
         let settled = settled_outcome(&command);
-        match classify_settlement(self.jobs.send(job_id, command).await) {
+        let deadline = Instant::now() + SETTLEMENT_TIMEOUT;
+        let verdict = settlement_attempt(&self.jobs, job_id, command, deadline)
+            .await
+            .map_err(|elapsed| JobRuntimeError::Aggregate(Box::new(elapsed)))?;
+        match verdict {
             SettlementVerdict::Applied => Ok(JobSettlementResult::Applied),
             SettlementVerdict::Fenced => {
                 report_fenced_settlement(*job_id, settled);
@@ -1213,10 +1217,8 @@ const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Acks the outcome by sending a fenced [`JobCommand`], retrying transient errors
 /// while the lease is held. The ack is fenced two ways: the command's `claim_id`
-/// (a re-claimer changed the live claim, so `transition` returns
-/// [`JobError::Fenced`]) and, as a backstop, the events UNIQUE (a concurrent ack
-/// took the next sequence -> [`AggregateError::AggregateConflict`]). Either fence
-/// on a *successful* job is a double-execution alarm.
+/// rejects a replacement claim. A concurrent renewal may advance the stream
+/// without changing the owner, so a version conflict must re-evaluate the command.
 async fn ack<Backend: EventBackend>(
     jobs: &Store<JobState, Backend>,
     config: &JobWorkerConfig,
@@ -1229,8 +1231,7 @@ async fn ack<Backend: EventBackend>(
     let deadline = Instant::now() + SETTLEMENT_TIMEOUT;
 
     loop {
-        let result = timeout_at(deadline, jobs.send(&ctx.job_id, command.clone())).await?;
-        match classify_settlement(result) {
+        match settlement_attempt(jobs, &ctx.job_id, command.clone(), deadline).await? {
             SettlementVerdict::Applied => return Ok(()),
             SettlementVerdict::Fenced => {
                 report_fenced_settlement(ctx.job_id, settled);
@@ -1279,15 +1280,27 @@ enum SettledOutcome {
     Unsuccessful,
 }
 
-fn classify_settlement(result: Result<(), SendError<JobState>>) -> SettlementVerdict {
-    match result {
-        Ok(()) => SettlementVerdict::Applied,
-        Err(
-            AggregateError::UserError(LifecycleError::Apply(JobError::Fenced))
-            | AggregateError::AggregateConflict,
-        ) => SettlementVerdict::Fenced,
-        Err(AggregateError::DatabaseConnectionError(error)) => SettlementVerdict::Transient(error),
-        Err(error) => SettlementVerdict::Rejected(error),
+async fn settlement_attempt<Backend: EventBackend>(
+    jobs: &Store<JobState, Backend>,
+    job_id: &JobId,
+    command: JobCommand,
+    deadline: Instant,
+) -> Result<SettlementVerdict, tokio::time::error::Elapsed> {
+    loop {
+        let result = timeout_at(deadline, jobs.send(job_id, command.clone())).await?;
+        match result {
+            Ok(()) => return Ok(SettlementVerdict::Applied),
+            Err(AggregateError::UserError(LifecycleError::Apply(JobError::Fenced))) => {
+                return Ok(SettlementVerdict::Fenced);
+            }
+            Err(AggregateError::AggregateConflict) => {
+                timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY)).await?;
+            }
+            Err(AggregateError::DatabaseConnectionError(error)) => {
+                return Ok(SettlementVerdict::Transient(error));
+            }
+            Err(error) => return Ok(SettlementVerdict::Rejected(error)),
+        }
     }
 }
 

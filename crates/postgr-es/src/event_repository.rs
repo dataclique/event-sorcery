@@ -604,9 +604,10 @@ mod tests {
     use tokio::time::timeout;
 
     use event_sorcery::{
-        CompactionPolicy, Effect, EventBackend, EventSourced, JobId, JobSeed, Never, Nil,
-        PersistenceBackend, StoreBuilder, buffer_pending_job, find_recovered_jobs, plan_test_claim,
-        recover_job_queue_row, with_pending_jobs,
+        CompactionPolicy, Effect, EventBackend, EventSourced, JobClaimResult, JobId,
+        JobLeaseResult, JobRuntime, JobSeed, JobSettlementResult, Never, Nil, PersistenceBackend,
+        SchemaRegistryWriter, SchemaTarget, StoreBuilder, buffer_pending_job, find_recovered_jobs,
+        plan_test_claim, recover_job_queue_row, with_pending_jobs,
     };
     use indexed_query::{Cmp, Predicate, Term, Value as IndexedValue};
 
@@ -1811,6 +1812,96 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn settlement_rechecks_the_claim_after_a_same_owner_renewal(pool: PgPool) {
+        let writer_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let backend = PostgresBackend {
+            pool: writer_pool.clone(),
+        };
+        backend.bootstrap_persistence().await.unwrap();
+        let runtime = JobRuntime::build(backend).await.unwrap();
+        let job_id = JobId::new();
+        let job_key = job_id.to_string();
+        runtime
+            .enqueue_job_payload(job_id, "standalone".to_owned(), json!({}), 1_000)
+            .await
+            .unwrap();
+        let JobClaimResult::Claimed(claim) = runtime
+            .claim_job(job_id, "worker", 1_000, 30_000, 10)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a live claim");
+        };
+        let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&writer_pool)
+            .await
+            .unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        sqlx::query("LOCK TABLE job_queue_projection IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let handle = claim.handle.clone();
+        let progress = runtime.clone();
+        let mut ack = tokio::spawn(async move { progress.acknowledge_job(handle).await });
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = Box::pin(wait_for_blocker(&pool, writer_pid, blocker_pid, "LOCK TABLE job_queue_projection%")) => {},
+                result = &mut ack => panic!("settlement did not reach the queue lock: {result:?}"),
+            }
+        }).await.unwrap();
+
+        let checkpoint = super::ClaimRead {
+            version: 2,
+            payload: sqlx::query_scalar(
+                "SELECT payload::text FROM job_queue_projection WHERE view_id = $1",
+            )
+            .bind(&job_key)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap(),
+            lease_until_ms: Some(31_000),
+        };
+        let renewal = super::plan_job_renewal(&job_key, &checkpoint, 60_000)
+            .unwrap()
+            .unwrap();
+        PostgresEventRepository { pool: pool.clone() }
+            .official()
+            .append_serialized_events_in(&mut blocker, "job", &[renewal.event])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE job_queue_projection SET version = 3, payload = $2::jsonb, lease_until = 60000 WHERE view_id = $1")
+            .bind(&job_key).bind(renewal.payload).execute(&mut *blocker).await.unwrap();
+        blocker.commit().await.unwrap();
+
+        assert_eq!(ack.await.unwrap().unwrap(), JobSettlementResult::Applied);
+        assert_eq!(
+            runtime.acknowledge_job(claim.handle).await.unwrap(),
+            JobSettlementResult::Fenced
+        );
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT event_type FROM events WHERE aggregate_type = 'job' AND aggregate_id = $1 ORDER BY sequence",
+        ).bind(&job_key).fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            events,
+            [
+                "JobEnqueued",
+                "JobClaimed",
+                "JobLeaseRenewed",
+                "JobSucceeded"
+            ]
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn encoded_enqueue_commits_event_and_seed_together(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let repository = PostgresEventRepository { pool: pool.clone() };
@@ -2453,6 +2544,56 @@ mod tests {
                 (5, "JobDead")
             ]
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn upgrade_rebuilds_a_current_version_legacy_queue_row(pool: PgPool) {
+        let backend = PostgresBackend { pool: pool.clone() };
+        backend.bootstrap_persistence().await.unwrap();
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let job_id = JobId::new();
+        runtime
+            .enqueue_job_payload(job_id, "legacy".to_owned(), json!({}), 1_000)
+            .await
+            .unwrap();
+        let JobClaimResult::Claimed(claim) = runtime
+            .claim_job(job_id, "legacy", 1_000, 30_000, 50)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a live claim");
+        };
+        drop(runtime);
+        SchemaRegistryWriter::new(backend.event_repo(CompactionPolicy::Retain))
+            .record(&SchemaTarget::new("job", 2, CompactionPolicy::Retain))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE job_queue_projection SET payload = payload #- '{Live,Claimed,lease_until}',
+                 lease_until = 60000 WHERE view_id = $1",
+        )
+        .bind(job_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let upgraded = JobRuntime::build(backend).await.unwrap();
+        assert_eq!(
+            upgraded.poll_jobs("legacy", 31_001, 10).await.unwrap(),
+            [job_id.to_string()]
+        );
+        assert_eq!(
+            upgraded.renew_job(&claim.handle, 70_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        let row: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (3, Some(70_000)));
     }
 
     #[sqlx::test(migrations = false)]
