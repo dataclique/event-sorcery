@@ -182,7 +182,11 @@ impl PostgresEventRepository {
     ) -> Result<LeaseRenewal, sqlx::Error> {
         let updated = sqlx::query(
             "UPDATE job_queue_projection SET lease_until = GREATEST(lease_until, $3)
-             WHERE view_id = $1 AND version = $2 AND status = 'claimed'",
+             WHERE view_id = $1 AND version = $2 AND status = 'claimed'
+               AND NOT EXISTS (
+                   SELECT 1 FROM events
+                   WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence > $2
+               )",
         )
         .bind(job_id)
         .bind(claim_seq)
@@ -2523,6 +2527,13 @@ mod tests {
             .await
             .unwrap();
         transaction.commit().await.unwrap();
+        assert!(matches!(
+            repository
+                .renew_job(&job_key, claim_sequence, run_at + 20_000)
+                .await
+                .unwrap(),
+            event_sorcery::LeaseRenewal::Lost
+        ));
         assert_eq!(
             recover_job_queue_row(&backend, &job_id).await.unwrap(),
             Some(json!({"Done": {"kind": "standalone"}}))
