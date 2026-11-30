@@ -1,6 +1,6 @@
 # 0017. Atomic PostgreSQL job settlement
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-29
 - Issue: [#156](https://github.com/dataclique/event-sorcery/issues/156)
 
