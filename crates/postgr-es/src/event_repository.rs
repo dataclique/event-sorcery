@@ -176,7 +176,7 @@ impl PostgresEventRepository {
         new_lease_until_ms: i64,
     ) -> Result<LeaseRenewal, sqlx::Error> {
         let updated = sqlx::query(
-            "UPDATE job_queue_projection SET lease_until = $3
+            "UPDATE job_queue_projection SET lease_until = GREATEST(lease_until, $3)
              WHERE view_id = $1 AND version = $2 AND status = 'claimed'",
         )
         .bind(job_id)
@@ -2010,6 +2010,10 @@ mod tests {
         assert!(matches!(
             second.renew_job(job_key, 1, lease_until_ms).await.unwrap(),
             Lost
+        ));
+        assert!(matches!(
+            second.renew_job(job_key, 2, lease_until_ms).await.unwrap(),
+            Held
         ));
         let row: (i64, String, i64) = sqlx::query_as(
             "SELECT version, status, lease_until FROM job_queue_projection WHERE view_id = $1",
