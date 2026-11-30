@@ -8,9 +8,9 @@
 //!
 //! A job is its own event stream (`aggregate_type = "job"`): [`JobState`] is an
 //! [`EventSourced`] aggregate, so the claim/ack lifecycle rides cqrs-es. The
-//! claim itself is a backend transaction ([`crate::EventBackend::claim`]) because
-//! the live lease is projection-only (see [ADR-0006]); the ack (succeed / retry /
-//! dead) is a [`JobCommand`] fenced on the [`ClaimId`] of the claim that ran it.
+//! claim itself is a backend transaction ([`crate::EventBackend::claim`]) so
+//! the queue decision and event append use the same locked checkpoint. The ack
+//! (succeed / retry / dead) is fenced on the [`ClaimId`] of the claim that ran it.
 //!
 //! [ADR-0006]: ../../adrs/0006-cqrs-native-durable-jobs.md
 
@@ -286,8 +286,6 @@ pub(crate) enum JobEvent {
         run_at: DateTime<Utc>,
     },
     /// A worker took the job under claim `claim_id`, leased until `lease_until`.
-    /// `lease_until` is retained for audit; the live lease is the projection
-    /// column, so the fold drops it from [`JobState`].
     Claimed {
         worker: WorkerId,
         claim_id: ClaimId,
@@ -355,10 +353,8 @@ impl DomainEvent for JobEvent {
 
 /// The folded state of a durable job -- the [`EventSourced`] entity.
 ///
-/// `Claimed` carries no `lease_until`: the live lease lives only in the
-/// `job_queue_projection` projection column (D1), so it cannot be folded from the event
-/// stream. `claims` counts claim attempts (the D5 budget), folded because
-/// `transition` sees only `&self`.
+/// A claim deadline comes from the durable job stream. `claims` counts claim
+/// attempts, independently of the number of completed failures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum JobState {
     /// Runnable at `run_at`; `attempt` counts attempts that have already failed.
@@ -376,6 +372,8 @@ pub(crate) enum JobState {
         payload: serde_json::Value,
         worker: WorkerId,
         claim_id: ClaimId,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        lease_until: DateTime<Utc>,
         #[serde(with = "chrono::serde::ts_milliseconds")]
         run_at: DateTime<Utc>,
         attempt: u32,
@@ -477,8 +475,7 @@ impl EventSourced for JobState {
     fn evolve(entity: &Self, event: &JobEvent) -> Result<Option<Self>, JobError> {
         let next = match (entity, event) {
             // Claim or lease-expiry re-claim: adopt the new claim, count it, keep
-            // the attempt (a crash is not a failed attempt). The event's
-            // lease_until is dropped -- the live lease is projection-only.
+            // the attempt: a crash is not a failed attempt.
             (
                 Self::Pending {
                     kind,
@@ -496,13 +493,16 @@ impl EventSourced for JobState {
                     ..
                 },
                 JobEvent::Claimed {
-                    worker, claim_id, ..
+                    worker,
+                    claim_id,
+                    lease_until,
                 },
             ) => Self::Claimed {
                 kind: kind.clone(),
                 payload: payload.clone(),
                 worker: worker.clone(),
                 claim_id: claim_id.clone(),
+                lease_until: *lease_until,
                 run_at: *run_at,
                 attempt: *attempt,
                 claims: claims + 1,
@@ -800,6 +800,7 @@ pub(crate) fn plan_claim(
         payload: payload.clone(),
         worker: worker.clone(),
         claim_id: claim_id.clone(),
+        lease_until,
         run_at,
         attempt,
         claims: claims + 1,
@@ -1108,6 +1109,7 @@ mod tests {
             payload: serde_json::json!({}),
             worker: WorkerId::new("w"),
             claim_id: ClaimId(claim_id.to_string()),
+            lease_until: at(100),
             run_at: at(0),
             attempt: 0,
             claims,
@@ -1233,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn evolve_claim_increments_claims_and_drops_the_lease() {
+    fn evolve_claim_increments_claims_and_retains_the_recorded_lease() {
         let pending = JobState::Pending {
             kind: JobKind::new("send-email"),
             payload: serde_json::json!({}),
@@ -1248,14 +1250,17 @@ mod tests {
         };
 
         let next = JobState::evolve(&pending, &event).unwrap().unwrap();
+        let encoded = serde_json::to_value(&next).unwrap();
+        assert_eq!(
+            encoded["Claimed"]["lease_until"],
+            serde_json::json!(100_000)
+        );
         let JobState::Claimed {
             claims, claim_id, ..
         } = next
         else {
             panic!("expected Claimed");
         };
-        // The fold counts the claim and adopts its id; the event's lease_until is
-        // intentionally not folded -- the live lease is the projection column.
         assert_eq!(claims, 1);
         assert_eq!(claim_id, ClaimId("c".to_string()));
     }
@@ -1356,6 +1361,7 @@ mod tests {
                 payload: serde_json::json!({}),
                 worker: WorkerId::new("property-worker"),
                 claim_id: ClaimId("property-claim".to_string()),
+                lease_until: at(100),
                 run_at: at(0),
                 attempt,
                 claims,
