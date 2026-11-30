@@ -326,7 +326,7 @@ impl PostgresEventRepository {
             .execute(&mut *transaction)
             .await
             {
-                return Err(write_context.sql_error(error).into());
+                return Err(write_context.persistence_error(error));
             }
         }
 
@@ -352,7 +352,7 @@ impl PostgresEventRepository {
 
         match transaction.commit().await {
             Ok(()) => Ok(()),
-            Err(error) => Err(write_context.sql_error(error).into()),
+            Err(error) => Err(write_context.persistence_error(error)),
         }
     }
 }
@@ -423,7 +423,9 @@ enum SettlementCheckpointError {
 impl From<SettlementCheckpointError> for PersistenceError {
     fn from(source: SettlementCheckpointError) -> Self {
         match source {
-            SettlementCheckpointError::Sql(error) => EngineError::from(error).into(),
+            SettlementCheckpointError::Sql(error) => {
+                WriteContext::Settlement.persistence_error(error)
+            }
             other => Self::UnknownError(Box::new(other)),
         }
     }
@@ -497,10 +499,25 @@ impl WriteContext {
     fn adapter_error(&self, error: PersistenceError) -> PersistenceError {
         match error {
             PersistenceError::UnknownError(source) => match source.downcast::<sqlx::Error>() {
-                Ok(source) => self.sql_error(*source).into(),
+                Ok(source) => self.persistence_error(*source),
                 Err(source) => PersistenceError::UnknownError(source),
             },
             other => other,
+        }
+    }
+
+    fn persistence_error(&self, error: sqlx::Error) -> PersistenceError {
+        match self.sql_error(error) {
+            EngineError::Sql(error)
+                if let Self::Settlement = self
+                    && error
+                        .as_database_error()
+                        .and_then(|source| source.code())
+                        .is_some_and(|code| code.starts_with("23")) =>
+            {
+                PersistenceError::UnknownError(Box::new(error))
+            }
+            classified => classified.into(),
         }
     }
 

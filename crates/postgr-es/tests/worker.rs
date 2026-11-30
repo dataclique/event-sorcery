@@ -100,13 +100,12 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
         event_types(&pool, job_id).await.unwrap(),
         ["JobEnqueued", "JobClaimed", "JobSucceeded"]
     );
-    let checkpoint: (i64, Option<i64>) = sqlx::query_as(
-        "SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1",
-    )
-    .bind(&job_key)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let checkpoint: (i64, Option<i64>) =
+        sqlx::query_as("SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1")
+            .bind(&job_key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(checkpoint, (3, None));
 }
 
@@ -613,6 +612,56 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
     assert_eq!(
         runtime.acknowledge_job(claim.handle).await.unwrap(),
         JobSettlementResult::Applied
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn permanent_checkpoint_rejection_releases_the_worker_slot(pool: PgPool) {
+    let backend = PostgresBackend { pool: pool.clone() };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let rejected = JobId::new();
+    let next = JobId::new();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE job_queue_projection ADD CONSTRAINT reject_first_success
+         CHECK (status != 'done' OR view_id != '{rejected}')"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (job_id, run_at) in [(rejected, 1), (next, 2)] {
+        runtime
+            .enqueue_job_payload(
+                job_id,
+                WorkerProbe::KIND.to_owned(),
+                serde_json::json!({"value": 7}),
+                run_at,
+            )
+            .await
+            .unwrap();
+    }
+    let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
+    let config = JobWorkerConfig {
+        max_concurrency: 1,
+        ..JobWorkerConfig::default()
+    };
+    let monitor =
+        build_supervised_worker!(runtime, config, Clock::system(), { WorkerProbe => sender });
+    let completed_bodies = async {
+        assert_eq!(received.recv().await, Some((rejected, 7)));
+        assert_eq!(received.recv().await, Some((next, 7)));
+        Ok(())
+    };
+    timeout(
+        Duration::from_secs(3),
+        Box::pin(monitor.run_with_signal(completed_bodies)),
+    )
+    .await
+    .expect("a permanent settlement rejection must not retain the slot")
+    .unwrap();
+    assert_eq!(
+        event_types(&pool, rejected).await.unwrap(),
+        ["JobEnqueued", "JobClaimed"]
     );
 }
 
