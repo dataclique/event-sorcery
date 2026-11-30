@@ -282,7 +282,10 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         max_claims: u32,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
         let worker = WorkerId::new(worker_name);
-        self.claim_job_as(job_id, &worker, now_ms, lease_ms, max_claims)
+        if !valid_claim_deadline(now_ms, lease_ms) {
+            return Err(JobRuntimeError::InvalidClaimPolicy);
+        }
+        self.claim_job_as(job_id, &worker, || now_ms, lease_ms, max_claims)
             .await
     }
 
@@ -293,28 +296,28 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         &self,
         job_id: JobId,
         worker: &WorkerId,
-        now_ms: i64,
+        claim_time_ms: impl FnOnce() -> i64 + Send,
         lease_ms: i64,
         max_claims: u32,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
-        // The lease instant must also be representable as a chrono timestamp:
-        // the claim planner cannot build a `Claimed` event without it and would
-        // otherwise skip a still-runnable candidate, which a caller cannot tell
-        // apart from ordinary contention.
-        let lease_is_representable = now_ms
-            .checked_add(lease_ms)
-            .is_some_and(|millis| DateTime::from_timestamp_millis(millis).is_some());
-        if lease_ms <= 0 || max_claims == 0 || !lease_is_representable {
+        if lease_ms <= 0 || max_claims == 0 {
             return Err(JobRuntimeError::InvalidClaimPolicy);
         }
         let job_id_text = job_id.to_string();
+        let mut clock_check = Ok(());
         let outcome = self
             .backend
             .claim(&job_id_text, |read| {
+                let now_ms = claim_time_ms();
+                if !valid_claim_deadline(now_ms, lease_ms) {
+                    clock_check = Err(JobRuntimeError::InvalidClaimPolicy);
+                    return crate::ClaimDecision::Skip;
+                }
                 plan_claim(&job_id_text, read, worker, now_ms, lease_ms, max_claims)
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
+        clock_check?;
 
         Ok(match outcome {
             ClaimOutcome::Won(won) => JobClaimResult::Claimed(ClaimedJob {
@@ -549,13 +552,12 @@ impl<Backend: EventBackend> JobPoller<Backend> {
     async fn claim_one(
         &self,
         job_id: JobId,
-        now_ms: i64,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
         self.runtime
             .claim_job_as(
                 job_id,
                 &self.worker_id,
-                now_ms,
+                || self.clock.now().timestamp_millis(),
                 lease_millis(self.config.lease_duration),
                 self.config.max_claims,
             )
@@ -715,7 +717,7 @@ fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
                     continue;
                 }
             };
-            match backend.claim_one(job_id, now_ms).await {
+            match backend.claim_one(job_id).await {
                 Ok(JobClaimResult::Claimed(claimed)) => {
                     if let Some(task) = build_task::<J>(claimed, &backend.config) {
                         return Some((Some(task), backend));
@@ -1318,6 +1320,12 @@ fn schedule_time(clock: &Clock, delay: Duration) -> Result<DateTime<Utc>, JobSch
         .now()
         .checked_add_signed(delta)
         .ok_or(JobScheduleError::TimestampOverflow)
+}
+
+fn valid_claim_deadline(now_ms: i64, lease_ms: i64) -> bool {
+    now_ms
+        .checked_add(lease_ms)
+        .is_some_and(|millis| DateTime::from_timestamp_millis(millis).is_some())
 }
 
 fn lease_delta(duration: Duration) -> TimeDelta {
