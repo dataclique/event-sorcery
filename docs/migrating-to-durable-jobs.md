@@ -195,3 +195,12 @@ it into your migration directory (see `examples/simple/migrations/`):
 `StoreBuilder::build()` and `JobRuntime::build()` wire over an already-migrated
 pool; neither migrates for you (so they compose with your own view migrations
 instead of conflicting). Apply all migrations at startup before building either.
+
+### Upgrading an existing event-sorcery queue
+
+On both SQLite and PostgreSQL, stop all workers sharing the queue before
+starting the new version. Let in-flight jobs finish or stop; do not run old and
+new workers against the same queue. Startup rebuilds the queue from events. It
+restores the recorded claim deadline, not any extension the old worker wrote
+only to the projection. A claim whose recorded deadline has already passed may
+be reclaimed as soon as the new workers start.
