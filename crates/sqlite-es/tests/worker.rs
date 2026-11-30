@@ -240,6 +240,14 @@ mod tests {
             runtime.poll_jobs(TestJob::KIND, 60_001, 10).await.unwrap(),
             Vec::<String>::new()
         );
+        let settled: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(settled, (4, None));
         assert_eq!(
             event_types(&pool, &job_id).await,
             [
