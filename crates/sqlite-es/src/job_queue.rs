@@ -3,6 +3,7 @@
 use cqrs_es::persist::SerializedEvent;
 use sqlx::{SqliteConnection, SqlitePool};
 
+use event_sorcery::{JobSettlementFoldError, PreparedJobRenewal, plan_job_renewal};
 use event_sorcery_core::{
     ClaimDecision, ClaimOutcome, ClaimRead, JOB_AGGREGATE_TYPE, LeaseRenewal,
 };
@@ -31,33 +32,50 @@ where
     .await
 }
 
-/// Extends the lease in epoch milliseconds only if the claimed version still matches.
+/// Extends the lease in epoch milliseconds for the current claim, recording an event.
 pub async fn renew_job(
     pool: &SqlitePool,
     job_id: &str,
     claim_seq: i64,
     new_lease_until_ms: i64,
 ) -> Result<LeaseRenewal, SqliteJobError> {
-    let done = sqlx::query!(
-        r#"
-            UPDATE job_queue_projection
-            SET lease_until = ?1
-            WHERE view_id = ?2
-              AND version = ?3
-              AND status = 'claimed'
-            "#,
-        new_lease_until_ms,
-        job_id,
-        claim_seq,
-    )
-    .execute(pool)
-    .await?;
-
-    if done.rows_affected() == 0 {
-        Ok(LeaseRenewal::Lost)
-    } else {
-        Ok(LeaseRenewal::Held)
-    }
+    immediate_transaction(pool, job_id, async move |connection| {
+        let Some(checkpoint) = read_job_projection_for_claim(connection, job_id).await? else {
+            return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
+        };
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events
+              WHERE aggregate_type = 'job' AND aggregate_id = ?1 AND sequence = ?2
+                AND event_type = 'JobClaimed') AND NOT EXISTS (
+              SELECT 1 FROM events WHERE aggregate_type = 'job' AND aggregate_id = ?1
+                AND sequence > ?2 AND event_type != 'JobLeaseRenewed')",
+        )
+        .bind(job_id)
+        .bind(claim_seq)
+        .fetch_one(&mut *connection)
+        .await?;
+        if !held {
+            return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
+        }
+        let Some(PreparedJobRenewal { event, payload }) =
+            plan_job_renewal(job_id, &checkpoint, new_lease_until_ms)?
+        else {
+            return Ok(TransactionOutcome::Rollback(LeaseRenewal::Held));
+        };
+        let Some(version) = append_job_event(connection, &event).await? else {
+            return Err(SqliteJobError::InvalidClaimEvent);
+        };
+        write_job_projection(
+            connection,
+            job_id,
+            version,
+            &payload,
+            Some(new_lease_until_ms),
+        )
+        .await?;
+        Ok(TransactionOutcome::Commit(LeaseRenewal::Held))
+    })
+    .await
 }
 
 /// Appends a standalone enqueue event and seeds its queue row atomically.
@@ -94,6 +112,9 @@ pub enum SqliteJobError {
     /// The claim decision did not target the next event of the locked job row.
     #[error("claim event must target the next sequence of the locked job stream")]
     InvalidClaimEvent,
+    /// The locked queue payload could not be folded into a renewal.
+    #[error(transparent)]
+    Renewal(#[from] JobSettlementFoldError),
     /// A direct SQL statement failed.
     #[error("job store SQL error")]
     Sql(#[from] sqlx::Error),

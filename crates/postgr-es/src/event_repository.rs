@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use event_sorcery::{
     ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, JobSeed, JobSettlement,
-    JobSettlementFoldError, LeaseRenewal, SnapshotUpdate, StreamIdentity,
-    validate_expected_version,
+    JobSettlementFoldError, LeaseRenewal, PreparedJobRenewal, SnapshotUpdate, StreamIdentity,
+    plan_job_renewal, validate_expected_version,
 };
 
 /// Pool-backed PostgreSQL repository for the CQRS persistence contract.
@@ -180,25 +180,60 @@ impl PostgresEventRepository {
         job_id: &str,
         claim_seq: i64,
         new_lease_until_ms: i64,
-    ) -> Result<LeaseRenewal, sqlx::Error> {
-        let updated = sqlx::query(
-            "UPDATE job_queue_projection SET lease_until = GREATEST(lease_until, $3)
-             WHERE view_id = $1 AND version = $2 AND status = 'claimed'
-               AND NOT EXISTS (
-                   SELECT 1 FROM events
-                   WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence > $2
-               )",
+    ) -> Result<LeaseRenewal, PostgresBackendError> {
+        let mut transaction = self.pool.begin().await?;
+        let row = match lock_settlement_checkpoint(&mut transaction, job_id).await {
+            Ok(row) => row,
+            Err(error) => return Err(PersistenceError::from(error).into()),
+        };
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events
+              WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence = $2
+                AND event_type = 'JobClaimed') AND NOT EXISTS (
+              SELECT 1 FROM events WHERE aggregate_type = 'job' AND aggregate_id = $1
+                AND sequence > $2 AND event_type != 'JobLeaseRenewed')",
         )
         .bind(job_id)
         .bind(claim_seq)
-        .bind(new_lease_until_ms)
-        .execute(&self.pool)
+        .fetch_one(&mut *transaction)
         .await?;
-        if updated.rows_affected() == 0 {
-            Ok(LeaseRenewal::Lost)
-        } else {
-            Ok(LeaseRenewal::Held)
+        let Some((version, payload)) = row.filter(|_| held) else {
+            transaction.rollback().await?;
+            return Ok(LeaseRenewal::Lost);
+        };
+        let checkpoint = ClaimRead {
+            version,
+            payload,
+            lease_until_ms: None,
+        };
+        let Some(PreparedJobRenewal { event, payload }) =
+            plan_job_renewal(job_id, &checkpoint, new_lease_until_ms)?
+        else {
+            transaction.rollback().await?;
+            return Ok(LeaseRenewal::Held);
+        };
+        if let Err(error) = self
+            .official()
+            .append_serialized_events_in(&mut transaction, "job", std::slice::from_ref(&event))
+            .await
+        {
+            return Err(adapter_error(error.into()).into());
         }
+        let updated = sqlx::query(
+            "UPDATE job_queue_projection SET version = $2, payload = $3::jsonb, lease_until = $4
+             WHERE view_id = $1",
+        )
+        .bind(job_id)
+        .bind(i64::try_from(event.sequence)?)
+        .bind(payload)
+        .bind(new_lease_until_ms)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(PostgresBackendError::ProjectionCount);
+        }
+        transaction.commit().await?;
+        Ok(LeaseRenewal::Held)
     }
 
     /// Atomically persists a standalone job's event and queue seed.
@@ -462,6 +497,9 @@ async fn append_and_seed_job(
 /// Failure from PostgreSQL backend bootstrap or durable job operations.
 #[derive(Debug, thiserror::Error)]
 pub enum PostgresBackendError {
+    /// The locked queue checkpoint could not be folded into a renewal.
+    #[error(transparent)]
+    Renewal(#[from] JobSettlementFoldError),
     /// The claim decision did not identify the next event in the locked stream.
     #[error("claim event must target the next sequence of the locked job stream")]
     InvalidEvent,
@@ -1719,6 +1757,17 @@ mod tests {
                 .unwrap(),
             event_sorcery::LeaseRenewal::Held
         ));
+        let recorded: (String, i64, i64) = sqlx::query_as(
+            "SELECT e.event_type, q.version, q.lease_until
+             FROM events e JOIN job_queue_projection q ON q.view_id = e.aggregate_id
+             WHERE e.aggregate_type = 'job' AND e.aggregate_id = $1
+             ORDER BY e.sequence DESC LIMIT 1",
+        )
+        .bind(&job_key)
+        .fetch_one(&backend.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, ("JobLeaseRenewed".to_owned(), 3, run_at + 2_000));
     }
 
     #[sqlx::test(migrations = false)]

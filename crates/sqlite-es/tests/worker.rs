@@ -189,6 +189,10 @@ mod tests {
             JobLeaseResult::Held
         );
         assert_eq!(
+            event_types(&pool, &job_id).await,
+            ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
+        );
+        assert_eq!(
             runtime.acknowledge_job(claim.handle).await.unwrap(),
             JobSettlementResult::Applied
         );
@@ -198,7 +202,12 @@ mod tests {
         );
         assert_eq!(
             event_types(&pool, &job_id).await,
-            ["JobEnqueued", "JobClaimed", "JobSucceeded"]
+            [
+                "JobEnqueued",
+                "JobClaimed",
+                "JobLeaseRenewed",
+                "JobSucceeded"
+            ]
         );
     }
 
