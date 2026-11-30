@@ -1,0 +1,141 @@
+//! Claim-time lease calculation through the native PostgreSQL worker.
+
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::{
+    future::ready,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, UNIX_EPOCH},
+};
+use tokio::{sync::mpsc, time::timeout};
+
+use event_sorcery::{
+    Clock, JobContext, JobFailure, JobId, JobOutcome, JobRuntime, JobWorkerConfig, Label,
+    PersistenceBackend, StandaloneJob, build_supervised_worker,
+};
+use postgr_es::PostgresBackend;
+
+#[derive(Deserialize, Serialize)]
+struct ClaimClockProbe;
+
+impl StandaloneJob for ClaimClockProbe {
+    type Input = mpsc::UnboundedSender<JobId>;
+    type Output = ();
+    type Error = mpsc::error::SendError<JobId>;
+
+    const WORKER_NAME: &'static str = "claim-clock-probe";
+    const KIND: &'static str = "claim-clock-probe";
+    const TERMINAL_FAILURE_MSG: &'static str = "claim clock probe failed";
+
+    fn label(&self) -> Label {
+        Label::new(Self::KIND)
+    }
+
+    fn perform(
+        &self,
+        context: &JobContext,
+        input: &Self::Input,
+    ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<Self::Error>>> + Send
+    {
+        ready(
+            input
+                .send(context.job_id())
+                .map(|()| JobOutcome::Done(()))
+                .map_err(JobFailure::Terminal),
+        )
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn native_claim_samples_its_clock_after_waiting_for_the_job_row(pool: PgPool) {
+    let writer_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let backend = PostgresBackend {
+        pool: writer_pool.clone(),
+    };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let job_id = JobId::new();
+    let job_key = job_id.to_string();
+    let start_ms = 1_700_000_000_000_i64;
+    let waited_ms = 60_000_u64;
+    let lease_ms = 30_000_i64;
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            ClaimClockProbe::KIND.to_owned(),
+            serde_json::Value::Null,
+            start_ms,
+        )
+        .await
+        .unwrap();
+
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&writer_pool)
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT version FROM job_queue_projection WHERE view_id = $1 FOR UPDATE")
+        .bind(&job_key)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+
+    let elapsed_ms = std::sync::Arc::new(AtomicU64::new(0));
+    let start = UNIX_EPOCH + Duration::from_millis(u64::try_from(start_ms).unwrap());
+    let observed = elapsed_ms.clone();
+    let clock = Clock::from_fn(move || {
+        (start + Duration::from_millis(observed.load(Ordering::Relaxed))).into()
+    });
+    let (sender, mut received) = mpsc::unbounded_channel::<JobId>();
+    let config = JobWorkerConfig {
+        lease_duration: Duration::from_millis(u64::try_from(lease_ms).unwrap()),
+        ..JobWorkerConfig::default()
+    };
+    let monitor = build_supervised_worker!(runtime, config, clock, { ClaimClockProbe => sender });
+    let mut worker = Box::pin(monitor.run());
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut worker => panic!("worker exited before its claim waited: {result:?}"),
+            () = async {
+                loop {
+                    let blocked: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+                        .bind(writer_pid).bind(blocker_pid).fetch_one(&pool).await.unwrap();
+                    if blocked { return; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {},
+        }
+    })
+    .await
+    .expect("claim must wait for the job row");
+    elapsed_ms.store(waited_ms, Ordering::Relaxed);
+    blocker.rollback().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut worker => panic!("worker exited before executing the claimed job: {result:?}"),
+            seen = received.recv() => assert_eq!(seen, Some(job_id)),
+        }
+    }).await.expect("worker must execute the job after the lock is released");
+    drop(worker);
+
+    let audit_deadline: i64 = sqlx::query_scalar(
+        "SELECT (payload #>> '{Claimed,lease_until}')::bigint FROM events
+         WHERE aggregate_type = 'job' AND aggregate_id = $1 AND event_type = 'JobClaimed'",
+    )
+    .bind(&job_key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit_deadline,
+        start_ms + i64::try_from(waited_ms).unwrap() + lease_ms
+    );
+}
