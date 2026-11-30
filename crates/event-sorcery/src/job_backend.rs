@@ -337,7 +337,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         })
     }
 
-    /// Extends the live projection lease held by `claim`.
+    /// Records a lease extension if `claim` is still current.
     pub async fn renew_job(
         &self,
         claim: &JobClaimHandle,
@@ -1169,10 +1169,8 @@ pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     message
 }
 
-/// Renews the lease as a projection-only `UPDATE` keyed on the fixed
-/// `claim_seq`, never advancing the event stream. Once the ack advances the row,
-/// the renewal matches zero rows and stops -- so a late tick can never resurrect
-/// a completed job.
+/// Records lease extensions for the same claim until it is cancelled, replaced,
+/// or settled. Renewal advances the stream but not the claim sequence.
 async fn renew_loop<Backend: EventBackend>(
     backend: Backend,
     config: JobWorkerConfig,

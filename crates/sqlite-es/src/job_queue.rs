@@ -115,6 +115,9 @@ pub enum SqliteJobError {
     /// The locked queue payload could not be folded into a renewal.
     #[error(transparent)]
     Renewal(#[from] JobSettlementFoldError),
+    /// A queue write did not persist the derived row.
+    #[error("job projection write must affect exactly one row")]
+    ProjectionCount,
     /// A direct SQL statement failed.
     #[error("job store SQL error")]
     Sql(#[from] sqlx::Error),
@@ -276,7 +279,7 @@ async fn write_job_projection(
     payload: &str,
     lease_until_ms: Option<i64>,
 ) -> Result<(), SqliteJobError> {
-    sqlx::query!(
+    let updated = sqlx::query!(
         r#"
         INSERT INTO job_queue_projection (
             view_id,
@@ -297,6 +300,9 @@ async fn write_job_projection(
     )
     .execute(connection)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(SqliteJobError::ProjectionCount);
+    }
     Ok(())
 }
 

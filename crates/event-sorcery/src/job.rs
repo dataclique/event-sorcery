@@ -1356,11 +1356,11 @@ mod tests {
         *lease_until = at(200);
         assert_eq!(JobState::evolve(&state, &renewal).unwrap(), Some(expected));
 
-        let stale = JobEvent::LeaseRenewed {
+        let foreign_renewal = JobEvent::LeaseRenewed {
             claim_id: ClaimId("previous".to_owned()),
             lease_until: at(200),
         };
-        assert_eq!(JobState::evolve(&state, &stale).unwrap(), None);
+        assert_eq!(JobState::evolve(&state, &foreign_renewal).unwrap(), None);
         let shortened = JobEvent::LeaseRenewed {
             claim_id: ClaimId("current".to_owned()),
             lease_until: at(99),

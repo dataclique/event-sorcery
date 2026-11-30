@@ -208,6 +208,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(restored, (3, Some(60_000)));
+        sqlx::raw_sql(
+            "CREATE TRIGGER suppress_renewal BEFORE UPDATE ON job_queue_projection
+             WHEN NEW.lease_until = 90000 BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let failure = runtime.renew_job(&claim.handle, 90_000).await.unwrap_err();
+        assert!(matches!(
+            failure,
+            JobRuntimeError::Backend(sqlite_es::SqliteJobError::ProjectionCount)
+        ));
+        assert_eq!(
+            event_types(&pool, &job_id).await,
+            ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
+        );
+        let unchanged: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unchanged, restored);
         assert_eq!(
             runtime.acknowledge_job(claim.handle).await.unwrap(),
             JobSettlementResult::Applied

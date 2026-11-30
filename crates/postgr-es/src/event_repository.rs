@@ -1785,6 +1785,29 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(restored, (3, Some(run_at + 2_000)));
+        sqlx::query("ALTER TABLE job_queue_projection ADD CHECK (version < 4)")
+            .execute(&backend.pool)
+            .await
+            .unwrap();
+        let Err(super::PostgresBackendError::Sql(error)) =
+            backend.renew(&job_key, sequence, run_at + 3_000).await
+        else {
+            panic!("expected a SQL constraint rejection");
+        };
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        let unchanged: (i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT MAX(sequence) FROM events WHERE aggregate_type = 'job'
+                     AND aggregate_id = $1), version, lease_until
+             FROM job_queue_projection WHERE view_id = $1",
+        )
+        .bind(&job_key)
+        .fetch_one(&backend.pool)
+        .await
+        .unwrap();
+        assert_eq!(unchanged, (3, 3, Some(run_at + 2_000)));
     }
 
     #[sqlx::test(migrations = false)]
