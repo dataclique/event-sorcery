@@ -24,9 +24,11 @@ The framework owns the job fold and exposes only the encoded checkpoint and
 validated settlement batch at the adapter boundary. PostgreSQL locks the queue
 before appending, with a lock order compatible with claim and recovery. A
 missing or invalid checkpoint fails closed; it does not prove a worker lost its
-claim. A transaction failure likewise is not evidence of fencing. The runtime
-still recovers the queue at startup, but correctness no longer relies on a
-second write after commit.
+claim. A stream-version mismatch after a concurrent reclaim is an optimistic
+conflict and fences settlement. A serialization failure (`40001`) or deadlock
+(`40P01`) alone is a retryable transaction abort, not evidence of lost
+ownership. The runtime still recovers the queue at startup, but correctness no
+longer relies on a second write after commit.
 
 ## Alternatives Considered
 

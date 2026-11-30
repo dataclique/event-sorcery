@@ -100,6 +100,14 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
         event_types(&pool, job_id).await.unwrap(),
         ["JobEnqueued", "JobClaimed", "JobSucceeded"]
     );
+    let checkpoint: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1",
+    )
+    .bind(&job_key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(checkpoint, (3, None));
 }
 
 #[sqlx::test(migrations = false)]

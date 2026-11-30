@@ -214,6 +214,20 @@ retains the underlying SQLx migration error. Bootstrap closes its migration
 connection on drop, so failure or cancellation cannot return a connection
 holding the migration advisory lock to the pool.
 
+Existing bootstrap error handlers should match `PostgresBackendError::Migration`
+instead of `sqlx::Error::Migrate`. The inner `sqlx::migrate::MigrateError` is
+unchanged. Import `PersistenceBackend` to call the method:
+
+```rust,ignore
+use event_sorcery::PersistenceBackend;
+use postgr_es::PostgresBackendError;
+
+match backend.bootstrap_persistence().await {
+    Err(PostgresBackendError::Migration(source)) => handle_migration_error(source),
+    result => result?,
+}
+```
+
 Apply the complete migration set from this crate's `migrations/` directory, as
 well as your application's migrations. If one application migrator includes both
 sets, run it instead of library bootstrap. If the library and application run
