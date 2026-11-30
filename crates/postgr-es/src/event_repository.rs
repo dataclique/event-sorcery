@@ -507,17 +507,18 @@ impl WriteContext {
     }
 
     fn persistence_error(&self, error: sqlx::Error) -> PersistenceError {
-        match self.sql_error(error) {
-            EngineError::Sql(error)
-                if let Self::Settlement = self
-                    && error
-                        .as_database_error()
-                        .and_then(|source| source.code())
-                        .is_some_and(|code| code.starts_with("23")) =>
+        use WriteContext::{Ordinary, Settlement};
+
+        match (self, self.sql_error(error)) {
+            (Settlement, EngineError::Sql(error))
+                if error
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .is_some_and(|code| code.starts_with("23")) =>
             {
                 PersistenceError::UnknownError(Box::new(error))
             }
-            classified => classified.into(),
+            (Ordinary | Settlement, classified) => classified.into(),
         }
     }
 

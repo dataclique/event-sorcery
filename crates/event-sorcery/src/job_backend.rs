@@ -31,7 +31,7 @@ use cqrs_es::AggregateError;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
 use futures_util::{FutureExt, StreamExt};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::util::MapResponse;
@@ -1184,6 +1184,9 @@ async fn renew_loop<Backend: EventBackend>(
     }
 }
 
+const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// Acks the outcome by sending a fenced [`JobCommand`], retrying transient errors
 /// while the lease is held. The ack is fenced two ways: the command's `claim_id`
 /// (a re-claimer changed the live claim, so `transition` returns
@@ -1196,20 +1199,27 @@ async fn ack<Backend: EventBackend>(
     clock: &Clock,
     ctx: &JobContext,
     plan: AckPlan,
-) -> Result<(), JobScheduleError> {
+) -> Result<(), BoxDynError> {
     let command = ack_command(config, clock, ctx, plan)?;
     let settled = settled_outcome(&command);
+    let deadline = Instant::now() + SETTLEMENT_TIMEOUT;
 
     loop {
-        match classify_settlement(jobs.send(&ctx.job_id, command.clone()).await) {
+        let result = timeout_at(deadline, jobs.send(&ctx.job_id, command.clone())).await?;
+        match classify_settlement(result) {
             SettlementVerdict::Applied => return Ok(()),
             SettlementVerdict::Fenced => {
                 report_fenced_settlement(ctx.job_id, settled);
                 return Ok(());
             }
             SettlementVerdict::Transient(error) => {
-                warn!(?error, job_id = %ctx.job_id, "ack transient error; retrying within lease");
-                sleep(Duration::from_millis(50)).await;
+                if timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
+                    .await
+                    .is_err()
+                {
+                    return Err(error);
+                }
+                warn!(?error, job_id = %ctx.job_id, "ack transient error; retrying settlement");
             }
             SettlementVerdict::Rejected(error) => {
                 error!(?error, job_id = %ctx.job_id, "ack rejected by the job aggregate; giving up");

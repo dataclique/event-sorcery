@@ -617,18 +617,55 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
 
 #[sqlx::test(migrations = false)]
 async fn permanent_checkpoint_rejection_releases_the_worker_slot(pool: PgPool) {
+    verify_settlement_failure_releases_slot(pool, SettlementFailure::Permanent).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn repeated_transaction_aborts_release_the_worker_slot(pool: PgPool) {
+    verify_settlement_failure_releases_slot(pool, SettlementFailure::TransactionAbort).await;
+}
+
+enum SettlementFailure {
+    Permanent,
+    TransactionAbort,
+}
+
+#[cfg(test)]
+async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: SettlementFailure) {
     let backend = PostgresBackend { pool: pool.clone() };
     backend.bootstrap_persistence().await.unwrap();
     let runtime = JobRuntime::build(backend).await.unwrap();
     let rejected = JobId::new();
     let next = JobId::new();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "ALTER TABLE job_queue_projection ADD CONSTRAINT reject_first_success
-         CHECK (status != 'done' OR view_id != '{rejected}')"
-    )))
-    .execute(&pool)
-    .await
-    .unwrap();
+    let deadline = match failure {
+        SettlementFailure::Permanent => {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE job_queue_projection ADD CONSTRAINT reject_first_success
+                 CHECK (status != 'done' OR view_id != '{rejected}')"
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+            Duration::from_secs(3)
+        }
+        SettlementFailure::TransactionAbort => {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE FUNCTION abort_first_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     RAISE EXCEPTION 'retryable settlement abort' USING ERRCODE = '40001';
+                 END;
+                 $$;
+                 CREATE TRIGGER abort_first_settlement BEFORE INSERT ON events FOR EACH ROW
+                 WHEN (NEW.aggregate_type = 'job' AND NEW.aggregate_id = '{rejected}'
+                       AND NEW.event_type = 'JobSucceeded')
+                 EXECUTE FUNCTION abort_first_settlement();"
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+            Duration::from_secs(8)
+        }
+    };
     for (job_id, run_at) in [(rejected, 1), (next, 2)] {
         runtime
             .enqueue_job_payload(
@@ -653,11 +690,11 @@ async fn permanent_checkpoint_rejection_releases_the_worker_slot(pool: PgPool) {
         Ok(())
     };
     timeout(
-        Duration::from_secs(3),
+        deadline,
         Box::pin(monitor.run_with_signal(completed_bodies)),
     )
     .await
-    .expect("a permanent settlement rejection must not retain the slot")
+    .expect("a settlement failure must not keep the worker slot indefinitely")
     .unwrap();
     assert_eq!(
         event_types(&pool, rejected).await.unwrap(),
