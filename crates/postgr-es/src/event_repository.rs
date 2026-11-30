@@ -102,6 +102,11 @@ impl PostgresEventRepository {
         Won: Send,
     {
         let mut transaction = self.pool.begin().await?;
+        // Rebuild takes its table lock before touching rows. Avoid a lock upgrade
+        // after acquiring a row that rebuild may need to delete.
+        sqlx::query("LOCK TABLE job_queue_projection IN ROW EXCLUSIVE MODE")
+            .execute(&mut *transaction)
+            .await?;
         let row = sqlx::query_as::<_, (i64, String, Option<i64>)>(
             "SELECT version, payload::text, lease_until
              FROM job_queue_projection WHERE view_id = $1 FOR UPDATE",
@@ -2073,6 +2078,19 @@ mod tests {
                 },
                 async {
                     wait_for_blocker(pool, second_pid, first_pid, "%FOR UPDATE").await;
+                    let has_write_lock: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1
+                         AND relation = 'job_queue_projection'::regclass
+                         AND mode = 'RowExclusiveLock' AND granted)",
+                    )
+                    .bind(second_pid)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                    assert!(
+                        has_write_lock,
+                        "claim must acquire its table write lock before waiting for the row"
+                    );
                     blocker.rollback().await.unwrap();
                 },
             )
