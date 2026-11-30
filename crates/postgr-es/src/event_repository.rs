@@ -2061,7 +2061,7 @@ mod tests {
                 let returned = node["Actual Rows"].as_f64().unwrap();
                 let filtered = node["Rows Removed by Filter"].as_f64().unwrap_or_default();
                 let loops = node["Actual Loops"].as_f64().unwrap();
-                visited += loops * (returned + filtered);
+                visited = loops.mul_add(returned + filtered, visited);
             }
             if let Some(children) = node["Plans"].as_array() {
                 nodes.extend(children);
