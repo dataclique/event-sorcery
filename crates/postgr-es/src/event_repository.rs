@@ -184,6 +184,7 @@ impl PostgresEventRepository {
         let updated = sqlx::query(
             "UPDATE job_queue_projection SET lease_until = GREATEST(lease_until, $3)
              WHERE view_id = $1 AND version = $2 AND status = 'claimed'
+               AND lease_until IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM events
                    WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence > $2
@@ -2443,6 +2444,11 @@ mod tests {
             .unwrap();
             assert_eq!(row, (2, lease));
         }
+        let renewal = repository
+            .renew_job(&job_id.to_string(), 2, renewed_deadline)
+            .await
+            .unwrap();
+        assert!(matches!(renewal, event_sorcery::LeaseRenewal::Lost));
 
         // Each decoy differs from the match in exactly one queried column.
         for (schedule, is_claimed, lease) in [
