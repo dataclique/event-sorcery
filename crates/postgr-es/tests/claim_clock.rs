@@ -48,12 +48,16 @@ impl StandaloneJob for ClaimClockProbe {
 
 #[sqlx::test(migrations = false)]
 async fn native_claim_samples_its_clock_after_waiting_for_the_job_row(pool: PgPool) {
-    verify_claim_clock(pool, ClaimDelay::BeforePlanning).await;
+    verify_claim_clock(pool, ClaimDelay::BeforePlanning)
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(migrations = false)]
 async fn native_worker_skips_a_claim_that_expires_during_commit(pool: PgPool) {
-    verify_claim_clock(pool, ClaimDelay::DuringCommit).await;
+    verify_claim_clock(pool, ClaimDelay::DuringCommit)
+        .await
+        .unwrap();
 }
 
 enum ClaimDelay {
@@ -61,19 +65,21 @@ enum ClaimDelay {
     DuringCommit,
 }
 
-async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
+async fn verify_claim_clock(
+    pool: PgPool,
+    delay: ClaimDelay,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use ClaimDelay::{BeforePlanning, DuringCommit};
 
     let writer_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(pool.connect_options().as_ref().clone())
-        .await
-        .unwrap();
+        .await?;
     let backend = PostgresBackend {
         pool: writer_pool.clone(),
     };
-    backend.bootstrap_persistence().await.unwrap();
-    let runtime = JobRuntime::build(backend).await.unwrap();
+    backend.bootstrap_persistence().await?;
+    let runtime = JobRuntime::build(backend).await?;
     let job_id = JobId::new();
     let job_key = job_id.to_string();
     let start_ms = 1_700_000_000_000_i64;
@@ -86,8 +92,7 @@ async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
             serde_json::Value::Null,
             start_ms - 1,
         )
-        .await
-        .unwrap();
+        .await?;
     let sentinel = match delay {
         BeforePlanning => job_id,
         DuringCommit => {
@@ -99,8 +104,7 @@ async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
                     serde_json::Value::Null,
                     start_ms,
                 )
-                .await
-                .unwrap();
+                .await?;
             sqlx::raw_sql(
                 "CREATE FUNCTION block_first_claim_commit() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN
@@ -114,46 +118,41 @@ async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
                  EXECUTE FUNCTION block_first_claim_commit();",
             )
             .execute(&pool)
-            .await
-            .unwrap();
+            .await?;
             sentinel
         }
     };
 
     let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&writer_pool)
-        .await
-        .unwrap();
-    let mut blocker = pool.begin().await.unwrap();
+        .await?;
+    let mut blocker = pool.begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
-        .await
-        .unwrap();
+        .await?;
     match delay {
         BeforePlanning => {
             sqlx::query("SELECT version FROM job_queue_projection WHERE view_id = $1 FOR UPDATE")
                 .bind(&job_key)
                 .fetch_one(&mut *blocker)
-                .await
-                .unwrap();
+                .await?;
         }
         DuringCommit => {
             sqlx::query("SELECT pg_advisory_xact_lock(782341, 12)")
                 .execute(&mut *blocker)
-                .await
-                .unwrap();
+                .await?;
         }
     }
 
     let elapsed_ms = std::sync::Arc::new(AtomicU64::new(0));
-    let start = UNIX_EPOCH + Duration::from_millis(u64::try_from(start_ms).unwrap());
+    let start = UNIX_EPOCH + Duration::from_millis(u64::try_from(start_ms)?);
     let observed = elapsed_ms.clone();
     let clock = Clock::from_fn(move || {
         (start + Duration::from_millis(observed.load(Ordering::Relaxed))).into()
     });
     let (sender, mut received) = mpsc::unbounded_channel::<JobId>();
     let config = JobWorkerConfig {
-        lease_duration: Duration::from_millis(u64::try_from(lease_ms).unwrap()),
+        lease_duration: Duration::from_millis(u64::try_from(lease_ms)?),
         max_concurrency: 1,
         ..JobWorkerConfig::default()
     };
@@ -162,35 +161,33 @@ async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
     timeout(Duration::from_secs(5), async {
         tokio::select! {
             result = &mut worker => panic!("worker exited before its claim reached the blocking transaction: {result:?}"),
-            () = async {
+            result = async {
                 loop {
                     let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
-                        .bind(writer_pid).bind(blocker_pid).fetch_one(&pool).await.unwrap();
-                    if waiting { return; }
+                        .bind(writer_pid).bind(blocker_pid).fetch_one(&pool).await?;
+                    if waiting { return Ok::<(), sqlx::Error>(()); }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            } => {},
+            } => result,
         }
     })
-    .await
-    .expect("claim must reach the blocking transaction");
+    .await??;
     if matches!(delay, DuringCommit) {
         let statement: String =
             sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
                 .bind(writer_pid)
                 .fetch_one(&pool)
-                .await
-                .unwrap();
+                .await?;
         assert_eq!(statement, "COMMIT");
     }
     elapsed_ms.store(waited_ms, Ordering::Relaxed);
-    blocker.rollback().await.unwrap();
+    blocker.rollback().await?;
     timeout(Duration::from_secs(5), async {
         tokio::select! {
             result = &mut worker => panic!("worker exited before executing the claimed job: {result:?}"),
             seen = received.recv() => assert_eq!(seen, Some(sentinel)),
         }
-    }).await.expect("worker must execute the job after the lock is released");
+    }).await?;
     drop(worker);
 
     let audit_deadline: i64 = sqlx::query_scalar(
@@ -199,10 +196,9 @@ async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
     )
     .bind(&job_key)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     let expected_deadline = match delay {
-        BeforePlanning => start_ms + i64::try_from(waited_ms).unwrap() + lease_ms,
+        BeforePlanning => start_ms + i64::try_from(waited_ms)? + lease_ms,
         DuringCommit => start_ms + lease_ms,
     };
     assert_eq!(audit_deadline, expected_deadline);
@@ -212,8 +208,8 @@ async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
         )
         .bind(&job_key)
         .fetch_one(&pool)
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(checkpoint, (2, expected_deadline));
     }
+    Ok(())
 }
