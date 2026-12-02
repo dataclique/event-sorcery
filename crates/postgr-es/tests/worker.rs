@@ -616,6 +616,58 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
 }
 
 #[sqlx::test(migrations = false)]
+async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) {
+    let backend = PostgresBackend { pool: pool.clone() };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let job_id = JobId::new();
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            WorkerProbe::KIND.to_owned(),
+            serde_json::json!({"value": 7}),
+            1,
+        )
+        .await
+        .unwrap();
+    let JobClaimResult::Claimed(claim) = runtime
+        .claim_job(job_id, "worker", 1, 30_000, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a live claim");
+    };
+    sqlx::query("DELETE FROM job_queue_projection WHERE view_id = $1")
+        .bind(job_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_premature_outcome() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'attempted outcome append' USING ERRCODE = '40001';
+         END;
+         $$;
+         CREATE TRIGGER reject_premature_outcome BEFORE INSERT ON events FOR EACH ROW
+         WHEN (NEW.aggregate_type = 'job' AND NEW.event_type = 'JobSucceeded')
+         EXECUTE FUNCTION reject_premature_outcome();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = runtime.acknowledge_job(claim.handle).await.unwrap_err();
+    assert!(
+        matches!(error, JobRuntimeError::SettlementRefused { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        event_types(&pool, job_id).await.unwrap(),
+        ["JobEnqueued", "JobClaimed"]
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn permanent_checkpoint_rejection_releases_the_worker_slot(pool: PgPool) {
     verify_settlement_failure_releases_slot(pool, SettlementFailure::Permanent).await;
 }
