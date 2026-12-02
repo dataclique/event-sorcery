@@ -189,6 +189,50 @@ mod tests {
             JobLeaseResult::Held
         );
         assert_eq!(
+            event_types(&pool, &job_id).await,
+            ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
+        );
+        sqlx::query("DELETE FROM job_queue_projection WHERE view_id = ?1")
+            .bind(job_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let restored: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(restored, (3, Some(60_000)));
+        sqlx::raw_sql(
+            "CREATE TRIGGER suppress_renewal BEFORE UPDATE ON job_queue_projection
+             WHEN NEW.lease_until = 90000 BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let failure = runtime.renew_job(&claim.handle, 90_000).await.unwrap_err();
+        assert!(matches!(
+            failure,
+            JobRuntimeError::Backend(sqlite_es::SqliteJobError::ProjectionCount)
+        ));
+        assert_eq!(
+            event_types(&pool, &job_id).await,
+            ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
+        );
+        let unchanged: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unchanged, restored);
+        assert_eq!(
             runtime.acknowledge_job(claim.handle).await.unwrap(),
             JobSettlementResult::Applied
         );
@@ -196,9 +240,22 @@ mod tests {
             runtime.poll_jobs(TestJob::KIND, 60_001, 10).await.unwrap(),
             Vec::<String>::new()
         );
+        let settled: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(settled, (4, None));
         assert_eq!(
             event_types(&pool, &job_id).await,
-            ["JobEnqueued", "JobClaimed", "JobSucceeded"]
+            [
+                "JobEnqueued",
+                "JobClaimed",
+                "JobLeaseRenewed",
+                "JobSucceeded"
+            ]
         );
     }
 
@@ -348,7 +405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn facade_settlement_is_fenced_when_a_reclaimer_holds_the_job() {
+    async fn facade_fences_the_previous_owner_after_the_reclaimer_renews() {
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
@@ -362,7 +419,7 @@ mod tests {
         let JobClaimResult::Claimed(stale) = outcome else {
             panic!("expected the first claim to win");
         };
-        let JobClaimResult::Claimed(_) = runtime
+        let JobClaimResult::Claimed(current) = runtime
             .claim_job(job_id, "w2", 1_000 + 31_000, 30_000, 50)
             .await
             .unwrap()
@@ -371,12 +428,30 @@ mod tests {
         };
 
         assert_eq!(
+            runtime.renew_job(&current.handle, 70_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        assert_eq!(
+            runtime.renew_job(&stale.handle, 90_000).await.unwrap(),
+            JobLeaseResult::Lost
+        );
+        assert_eq!(
+            runtime.renew_job(&current.handle, 80_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        assert_eq!(
             runtime.acknowledge_job(stale.handle).await.unwrap(),
             JobSettlementResult::Fenced
         );
         assert_eq!(
             event_types(&pool, &job_id).await,
-            ["JobEnqueued", "JobClaimed", "JobClaimed"]
+            [
+                "JobEnqueued",
+                "JobClaimed",
+                "JobClaimed",
+                "JobLeaseRenewed",
+                "JobLeaseRenewed"
+            ]
         );
     }
 
@@ -685,6 +760,49 @@ mod tests {
         assert_eq!(
             event_types(&pool, &job_id).await,
             ["JobEnqueued", "JobClaimed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_rebuilds_a_current_version_legacy_queue_row() {
+        let pool = create_test_pool().await.unwrap();
+        let backend = SqliteBackend { pool: pool.clone() };
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let job_id = enqueue(&runtime, 1_000).await;
+        let JobClaimResult::Claimed(claimed) = runtime
+            .claim_job(job_id, "legacy", 1_000, 30_000, 50)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a live claim");
+        };
+        drop(runtime);
+        sqlite_es::Reconciler::new(pool.clone())
+            .record_target(&SchemaTarget::new("job", 2, CompactionPolicy::Retain))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE job_queue_projection SET
+                payload = json_remove(payload, '$.Live.Claimed.lease_until'), lease_until = 60000
+             WHERE view_id = ?1",
+        )
+        .bind(job_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let upgraded = JobRuntime::build(backend).await.unwrap();
+        assert_eq!(
+            upgraded.poll_jobs(TestJob::KIND, 31_001, 10).await.unwrap(),
+            [job_id.to_string()]
+        );
+        assert_eq!(
+            upgraded.renew_job(&claimed.handle, 70_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        assert_eq!(
+            event_types(&pool, &job_id).await,
+            ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
         );
     }
 

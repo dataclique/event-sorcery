@@ -949,7 +949,15 @@ mod tests {
             engine.renew_job(&job_id, claim_seq + 1, 90_000).await,
             Ok(LeaseRenewal::Lost)
         ));
-        assert_eq!(engine.load_events(&job_stream, None).await.unwrap(), events);
+        let renewed = engine.load_events(&job_stream, None).await.unwrap();
+        assert_eq!(renewed.len(), 3);
+        assert_eq!(&renewed[..2], events);
+        assert_eq!(renewed[2].sequence, 3);
+        assert_eq!(renewed[2].event_type, "JobLeaseRenewed");
+        assert_eq!(
+            renewed[2].payload["LeaseRenewed"]["lease_until"],
+            serde_json::json!(60_000)
+        );
     }
 
     #[tokio::test]

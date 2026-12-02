@@ -8,9 +8,9 @@
 //!
 //! A job is its own event stream (`aggregate_type = "job"`): [`JobState`] is an
 //! [`EventSourced`] aggregate, so the claim/ack lifecycle rides cqrs-es. The
-//! claim itself is a backend transaction ([`crate::EventBackend::claim`]) because
-//! the live lease is projection-only (see [ADR-0006]); the ack (succeed / retry /
-//! dead) is a [`JobCommand`] fenced on the [`ClaimId`] of the claim that ran it.
+//! claim itself is a backend transaction ([`crate::EventBackend::claim`]) so
+//! the queue decision and event append use the same locked checkpoint. The ack
+//! (succeed / retry / dead) is fenced on the [`ClaimId`] of the claim that ran it.
 //!
 //! [ADR-0006]: ../../adrs/0006-cqrs-native-durable-jobs.md
 
@@ -286,10 +286,14 @@ pub(crate) enum JobEvent {
         run_at: DateTime<Utc>,
     },
     /// A worker took the job under claim `claim_id`, leased until `lease_until`.
-    /// `lease_until` is retained for audit; the live lease is the projection
-    /// column, so the fold drops it from [`JobState`].
     Claimed {
         worker: WorkerId,
+        claim_id: ClaimId,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        lease_until: DateTime<Utc>,
+    },
+    /// The current claim extended its deadline.
+    LeaseRenewed {
         claim_id: ClaimId,
         #[serde(with = "chrono::serde::ts_milliseconds")]
         lease_until: DateTime<Utc>,
@@ -318,6 +322,7 @@ impl JobEvent {
         match self {
             Self::Enqueued { .. } => "JobEnqueued",
             Self::Claimed { .. } => "JobClaimed",
+            Self::LeaseRenewed { .. } => "JobLeaseRenewed",
             Self::Succeeded => "JobSucceeded",
             Self::RetryScheduled { .. } => "JobRetryScheduled",
             Self::Rescheduled { .. } => "JobRescheduled",
@@ -355,10 +360,8 @@ impl DomainEvent for JobEvent {
 
 /// The folded state of a durable job -- the [`EventSourced`] entity.
 ///
-/// `Claimed` carries no `lease_until`: the live lease lives only in the
-/// `job_queue_projection` projection column (D1), so it cannot be folded from the event
-/// stream. `claims` counts claim attempts (the D5 budget), folded because
-/// `transition` sees only `&self`.
+/// A claim deadline comes from the durable job stream. `claims` counts claim
+/// attempts, independently of the number of completed failures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum JobState {
     /// Runnable at `run_at`; `attempt` counts attempts that have already failed.
@@ -376,6 +379,8 @@ pub(crate) enum JobState {
         payload: serde_json::Value,
         worker: WorkerId,
         claim_id: ClaimId,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        lease_until: DateTime<Utc>,
         #[serde(with = "chrono::serde::ts_milliseconds")]
         run_at: DateTime<Utc>,
         attempt: u32,
@@ -450,9 +455,8 @@ impl EventSourced for JobState {
     type Jobs = Nil;
 
     const PROJECTION: Table = Table("job_queue_projection");
-    // 2: terminal states carry the job kind so queue rows stay
-    // attributable after completion or death.
-    const SCHEMA_VERSION: u64 = 2;
+    // Rebuild legacy snapshots and queue rows that omitted the recorded lease.
+    const SCHEMA_VERSION: u64 = 3;
     const AGGREGATE_TYPE: &'static str = JOB_AGGREGATE_TYPE;
     const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
     const SNAPSHOT_SIZE: usize = 10;
@@ -477,8 +481,7 @@ impl EventSourced for JobState {
     fn evolve(entity: &Self, event: &JobEvent) -> Result<Option<Self>, JobError> {
         let next = match (entity, event) {
             // Claim or lease-expiry re-claim: adopt the new claim, count it, keep
-            // the attempt (a crash is not a failed attempt). The event's
-            // lease_until is dropped -- the live lease is projection-only.
+            // the attempt: a crash is not a failed attempt.
             (
                 Self::Pending {
                     kind,
@@ -496,16 +499,44 @@ impl EventSourced for JobState {
                     ..
                 },
                 JobEvent::Claimed {
-                    worker, claim_id, ..
+                    worker,
+                    claim_id,
+                    lease_until,
                 },
             ) => Self::Claimed {
                 kind: kind.clone(),
                 payload: payload.clone(),
                 worker: worker.clone(),
                 claim_id: claim_id.clone(),
+                lease_until: *lease_until,
                 run_at: *run_at,
                 attempt: *attempt,
                 claims: claims + 1,
+            },
+            (
+                Self::Claimed {
+                    kind,
+                    payload,
+                    worker,
+                    claim_id: owner,
+                    lease_until: current_deadline,
+                    run_at,
+                    attempt,
+                    claims,
+                },
+                JobEvent::LeaseRenewed {
+                    claim_id,
+                    lease_until,
+                },
+            ) if owner == claim_id && current_deadline < lease_until => Self::Claimed {
+                kind: kind.clone(),
+                payload: payload.clone(),
+                worker: worker.clone(),
+                claim_id: owner.clone(),
+                lease_until: *lease_until,
+                run_at: *run_at,
+                attempt: *attempt,
+                claims: *claims,
             },
             (Self::Claimed { kind, .. }, JobEvent::Succeeded) => Self::Done { kind: kind.clone() },
             (
@@ -631,6 +662,56 @@ pub enum JobStoreError {
     InvalidInstant(i64),
 }
 
+/// Serialized renewal and its derived queue payload for one atomic write.
+#[doc(hidden)]
+pub struct PreparedJobRenewal {
+    /// Canonical lease extension at the next stream sequence.
+    pub event: SerializedEvent,
+    /// Folded queue payload after applying the renewal.
+    pub payload: String,
+}
+
+/// Plans an extension from the folded checkpoint of a verified current claim.
+/// Returns no event when the deadline already covers the requested instant.
+#[doc(hidden)]
+pub fn plan_job_renewal(
+    job_id: &str,
+    checkpoint: &ClaimRead,
+    deadline_ms: i64,
+) -> Result<Option<PreparedJobRenewal>, JobSettlementFoldError> {
+    let state: Lifecycle<JobState> = serde_json::from_str(&checkpoint.payload)?;
+    let Lifecycle::Live(
+        ref claimed @ JobState::Claimed {
+            ref claim_id,
+            lease_until,
+            ..
+        },
+    ) = state
+    else {
+        return Err(JobSettlementFoldError::NotClaimed);
+    };
+    if deadline_ms <= lease_until.timestamp_millis() {
+        return Ok(None);
+    }
+    let deadline =
+        DateTime::from_timestamp_millis(deadline_ms).ok_or(JobSettlementFoldError::InvalidEvent)?;
+    let sequence = checkpoint
+        .version
+        .checked_add(1)
+        .and_then(|version| usize::try_from(version).ok())
+        .filter(|sequence| *sequence > 0)
+        .ok_or(JobSettlementFoldError::InvalidEvent)?;
+    let renewal = JobEvent::LeaseRenewed {
+        claim_id: claim_id.clone(),
+        lease_until: deadline,
+    };
+    let next = JobState::evolve(claimed, &renewal)?.ok_or(JobSettlementFoldError::InvalidEvent)?;
+    Ok(Some(PreparedJobRenewal {
+        event: renewal.serialized(job_id, sequence)?,
+        payload: serde_json::to_string(&Lifecycle::Live(next))?,
+    }))
+}
+
 /// A canonical job outcome to apply to an encoded queue checkpoint.
 #[doc(hidden)]
 pub struct JobSettlement(JobEvent);
@@ -652,7 +733,9 @@ impl JobSettlement {
             return Err(JobSettlementFoldError::InvalidEvent);
         }
         match event {
-            JobEvent::Enqueued { .. } | JobEvent::Claimed { .. } => Ok(None),
+            JobEvent::Enqueued { .. }
+            | JobEvent::Claimed { .. }
+            | JobEvent::LeaseRenewed { .. } => Ok(None),
             JobEvent::Succeeded
             | JobEvent::RetryScheduled { .. }
             | JobEvent::Rescheduled { .. }
@@ -705,9 +788,7 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
 
 /// Decides what a claim transaction should do, given the row it re-read in-txn.
 ///
-/// The runnable check reads `read.lease_until_ms` -- the renewed projection
-/// column, NOT a folded event lease -- which is the entire reason the claim is a
-/// backend transaction rather than an `execute(Claim)` command.
+/// The runnable check uses the event-derived deadline in the locked checkpoint.
 pub(crate) fn plan_claim(
     job_id: &str,
     read: Option<ClaimRead>,
@@ -734,13 +815,9 @@ pub(crate) fn plan_claim(
         return ClaimDecision::Skip;
     };
 
-    // Runnable keys on the STATE, not on whether the lease column is set: the
-    // reactor never clears lease_until, so a pending row can carry a stale lease
-    // from a prior claim. A Pending consults run_at; a Claimed consults the lease
-    // column (NULL means a rebuilt-but-unclaimed row, which is reclaimable).
     let runnable = match &state {
         JobState::Pending { run_at, .. } => run_at.timestamp_millis() <= now_ms,
-        JobState::Claimed { .. } => read.lease_until_ms.is_none_or(|lease| lease < now_ms),
+        JobState::Claimed { lease_until, .. } => lease_until.timestamp_millis() < now_ms,
         JobState::Done { .. } | JobState::Dead { .. } => false,
     };
     if !runnable {
@@ -795,6 +872,7 @@ pub(crate) fn plan_claim(
         payload: payload.clone(),
         worker: worker.clone(),
         claim_id: claim_id.clone(),
+        lease_until,
         run_at,
         attempt,
         claims: claims + 1,
@@ -1128,6 +1206,7 @@ mod tests {
             payload: serde_json::json!({}),
             worker: WorkerId::new("w"),
             claim_id: ClaimId(claim_id.to_string()),
+            lease_until: at(100),
             run_at: at(0),
             attempt: 0,
             claims,
@@ -1253,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn evolve_claim_increments_claims_and_drops_the_lease() {
+    fn evolve_claim_increments_claims_and_retains_the_recorded_lease() {
         let pending = JobState::Pending {
             kind: JobKind::new("send-email"),
             payload: serde_json::json!({}),
@@ -1268,16 +1347,45 @@ mod tests {
         };
 
         let next = JobState::evolve(&pending, &event).unwrap().unwrap();
+        let encoded = serde_json::to_value(&next).unwrap();
+        assert_eq!(
+            encoded["Claimed"]["lease_until"],
+            serde_json::json!(100_000)
+        );
         let JobState::Claimed {
             claims, claim_id, ..
         } = next
         else {
             panic!("expected Claimed");
         };
-        // The fold counts the claim and adopts its id; the event's lease_until is
-        // intentionally not folded -- the live lease is the projection column.
         assert_eq!(claims, 1);
         assert_eq!(claim_id, ClaimId("c".to_string()));
+    }
+
+    #[test]
+    fn lease_renewal_advances_only_the_deadline_of_the_current_claim() {
+        let state = claimed("current", 3);
+        let renewal = JobEvent::LeaseRenewed {
+            claim_id: ClaimId("current".to_owned()),
+            lease_until: at(200),
+        };
+        let mut expected = state.clone();
+        let JobState::Claimed { lease_until, .. } = &mut expected else {
+            panic!("expected claimed state");
+        };
+        *lease_until = at(200);
+        assert_eq!(JobState::evolve(&state, &renewal).unwrap(), Some(expected));
+
+        let foreign_renewal = JobEvent::LeaseRenewed {
+            claim_id: ClaimId("previous".to_owned()),
+            lease_until: at(200),
+        };
+        assert_eq!(JobState::evolve(&state, &foreign_renewal).unwrap(), None);
+        let shortened = JobEvent::LeaseRenewed {
+            claim_id: ClaimId("current".to_owned()),
+            lease_until: at(99),
+        };
+        assert_eq!(JobState::evolve(&state, &shortened).unwrap(), None);
     }
 
     #[test]
@@ -1376,6 +1484,7 @@ mod tests {
                 payload: serde_json::json!({}),
                 worker: WorkerId::new("property-worker"),
                 claim_id: ClaimId("property-claim".to_string()),
+                lease_until: at(100),
                 run_at: at(0),
                 attempt,
                 claims,
