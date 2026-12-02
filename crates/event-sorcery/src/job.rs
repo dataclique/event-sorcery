@@ -644,6 +644,9 @@ impl JobSettlement {
         else {
             return Ok(None);
         };
+        if events.len() != 1 {
+            return Err(JobSettlementFoldError::InvalidEvent);
+        }
         let event: JobEvent = serde_json::from_value(first.payload.clone())?;
         if first.event_type != event.type_name() || first.event_version != JOB_EVENT_VERSION {
             return Err(JobSettlementFoldError::InvalidEvent);
@@ -653,15 +656,7 @@ impl JobSettlement {
             JobEvent::Succeeded
             | JobEvent::RetryScheduled { .. }
             | JobEvent::Rescheduled { .. }
-            | JobEvent::Dead { .. }
-                if events.len() == 1 =>
-            {
-                Ok(Some(Self(event)))
-            }
-            JobEvent::Succeeded
-            | JobEvent::RetryScheduled { .. }
-            | JobEvent::Rescheduled { .. }
-            | JobEvent::Dead { .. } => Err(JobSettlementFoldError::InvalidEvent),
+            | JobEvent::Dead { .. } => Ok(Some(Self(event))),
         }
     }
 
@@ -1054,6 +1049,31 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::*;
+
+    #[test]
+    fn settlement_rejects_job_batches_starting_with_enqueue_or_claim() {
+        let job_id = JobId::new().to_string();
+        let instant = DateTime::UNIX_EPOCH;
+        for first in [
+            JobEvent::Enqueued {
+                kind: JobKind::new("example"),
+                payload: serde_json::Value::Null,
+                run_at: instant,
+            },
+            JobEvent::Claimed {
+                worker: WorkerId::new("worker"),
+                claim_id: ClaimId::new(),
+                lease_until: instant,
+            },
+        ] {
+            let first = first.serialized(&job_id, 1).unwrap();
+            let outcome = JobEvent::Succeeded.serialized(&job_id, 2).unwrap();
+            assert!(matches!(
+                JobSettlement::from_events(&[first, outcome]),
+                Err(JobSettlementFoldError::InvalidEvent)
+            ));
+        }
+    }
 
     #[derive(Debug, Serialize, Deserialize)]
     enum SendEmail {
