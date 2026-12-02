@@ -663,7 +663,7 @@ async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: Settleme
             .execute(&pool)
             .await
             .unwrap();
-            Duration::from_secs(8)
+            Duration::from_secs(3)
         }
     };
     for (job_id, run_at) in [(rejected, 1), (next, 2)] {
@@ -680,6 +680,7 @@ async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: Settleme
     let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
     let config = JobWorkerConfig {
         max_concurrency: 1,
+        settlement_timeout: Duration::from_millis(250),
         ..JobWorkerConfig::default()
     };
     let monitor =
