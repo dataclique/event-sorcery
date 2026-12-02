@@ -285,8 +285,8 @@ one handler per dependency, in `deps!` order. Only the matching handler runs;
 ```rust,ignore
 let next = event
     .sync()
-    .on(|id, event| self.apply_first(current, id, event))
-    .on(|id, event| self.apply_second(current, id, event))
+    .on(|id, event| self.apply_first(&current, id, event))
+    .on(|id, event| self.apply_second(&current, id, event))
     .exhaustive()?;
 ```
 
