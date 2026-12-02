@@ -173,7 +173,8 @@ transaction. An abandoned job records a terminal event and clears the lease. The
 claim budget is separate from the job's failure-attempt counter.
 
 Renewal changes only the lease, in Unix milliseconds. It requires a claimed row
-whose version matches the claim event sequence. Once a reclaim or settlement
+whose version matches the claim event sequence and whose lease is set. A worker
+cannot restore a lease cleared by recovery. Once a reclaim or settlement
 advances the row, the old sequence cannot renew it. A lease past its deadline is
 eligible for reclaim; the deadline alone does not change the sequence that
 fences renewal.
@@ -200,6 +201,10 @@ scheduled times, and workers can reclaim expired claims. A displaced worker
 cannot settle a reclaimed job. For dispatched jobs, a replacement worker checks
 whether an earlier submission reached the external system; an indeterminate
 result defers the job without resubmitting it or consuming a retry attempt.
+
+`JobWorkerConfig::settlement_timeout` bounds the total time spent recording the
+native worker's outcome, including transient retries and their backoff. It
+defaults to five seconds and does not rerun the handler or change the lease.
 
 A standalone job may repeat an external effect if an earlier attempt performed
 it but did not durably settle. When the provider supports idempotency keys, use

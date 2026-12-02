@@ -61,7 +61,6 @@ enum ClaimDelay {
     DuringCommit,
 }
 
-#[cfg(test)]
 async fn verify_claim_clock(pool: PgPool, delay: ClaimDelay) {
     use ClaimDelay::{BeforePlanning, DuringCommit};
 

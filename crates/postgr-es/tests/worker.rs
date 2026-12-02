@@ -682,7 +682,6 @@ enum SettlementFailure {
     TransactionAbort,
 }
 
-#[cfg(test)]
 async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: SettlementFailure) {
     let backend = PostgresBackend { pool: pool.clone() };
     backend.bootstrap_persistence().await.unwrap();
