@@ -616,13 +616,69 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
 }
 
 #[sqlx::test(migrations = false)]
+async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) {
+    let backend = PostgresBackend { pool: pool.clone() };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let job_id = JobId::new();
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            WorkerProbe::KIND.to_owned(),
+            serde_json::json!({"value": 7}),
+            1,
+        )
+        .await
+        .unwrap();
+    let JobClaimResult::Claimed(claim) = runtime
+        .claim_job(job_id, "worker", 1, 30_000, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a live claim");
+    };
+    sqlx::query("DELETE FROM job_queue_projection WHERE view_id = $1")
+        .bind(job_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_premature_outcome() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'attempted outcome append' USING ERRCODE = '40001';
+         END;
+         $$;
+         CREATE TRIGGER reject_premature_outcome BEFORE INSERT ON events FOR EACH ROW
+         WHEN (NEW.aggregate_type = 'job' AND NEW.event_type = 'JobSucceeded')
+         EXECUTE FUNCTION reject_premature_outcome();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = runtime.acknowledge_job(claim.handle).await.unwrap_err();
+    assert!(
+        matches!(error, JobRuntimeError::SettlementRefused { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        event_types(&pool, job_id).await.unwrap(),
+        ["JobEnqueued", "JobClaimed"]
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn permanent_checkpoint_rejection_releases_the_worker_slot(pool: PgPool) {
-    verify_settlement_failure_releases_slot(pool, SettlementFailure::Permanent).await;
+    verify_settlement_failure_releases_slot(pool, SettlementFailure::Permanent)
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(migrations = false)]
 async fn repeated_transaction_aborts_release_the_worker_slot(pool: PgPool) {
-    verify_settlement_failure_releases_slot(pool, SettlementFailure::TransactionAbort).await;
+    verify_settlement_failure_releases_slot(pool, SettlementFailure::TransactionAbort)
+        .await
+        .unwrap();
 }
 
 enum SettlementFailure {
@@ -630,11 +686,13 @@ enum SettlementFailure {
     TransactionAbort,
 }
 
-#[cfg(test)]
-async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: SettlementFailure) {
+async fn verify_settlement_failure_releases_slot(
+    pool: PgPool,
+    failure: SettlementFailure,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
-    let runtime = JobRuntime::build(backend).await.unwrap();
+    backend.bootstrap_persistence().await?;
+    let runtime = JobRuntime::build(backend).await?;
     let rejected = JobId::new();
     let next = JobId::new();
     let deadline = match failure {
@@ -644,8 +702,7 @@ async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: Settleme
                  CHECK (status != 'done' OR view_id != '{rejected}')"
             )))
             .execute(&pool)
-            .await
-            .unwrap();
+            .await?;
             Duration::from_secs(3)
         }
         SettlementFailure::TransactionAbort => {
@@ -661,9 +718,8 @@ async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: Settleme
                  EXECUTE FUNCTION abort_first_settlement();"
             )))
             .execute(&pool)
-            .await
-            .unwrap();
-            Duration::from_secs(8)
+            .await?;
+            Duration::from_secs(3)
         }
     };
     for (job_id, run_at) in [(rejected, 1), (next, 2)] {
@@ -674,12 +730,12 @@ async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: Settleme
                 serde_json::json!({"value": 7}),
                 run_at,
             )
-            .await
-            .unwrap();
+            .await?;
     }
     let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
     let config = JobWorkerConfig {
         max_concurrency: 1,
+        settlement_timeout: Duration::from_millis(250),
         ..JobWorkerConfig::default()
     };
     let monitor =
@@ -693,13 +749,12 @@ async fn verify_settlement_failure_releases_slot(pool: PgPool, failure: Settleme
         deadline,
         Box::pin(monitor.run_with_signal(completed_bodies)),
     )
-    .await
-    .expect("a settlement failure must not keep the worker slot indefinitely")
-    .unwrap();
+    .await??;
     assert_eq!(
-        event_types(&pool, rejected).await.unwrap(),
+        event_types(&pool, rejected).await?,
         ["JobEnqueued", "JobClaimed"]
     );
+    Ok(())
 }
 
 async fn install_success_blocker(pool: &PgPool) -> Result<(), sqlx::Error> {

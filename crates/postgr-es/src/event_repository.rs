@@ -327,13 +327,20 @@ impl PostgresEventRepository {
             .await
             {
                 Ok(actual) => actual,
-                Err(error) => return Err(write_context.sql_error(error).into()),
+                Err(error) => return Err(write_context.persistence_error(error)),
             };
             validate_expected_version(
                 expected_version,
                 usize::try_from(actual).map_err(EngineError::from)?,
             )?;
         }
+
+        let settlement_payload = if let Some((settlement, row)) = locked_settlement {
+            let expected = expected_version.ok_or(SettlementCheckpointError::MissingPredecessor)?;
+            Some(prepare_settlement_checkpoint(expected, row, settlement)?)
+        } else {
+            None
+        };
 
         let repository = self.official();
         if let Err(error) = repository
@@ -380,16 +387,8 @@ impl PostgresEventRepository {
             }
         }
 
-        if let Some((settlement, row)) = locked_settlement {
-            let expected = expected_version.ok_or(SettlementCheckpointError::MissingPredecessor)?;
-            update_settlement_checkpoint(
-                &mut transaction,
-                &aggregate_id,
-                expected,
-                row,
-                settlement,
-            )
-            .await?;
+        if let Some(payload) = settlement_payload {
+            update_settlement_checkpoint(&mut transaction, &aggregate_id, payload).await?;
         }
 
         for job in jobs {
@@ -424,19 +423,24 @@ async fn lock_settlement_checkpoint(
     Ok(row)
 }
 
-async fn update_settlement_checkpoint(
-    transaction: &mut sqlx::PgConnection,
-    job_id: &str,
+fn prepare_settlement_checkpoint(
     expected: usize,
     row: Option<(i64, String)>,
     settlement: JobSettlement,
-) -> Result<(), SettlementCheckpointError> {
+) -> Result<String, SettlementCheckpointError> {
     let expected = i64::try_from(expected)?;
     let (version, checkpoint) = row.ok_or(SettlementCheckpointError::MissingQueueRow)?;
     if version != expected {
         return Err(SettlementCheckpointError::Version { version, expected });
     }
-    let payload = settlement.fold(&checkpoint)?;
+    Ok(settlement.fold(&checkpoint)?)
+}
+
+async fn update_settlement_checkpoint(
+    transaction: &mut sqlx::PgConnection,
+    job_id: &str,
+    payload: String,
+) -> Result<(), SettlementCheckpointError> {
     let updated = sqlx::query(
         "UPDATE job_queue_projection
          SET version = version + 1, payload = $2::jsonb, lease_until = NULL

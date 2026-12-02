@@ -208,6 +208,10 @@ cannot settle a reclaimed job. For dispatched jobs, a replacement worker checks
 whether an earlier submission reached the external system; an indeterminate
 result defers the job without resubmitting it or consuming a retry attempt.
 
+`JobWorkerConfig::settlement_timeout` bounds the total time spent recording the
+native worker's outcome, including transient retries and their backoff. It
+defaults to five seconds and does not rerun the handler or change the lease.
+
 A standalone job may repeat an external effect if an earlier attempt performed
 it but did not durably settle. When the provider supports idempotency keys, use
 `JobContext::job_id()` as the key for the same effect on every attempt so the

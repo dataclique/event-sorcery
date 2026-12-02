@@ -775,6 +775,8 @@ pub struct JobWorkerConfig {
     pub renew_interval: Duration,
     /// Hard cap on a single `perform` invocation.
     pub execution_timeout: Duration,
+    /// Total elapsed-time budget for native settlement, including retries and backoff.
+    pub settlement_timeout: Duration,
     /// Recorded-failure budget before a job is dead-lettered.
     pub max_attempts: u32,
     /// Lifetime-claim ceiling (much larger than `max_attempts`) bounding a
@@ -795,6 +797,7 @@ impl Default for JobWorkerConfig {
             lease_duration: Duration::from_secs(30),
             renew_interval: Duration::from_secs(10),
             execution_timeout: Duration::from_mins(5),
+            settlement_timeout: SETTLEMENT_TIMEOUT,
             max_attempts: 5,
             max_claims: 50,
             backoff: Backoff::default(),
@@ -1215,10 +1218,14 @@ async fn renew_loop<Backend: EventBackend>(
 const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
-/// Acks the outcome by sending a fenced [`JobCommand`], retrying transient errors
-/// while the lease is held. The ack is fenced two ways: the command's `claim_id`
-/// rejects a replacement claim. A concurrent renewal may advance the stream
-/// without changing the owner, so a version conflict must re-evaluate the command.
+#[derive(Debug, thiserror::Error)]
+#[error("native job settlement timeout exceeds the monotonic clock range")]
+struct SettlementTimeoutOutOfRange;
+
+/// Sends a fenced [`JobCommand`] and retries within the configured settlement
+/// budget. The command's claim ID rejects a replacement claim. A concurrent
+/// renewal can advance the stream without changing ownership, so a version
+/// conflict re-evaluates the command.
 async fn ack<Backend: EventBackend>(
     jobs: &Store<JobState, Backend>,
     config: &JobWorkerConfig,
@@ -1228,7 +1235,9 @@ async fn ack<Backend: EventBackend>(
 ) -> Result<(), BoxDynError> {
     let command = ack_command(config, clock, ctx, plan)?;
     let settled = settled_outcome(&command);
-    let deadline = Instant::now() + SETTLEMENT_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(config.settlement_timeout)
+        .ok_or(SettlementTimeoutOutOfRange)?;
 
     loop {
         match settlement_attempt(jobs, &ctx.job_id, command.clone(), deadline).await? {
