@@ -276,6 +276,20 @@ where forgetting to wire a projection causes silent data staleness.
 The `QueryManifest` pattern in `conductor/manifest.rs` ensures exhaustive wiring
 by destructuring all processors.
 
+## Synchronous dependency handlers
+
+A projection fold can dispatch a typed dependency event without a future. Supply
+one handler per dependency, in `deps!` order. Only the matching handler runs;
+`exhaustive()` returns its value directly, including any error.
+
+```rust,ignore
+let next = event
+    .sync()
+    .on(|id, event| self.apply_first(&current, id, event))
+    .on(|id, event| self.apply_second(&current, id, event))
+    .exhaustive()?;
+```
+
 ## Reactors
 
 Multi-entity event handlers with compile-time exhaustiveness. Declare
