@@ -154,7 +154,10 @@ General multi-aggregate projections MUST use a synchronous deterministic fold
 with an associated serializable payload and typed error, separate from the
 asynchronous `Reactor` trait. The empty payload comes from `Default`, not a
 separate initialization method. Replay MUST NOT perform external effects or
-query present-day state as a substitute for recorded inputs.
+query present-day state as a substitute for recorded inputs. Typed dependency
+events MUST support exhaustive synchronous dispatch in `deps!` order. Only the
+selected handler runs, and its result is returned directly. Asynchronous reactor
+dispatch remains available.
 
 A durable ordered event feed MUST provide reproducible cross-stream ordering.
 Its entries reference the existing event store and commit atomically with their
