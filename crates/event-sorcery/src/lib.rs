@@ -122,7 +122,7 @@ pub use event_sorcery_core::{
 #[doc(hidden)]
 pub use dependency::Cons;
 pub use dependency::Nil;
-pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf};
+pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
 #[doc(hidden)]
 pub use dispatch::fx_marker;
 pub use dispatch::{
