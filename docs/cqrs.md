@@ -40,7 +40,7 @@ IDs.
 
 ## CQRS dependency for external backends
 
-The 0.6.0 workspace pins a `cqrs-es` fork for explicit snapshot checkpoints and
+The workspace pins a `cqrs-es` fork for explicit snapshot checkpoints and
 transaction-bound PostgreSQL operations. Cargo treats registry and Git packages
 as different identities even when both have version `0.5.0`. Mixing them gives
 different `PersistedEventRepository` traits and `SerializedEvent` types at the
@@ -214,7 +214,7 @@ Production code reads entity state through `MaterializedView`, never by loading
 aggregates directly:
 
 ```rust
-// Projection is returned by StoreBuilder::build() for Table entities
+// StoreBuilder::build() returns a MaterializedView for Table entities
 let (store, projection) = StoreBuilder::<Position, _>::with_backend(backend)
     .build()
     .await?;
