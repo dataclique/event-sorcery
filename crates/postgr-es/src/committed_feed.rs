@@ -734,6 +734,71 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn genesis_replay_detects_missing_history_before_a_valid_resume_cursor(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        for label in ["first", "checkpoint", "suffix"] {
+            repository
+                .enqueue(JobSeed::new(JobId::new(), label, json!({}), 0))
+                .await
+                .unwrap();
+        }
+        let CommittedHead::At(head) = repository.committed_head().await.unwrap() else {
+            panic!("expected the boundary of three committed events");
+        };
+        let limit = NonZeroUsize::new(4).unwrap();
+        let history = repository.read_committed(None, head, limit).await.unwrap();
+        let [first, checkpoint, suffix] = history.as_slice() else {
+            panic!("expected three references");
+        };
+        let (generation, position) = first.position.into_storage().unwrap();
+
+        // Inject loss as the database owner, outside the supported writer path.
+        let deleted = sqlx::query(
+            "DELETE FROM committed_events WHERE generation = $1::text::uuid AND position = $2",
+        )
+        .bind(generation.to_string())
+        .bind(position)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+
+        let reopened = PostgresEventRepository { pool };
+        assert_eq!(
+            reopened.committed_head().await.unwrap(),
+            CommittedHead::At(head)
+        );
+        let page = reopened
+            .read_committed(Some(checkpoint.position), head, limit)
+            .await
+            .unwrap();
+        assert_eq!(page.as_slice(), std::slice::from_ref(suffix));
+        let envelope = reopened.load_committed(suffix).await.unwrap();
+        assert_eq!(envelope.payload["Enqueued"]["kind"], json!("suffix"));
+
+        let error = reopened
+            .read_committed(None, head, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::BrokenPredecessor {
+                expected: None,
+                next,
+            }) if next == checkpoint.position
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn append_refuses_to_extend_an_anchor_with_missing_history(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::raw_sql(
