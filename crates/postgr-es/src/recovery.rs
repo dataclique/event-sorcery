@@ -16,11 +16,13 @@ use event_sorcery::{
     validate_expected_version, validate_snapshot_history,
 };
 
-use crate::PostgresEventRepository;
+use crate::committed_feed::FeedAppend;
 use crate::projection_recovery::snapshot_histories;
+use crate::{PostgresEventRepository, UnknownCommitOutcome};
 
 pub(crate) struct PostgresRecovery<Entity: EventSourced> {
     transaction: Transaction<'static, Postgres>,
+    feed: Option<FeedAppend>,
     repository: PostgresEventRepository,
     _entity: PhantomData<fn() -> Entity>,
 }
@@ -33,6 +35,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *transaction)
             .await?;
+        let feed = FeedAppend::lock(&mut transaction).await?;
         // All entity registrations append to one registry stream. Transaction
         // locks release on rollback, including cancellation, without pool leakage.
         sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
@@ -74,6 +77,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         Ok((
             Self {
                 transaction,
+                feed,
                 repository,
                 _entity: PhantomData,
             },
@@ -97,18 +101,25 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
     pub(crate) async fn finish(mut self) -> Result<(), ReconcileError> {
         {
             let repository = RegistryRepository {
-                transaction: Mutex::new(&mut self.transaction),
+                transaction: Mutex::new((&mut self.transaction, self.feed)),
                 repository: &self.repository,
             };
             register_schema::<Entity, _>(repository).await?;
         }
-        self.transaction.commit().await?;
+        if let Err(error) = self.transaction.commit().await {
+            let rejection =
+                UnknownCommitOutcome::classify(error).map_err(PersistenceError::from)?;
+            return Err(ReconcileError::Sqlx(rejection));
+        }
         Ok(())
     }
 }
 
 struct RegistryRepository<'connection> {
-    transaction: Mutex<&'connection mut Transaction<'static, Postgres>>,
+    transaction: Mutex<(
+        &'connection mut Transaction<'static, Postgres>,
+        Option<FeedAppend>,
+    )>,
     repository: &'connection PostgresEventRepository,
 }
 
@@ -125,11 +136,15 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         &self,
         aggregate_id: &str,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        let mut transaction = self.transaction.lock().await;
-        self.repository
+        let mut guard = self.transaction.lock().await;
+        let (transaction, _) = &mut *guard;
+        let events = self
+            .repository
             .official()
-            .get_events_in::<AggregateType>(&mut transaction, aggregate_id)
-            .await
+            .get_events_in::<AggregateType>(transaction, aggregate_id)
+            .await;
+        drop(guard);
+        events
     }
 
     async fn get_last_events<AggregateType: Aggregate>(
@@ -137,11 +152,15 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         aggregate_id: &str,
         last_sequence: usize,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        let mut transaction = self.transaction.lock().await;
-        self.repository
+        let mut guard = self.transaction.lock().await;
+        let (transaction, _) = &mut *guard;
+        let events = self
+            .repository
             .official()
-            .get_last_events_in::<AggregateType>(&mut transaction, aggregate_id, last_sequence)
-            .await
+            .get_last_events_in::<AggregateType>(transaction, aggregate_id, last_sequence)
+            .await;
+        drop(guard);
+        events
     }
 
     fn get_snapshot<AggregateType: Aggregate>(
@@ -177,7 +196,8 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         .at_expected_version(expected);
         let _ = request.prepare()?;
 
-        let mut transaction = self.transaction.lock().await;
+        let mut guard = self.transaction.lock().await;
+        let (transaction, feed) = &mut *guard;
         let current: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence), 0) FROM events \
              WHERE aggregate_type = $1 AND aggregate_id = $2",
@@ -193,10 +213,15 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         )?;
         self.repository
             .official()
-            .append_serialized_events_in(&mut transaction, AggregateType::TYPE, events)
+            .append_serialized_events_in(transaction, AggregateType::TYPE, events)
             .await
             .map_err(PersistenceError::from)?;
-        drop(transaction);
+        if let Some(feed) = feed {
+            for event in events {
+                feed.record(transaction, event).await?;
+            }
+        }
+        drop(guard);
         Ok(())
     }
 
@@ -361,6 +386,102 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn startup_commits_registry_reference_and_anchor_together(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (recovery, _) = PostgresRecovery::<Note<1>>::begin(&pool).await.unwrap();
+        recovery.finish().await.unwrap();
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT reference.aggregate_type, reference.sequence, anchor.position
+             FROM committed_events reference JOIN committed_feed_anchor anchor
+                 ON reference.generation = anchor.generation",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, [("SchemaRegistry".into(), 1, 1)]);
+
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION reject_anchor_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE check_violation USING MESSAGE = 'reject feed anchor commit';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_anchor_commit
+            AFTER UPDATE ON committed_feed_anchor DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_anchor_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (recovery, decision) = PostgresRecovery::<Note<2>>::begin(&pool).await.unwrap();
+        assert_eq!(decision, SchemaReconciliation::Changed);
+        let error = recovery.finish().await.unwrap_err();
+        let ReconcileError::Sqlx(source) = error else {
+            panic!("expected definitive database rejection: {error:?}");
+        };
+        assert_eq!(
+            source.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        let state: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'SchemaRegistry'),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT position FROM committed_feed_anchor)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, (1, 1, 1));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn startup_preserves_unknown_commit_outcome(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION reject_registry_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE SQLSTATE '40003';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_registry_commit
+            AFTER INSERT ON events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.aggregate_type = 'SchemaRegistry')
+            EXECUTE FUNCTION reject_registry_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (recovery, _) = PostgresRecovery::<Note<1>>::begin(&pool).await.unwrap();
+        let error = recovery.finish().await.unwrap_err();
+        let event_sorcery::ReconcileError::Persistence(
+            cqrs_es::persist::PersistenceError::UnknownError(source),
+        ) = error
+        else {
+            panic!("expected an unknown outcome, got {error:?}");
+        };
+        let outcome = source
+            .downcast_ref::<crate::UnknownCommitOutcome>()
+            .unwrap();
+        assert_eq!(
+            outcome.0.as_database_error().unwrap().code().as_deref(),
+            Some("40003")
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn competing_startups_observe_the_committed_registry_version_once(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         seed_snapshot(&pool).await;
@@ -467,7 +588,7 @@ mod tests {
         let official = PostgresEventRepository { pool: pool.clone() };
         {
             let repository = RegistryRepository {
-                transaction: Mutex::new(&mut transaction),
+                transaction: Mutex::new((&mut transaction, None)),
                 repository: &official,
             };
             assert!(matches!(
