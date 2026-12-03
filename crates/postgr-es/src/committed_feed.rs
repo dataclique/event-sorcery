@@ -1049,6 +1049,68 @@ mod tests {
         ));
     }
 
+    #[sqlx::test(migrations = false)]
+    async fn cancelling_enqueue_before_commit_leaves_no_visible_feed_update(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let reader = PostgresEventRepository { pool: pool.clone() };
+        let previous_head = reader.committed_head().await.unwrap();
+
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE job_queue_projection IN SHARE MODE")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        let (writer, writer_pid) = single_connection_writer(&pool).await;
+        let job = JobId::new();
+        let write = tokio::spawn(async move {
+            writer
+                .enqueue(JobSeed::new(job, "cancelled", json!({}), 0))
+                .await
+        });
+        wait_for_blocker(&pool, writer_pid, gate_pid).await;
+        assert_eq!(reader.committed_head().await.unwrap(), previous_head);
+
+        write.abort();
+        assert!(write.await.unwrap_err().is_cancelled());
+        gate.commit().await.unwrap();
+        assert_eq!(reader.committed_head().await.unwrap(), previous_head);
+
+        // The same identity can now be written, proving the cancelled transaction
+        // did not leave an event, feed reference, or queue row behind.
+        timeout(
+            Duration::from_secs(5),
+            reader.enqueue(JobSeed::new(job, "replacement", json!({}), 0)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
+            panic!("expected a committed replacement");
+        };
+        let page = reader
+            .read_committed(None, head, NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        let [reference] = page.as_slice() else {
+            panic!("expected only the replacement reference");
+        };
+        assert_eq!(reference.stream.aggregate_id, job.to_string());
+        let event = reader.load_committed(reference).await.unwrap();
+        assert_eq!(event.payload["Enqueued"]["kind"], json!("replacement"));
+    }
+
     async fn single_connection_writer(pool: &PgPool) -> (PostgresEventRepository, i32) {
         let pool = PgPoolOptions::new()
             .max_connections(1)
