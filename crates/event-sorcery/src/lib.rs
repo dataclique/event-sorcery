@@ -121,7 +121,10 @@ pub use event_sorcery_core::{
     ProjectionReplayRow, SnapshotHistory, Table,
 };
 
-pub use committed_event::{CommittedPosition, FeedGeneration, PositionOutOfRange};
+pub use committed_event::{
+    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
+    EnvelopeDecodeError, FeedGeneration, HistoryFault, PositionOutOfRange,
+};
 #[doc(hidden)]
 pub use dependency::Cons;
 pub use dependency::Nil;
