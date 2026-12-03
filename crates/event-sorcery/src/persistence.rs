@@ -8,8 +8,8 @@ use tracing::warn;
 use crate::engine::EngineError;
 use crate::schema_registry::{REGISTRY_ID, SchemaRegistryWriter};
 use crate::{
-    CompactionPolicy, EventBackend, EventSourced, NativeProjectionBackend, Nil, Projection,
-    ReconcileError, SchemaReconciliation, SchemaRegistry, SchemaTarget, Table,
+    CompactionPolicy, EventBackend, EventSourced, MaterializedView, NativeMaterializedViewBackend,
+    Nil, ReconcileError, SchemaReconciliation, SchemaRegistry, SchemaTarget, Table,
 };
 
 /// Storage required to execute and reload native aggregates.
@@ -68,12 +68,12 @@ pub trait UnmaterializedStoreBackend: PersistenceBackend {
 /// Native startup for entities with a materialized view, independent of workers.
 pub trait ProjectedStoreBackend: PersistenceBackend {
     /// View repository family used by the returned, fully recovered projection.
-    type ViewBackend: NativeProjectionBackend;
+    type ViewBackend: NativeMaterializedViewBackend;
 
     /// Recovers view state and records the schema before publishing a projection.
     fn reconcile_projected<Entity>(
         &self,
-    ) -> impl Future<Output = Result<Projection<Entity, Self::ViewBackend>, ReconcileError>> + Send
+    ) -> impl Future<Output = Result<MaterializedView<Entity, Self::ViewBackend>, ReconcileError>> + Send
     where
         Entity: EventSourced<Materialized = Table> + 'static;
 }

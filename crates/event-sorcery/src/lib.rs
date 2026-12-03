@@ -152,7 +152,7 @@ pub use persistence::{
     PersistenceBackend, ProjectedStoreBackend, SCHEMA_REGISTRY_ID, UnmaterializedStoreBackend,
     guard_snapshot, reconcile_schema, register_schema,
 };
-pub use projection::{Column, Projection, ProjectionError};
+pub use projection::{Column, MaterializedView, MaterializedViewError};
 pub use projection_recovery::recover_projection;
 pub use reactor::{
     RETRY_BASE_DELAY_MS, RETRY_MAX_ATTEMPTS, RETRY_MAX_DELAY_MS, Reactor, ReactorContext,
@@ -167,7 +167,7 @@ pub use testing::{
     ReactorHarness, RecoveredJobQueryError, SpyReactor, TestHarness, TestResult, TestStore,
     buffer_pending_job, find_recovered_jobs, recover_job_queue_row, replay, with_pending_jobs,
 };
-pub use view_backend::{NativeProjectionBackend, ViewBackend, ViewUpdateError};
+pub use view_backend::{NativeMaterializedViewBackend, ViewBackend, ViewUpdateError};
 #[cfg(any(test, feature = "test-support"))]
 pub use wire::test_store;
 pub use wire::{StoreBuilder, load_entity, send_command};
@@ -270,7 +270,7 @@ pub trait EventSourced:
     /// `PROJECTION = Nil` for entities without views.
     ///
     /// [`StoreBuilder::build()`] uses this to auto-wire projections:
-    /// `Table` entities return `(Store, Projection)`, `Nil` entities
+    /// `Table` entities return `(Store, MaterializedView)`, `Nil` entities
     /// return just `Store`.
     type Materialized;
     /// Type-level list of the [`Job`] types this entity may dispatch.

@@ -9,9 +9,9 @@ use sqlx::PgPool;
 use sqlx::migrate::MigrateError;
 
 use event_sorcery::{
-    CompactionPolicy, EventSourced, Nil, PersistenceBackend, ProjectedStoreBackend, Projection,
-    ProjectionError, ProjectionRecoveryMode, ReconcileError, SchemaReconciliation, Table,
-    UnmaterializedStoreBackend, guard_snapshot,
+    CompactionPolicy, EventSourced, MaterializedView, MaterializedViewError, Nil,
+    PersistenceBackend, ProjectedStoreBackend, ProjectionRecoveryMode, ReconcileError,
+    SchemaReconciliation, Table, UnmaterializedStoreBackend, guard_snapshot,
 };
 
 use crate::recovery::PostgresRecovery;
@@ -67,7 +67,7 @@ impl ProjectedStoreBackend for PostgresBackend {
 
     async fn reconcile_projected<Entity>(
         &self,
-    ) -> Result<Projection<Entity, PostgresViewBackend>, ReconcileError>
+    ) -> Result<MaterializedView<Entity, PostgresViewBackend>, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
@@ -91,14 +91,14 @@ impl ProjectedStoreBackend for PostgresBackend {
             .recover_projection(&mode)
             .await
             .map_err(|error| match error {
-                ProjectionError::Sqlx(source) => ReconcileError::Sqlx(source),
-                ProjectionError::Persistence(source) => ReconcileError::Persistence(source),
+                MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
+                MaterializedViewError::Persistence(source) => ReconcileError::Persistence(source),
                 other => {
                     ReconcileError::Persistence(PersistenceError::UnknownError(Box::new(other)))
                 }
             })?;
         recovery.finish().await?;
-        Ok(Projection::with_backend(self.pool.clone()))
+        Ok(MaterializedView::with_backend(self.pool.clone()))
     }
 }
 
@@ -197,8 +197,8 @@ pub(crate) mod tests {
 
     use event_sorcery::{
         Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventSourced,
-        Never, Nil, OneOf, PersistenceBackend, ProjectedStoreBackend, Projection, ProjectionError,
-        Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
+        MaterializedView, MaterializedViewError, Never, Nil, OneOf, PersistenceBackend,
+        ProjectedStoreBackend, Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
@@ -420,13 +420,13 @@ pub(crate) mod tests {
         store.send(&id, "before".to_string()).await.unwrap();
         let before = projection.load(&id).await.unwrap().unwrap();
         let compactable =
-            Projection::<ProjectedNote<1, true>, PostgresViewBackend>::with_backend(pool);
+            MaterializedView::<ProjectedNote<1, true>, PostgresViewBackend>::with_backend(pool);
 
         let result = compactable.rebuild_all().await;
 
         assert!(matches!(
             result,
-            Err(ProjectionError::RequiresRetainedHistory {
+            Err(MaterializedViewError::RequiresRetainedHistory {
                 aggregate_type: "ProjectedNote"
             })
         ));
@@ -471,7 +471,7 @@ pub(crate) mod tests {
             projection.rebuild_all().await,
         ] {
             assert!(
-                matches!(result, Err(ProjectionError::UnprovenSnapshotHistory(ReconcileError::UnprovenSnapshotHistory {
+                matches!(result, Err(MaterializedViewError::UnprovenSnapshotHistory(ReconcileError::UnprovenSnapshotHistory {
                 stream: rejected, covered_sequence: 2, retained_events: 1,
             })) if rejected == stream)
             );
@@ -530,7 +530,7 @@ pub(crate) mod tests {
         let error = projection.catch_up().await.unwrap_err();
         assert!(matches!(
             error,
-            ProjectionError::UnprovenReplayRange {
+            MaterializedViewError::UnprovenReplayRange {
                 after: 1,
                 covered_through: 2,
                 retained_events: 0,
@@ -560,8 +560,8 @@ pub(crate) mod tests {
             panic!("startup must reject missing history for a snapshot-only stream");
         };
         assert!(matches!(
-            source.downcast_ref::<ProjectionError<ProjectedNote<1>>>(),
-            Some(ProjectionError::UnprovenReplayRange {
+            source.downcast_ref::<MaterializedViewError<ProjectedNote<1>>>(),
+            Some(MaterializedViewError::UnprovenReplayRange {
                 after: 0,
                 covered_through: 2,
                 retained_events: 0,
@@ -640,7 +640,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            ProjectionError::StaleColumn { row_count: 1, .. }
+            MaterializedViewError::StaleColumn { row_count: 1, .. }
         ));
     }
 
@@ -869,7 +869,7 @@ pub(crate) mod tests {
 
     struct PendingProjection {
         store: Arc<Store<ProjectedNote<1>, PostgresBackend>>,
-        projection: Arc<Projection<ProjectedNote<1>, PostgresViewBackend>>,
+        projection: Arc<MaterializedView<ProjectedNote<1>, PostgresViewBackend>>,
         gate: Arc<PausedDelivery>,
         writing: tokio::task::JoinHandle<()>,
         event: NoteEvent,
