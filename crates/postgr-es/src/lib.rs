@@ -2,6 +2,7 @@
 
 mod backend;
 mod commit_outcome;
+mod committed_feed;
 mod event_repository;
 mod projection_recovery;
 mod recovery;
