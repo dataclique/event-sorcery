@@ -5,6 +5,7 @@ use serde_json::json;
 use std::future::{Future, ready};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use ulid::Ulid;
 
 use super::{
@@ -77,6 +78,14 @@ impl CommittedEventReader for IrrelevantPage {
         reference: &CommittedEventRef,
     ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
         assert_eq!(reference, &self.0);
+        Self::load_envelope(reference)
+    }
+}
+
+impl IrrelevantPage {
+    fn load_envelope(
+        reference: &CommittedEventRef,
+    ) -> std::future::Ready<Result<SerializedEvent, CommittedReadError<Never>>> {
         ready(Ok(SerializedEvent::new(
             reference.stream.aggregate_id.clone(),
             reference.sequence.get(),
@@ -86,6 +95,68 @@ impl CommittedEventReader for IrrelevantPage {
             json!({}),
             json!({}),
         )))
+    }
+}
+
+struct GrowingFeed {
+    references: [CommittedEventRef; 3],
+    head_reads: AtomicUsize,
+}
+
+impl CommittedEventReader for GrowingFeed {
+    type Error = Never;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
+        let calls = self.head_reads.fetch_add(1, Ordering::Relaxed);
+        let boundary = if calls == 0 {
+            &self.references[1]
+        } else {
+            &self.references[2]
+        };
+        ready(Ok(CommittedHead::At(boundary.position)))
+    }
+
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>> {
+        let start = after.map_or(0, |cursor| {
+            self.references
+                .iter()
+                .position(|reference| reference.position == cursor)
+                .unwrap()
+                + 1
+        });
+        let end = self
+            .references
+            .iter()
+            .position(|reference| reference.position == through)
+            .unwrap()
+            + 1;
+        assert_eq!(limit, NonZeroUsize::MIN);
+        let expected_boundary = if self.head_reads.load(Ordering::Relaxed) == 1 {
+            self.references[1].position
+        } else {
+            self.references[2].position
+        };
+        assert_eq!(through, expected_boundary);
+        ready(Ok(self.references[start..end]
+            .iter()
+            .take(limit.get())
+            .cloned()
+            .collect()))
+    }
+
+    fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
+        assert!(self.references.contains(reference));
+        IrrelevantPage::load_envelope(reference)
     }
 }
 
@@ -216,6 +287,44 @@ async fn catch_up_publishes_irrelevant_page_once_and_resumes_without_rewriting()
         super::CatchUpError::Load(MemoryError::Stale)
     ));
     assert_eq!(store.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn catch_up_keeps_one_boundary_across_gaps_and_resumes_on_the_next_run() {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let [first, captured, later] =
+        [2, 9, 21].map(|position| CommittedPosition::from_storage(generation, position).unwrap());
+    let reader = GrowingFeed {
+        references: [first, captured, later].map(|position| CommittedEventRef {
+            position,
+            stream: StreamIdentity::new("Undeclared", "example"),
+            sequence: NonZeroUsize::MIN,
+        }),
+        head_reads: AtomicUsize::new(0),
+    };
+    let token = RegistrationToken(Ulid::new());
+    let store = MemoryRow {
+        token,
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    for (boundary, version, head_reads) in [(captured, 2, 1), (later, 3, 2)] {
+        let row = catch_up(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.state.checkpoint, Some(boundary));
+        assert_eq!(row.version.0.get(), version);
+        assert_eq!(store.load(token).await.unwrap(), Some(row));
+        assert_eq!(reader.head_reads.load(Ordering::Relaxed), head_reads);
+    }
 }
 
 struct NoDependencies;
