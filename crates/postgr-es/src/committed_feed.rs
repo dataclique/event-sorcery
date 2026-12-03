@@ -387,9 +387,11 @@ async fn read_head<'connection>(
 mod tests {
     use serde_json::json;
     use sqlx::PgPool;
-    use sqlx::postgres::PgPoolOptions;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
     use std::num::NonZeroUsize;
     use std::time::Duration;
+    use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UnixStream};
     use tokio::time::timeout;
 
     use event_sorcery::{
@@ -1109,6 +1111,120 @@ mod tests {
         assert_eq!(reference.stream.aggregate_id, job.to_string());
         let event = reader.load_committed(reference).await.unwrap();
         assert_eq!(event.payload["Enqueued"]["kind"], json!("replacement"));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = pool.connect_options();
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username(upstream.get_username())
+            .database(upstream.get_database().unwrap())
+            .ssl_mode(PgSslMode::Disable);
+        let exchange = async {
+            let (client, _) = listener.accept().await.unwrap();
+            let upstream_port = upstream.get_port();
+            if let Some(directory) = upstream.get_socket() {
+                let socket = directory.join(format!(".s.PGSQL.{upstream_port}"));
+                lose_commit_response(client, UnixStream::connect(socket).await.unwrap()).await
+            } else {
+                let server = TcpStream::connect((upstream.get_host(), upstream_port))
+                    .await
+                    .unwrap();
+                lose_commit_response(client, server).await
+            }
+        };
+        let job = JobId::new();
+        let write = async {
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            PostgresEventRepository { pool }
+                .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+                .await
+        };
+        let (response, result) = timeout(Duration::from_secs(10), async {
+            tokio::join!(exchange, write)
+        })
+        .await
+        .expect("the commit exchange must finish");
+        response.expect("PostgreSQL must send successful COMMIT before the connection closes");
+        let error = result.unwrap_err();
+        let cqrs_es::persist::PersistenceError::UnknownError(source) = error else {
+            panic!("expected an unknown commit outcome: {error:?}");
+        };
+        source
+            .downcast_ref::<crate::UnknownCommitOutcome>()
+            .unwrap();
+
+        let reader = PostgresEventRepository { pool };
+        let CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
+            panic!("the committed transaction must advance the feed");
+        };
+        let page = reader
+            .read_committed(None, head, NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        let [reference] = page.as_slice() else {
+            panic!("expected one committed reference");
+        };
+        assert_eq!(reference.stream.aggregate_id, job.to_string());
+        let event = reader.load_committed(reference).await.unwrap();
+        assert_eq!(event.payload["Enqueued"]["kind"], json!("ack-lost"));
+        let queued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM job_queue_projection WHERE view_id = $1")
+                .bind(job.to_string())
+                .fetch_one(&reader.pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 1);
+    }
+
+    async fn lose_commit_response(
+        client: TcpStream,
+        server: impl AsyncRead + AsyncWrite + Unpin,
+    ) -> io::Result<()> {
+        let (mut requests, mut responses) = client.into_split();
+        let (mut incoming, mut outgoing) = io::split(server);
+        tokio::select! {
+            result = io::copy(&mut requests, &mut outgoing) => {
+                result?;
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+            result = async {
+                loop {
+                    let tag = incoming.read_u8().await?;
+                    let length = incoming.read_u32().await?;
+                    let body_length = length.checked_sub(4).filter(|size| *size <= 1_048_576)
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    let size = usize::try_from(body_length).map_err(io::Error::other)?;
+                    let mut body = vec![0; size];
+                    incoming.read_exact(&mut body).await?;
+                    if tag == b'C' && body == b"COMMIT\0" {
+                        return Ok(());
+                    }
+                    responses.write_u8(tag).await?;
+                    responses.write_u32(length).await?;
+                    responses.write_all(&body).await?;
+                }
+            } => result,
+        }
     }
 
     async fn single_connection_writer(pool: &PgPool) -> (PostgresEventRepository, i32) {
