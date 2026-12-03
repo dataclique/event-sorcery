@@ -111,8 +111,10 @@ never performs a cutover.
 3. On success the caller receives the new typed state. Reopen the same instance
    with the replacement definition for subsequent operations; old handles fail
    with a stale-registration error. On a confirmed failure, this call publishes
-   neither change. On an unknown outcome, reread the durable registration and
-   row before deciding whether to retry or reopen; never reuse the candidate.
+   neither change. On an unknown outcome, call `inspect_instance` on the store
+   using the same routing key. Use the returned active definition's kind, schema
+   and configuration to reopen with the corresponding typed definition. Start a
+   new operation if needed; never reuse the candidate.
 
 ## Caller and storage contracts
 
@@ -128,6 +130,24 @@ pub struct ProjectionDefinition<Model: Projection> {
     pub model: Model,
     /// Framework dependency decoder configured for this model's declared events.
     pub decoder: DependencyDecoder<Model::Dependencies>,
+}
+
+/// Store-scoped recovery read; does not require a typed projection handle.
+pub trait ProjectionRegistryReader {
+    /// Registration, storage or persisted-state read failures.
+    type Error: std::error::Error + Send + Sync;
+
+    async fn inspect_instance(
+        &self,
+        key: &ProjectionRoutingKey,
+    ) -> Result<PublishedProjection, Self::Error>;
+}
+
+pub struct PublishedProjection {
+    /// Active binding, including ID, kind, table, schema and configuration.
+    pub registration: ActiveProjectionRegistration,
+    /// Published row with a JSON payload, or None if not yet published.
+    pub state: Option<ProjectionState<serde_json::Value>>,
 }
 
 pub trait ProjectionAdapter<Model: Projection> {
@@ -173,12 +193,26 @@ not precede the published checkpoint. Compare positions within the generation at
 the storage boundary; `None` precedes every position. Never compare cursors by
 serialized bytes or infer coverage from their numeric gaps. Insert starts at
 write version 1. Updates increment once with checked arithmetic; exhaustion is
-an error without publication. Fence miss is a typed conflict; the candidate must
-be discarded.
+an error without publication. Check registration before the row fence. A retired
+binding returns `RegistrationError::Retired`; an active binding with a different
+token returns `RegistrationError::Stale`, including at publication. Only a row
+fence miss under the same active token returns `Conflict`. Discard the candidate
+in all three cases. Reopen with the active definition after a stale error;
+retirement is terminal for that key and ID.
 
 `load` returns `None` only for a valid active registration without a row. It
 reads published state, not the feed, and does not certify freshness. Catch-up
 and rebuild validate the feed independently.
+
+`inspect_instance` reads the active registry binding and its published row in
+one consistent storage read. It is available independently of any handle,
+including when the caller's old handle is stale. An unknown key returns
+`RegistrationError::Missing`; a retired key returns
+`RegistrationError::Retired`. For an active binding, `None` means no published
+row. Validate row identity, schema, configuration and cursor metadata against
+the binding and row generation; inconsistent metadata is an error. Decode the
+payload as JSON, not as either model's typed payload. This is a read-only
+observation, not proof of commit attribution or a fence for future writes.
 
 Return typed errors distinguishing registration and table validation, missing
 configuration, incompatible state, reader/history failure, envelope or
@@ -233,7 +267,11 @@ first insert and equal-checkpoint rebuilds. Exercise `rebuild_with` from the old
 adapter with a replacement payload type; verify its return value and that
 reopening loads the replacement state while the old handle is stale. Verify
 failed cutover preserves the old pair, and a stale token fails after
-configuration A -> B -> A.
+configuration A -> B -> A. After an uncertain cutover, inspect by routing key
+without a typed handle. Verify observation of the old pair after abort and the
+replacement pair after commit, never a mixed pair. Verify that retirement and
+token mismatch return registration errors, even when the row fence also misses,
+and that a row fence miss alone returns `Conflict`.
 
 - #144 covers typed decode, version/upcast failure, declared versus irrelevant
   types, and synchronous fold behavior; #145 covers ordering, publication units
