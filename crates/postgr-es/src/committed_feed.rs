@@ -915,6 +915,26 @@ mod tests {
         assert_eq!(suffix.len(), 1);
         assert_eq!(prefix[0].stream.aggregate_id, first.to_string());
         assert_eq!(suffix[0].stream.aggregate_id, second.to_string());
+
+        // Inject loss of the live tail without touching the older boundary.
+        let (generation, position) = second_head.into_storage().unwrap();
+        let deleted = sqlx::query(
+            "DELETE FROM committed_events WHERE generation = $1::text::uuid AND position = $2",
+        )
+        .bind(generation.to_string())
+        .bind(position)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+        let error = reader
+            .read_committed(Some(first_head), first_head, NonZeroUsize::MIN)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::MissingAnchor)
+        ));
     }
 
     async fn single_connection_writer(pool: &PgPool) -> (PostgresEventRepository, i32) {
