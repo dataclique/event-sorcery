@@ -1,6 +1,6 @@
 //! PostgreSQL storage for the committed event feed.
 
-use cqrs_es::persist::SerializedEvent;
+use cqrs_es::persist::{PersistenceError, SerializedEvent};
 use sqlx::{PgConnection, PgExecutor, Postgres, Transaction};
 use std::num::NonZeroUsize;
 
@@ -10,6 +10,83 @@ use event_sorcery::{
 };
 
 use crate::PostgresEventRepository;
+use crate::event_repository::write_error;
+
+pub(crate) struct FeedAppend {
+    generation: String,
+    position: Option<i64>,
+}
+
+impl FeedAppend {
+    pub(crate) async fn lock(
+        connection: &mut PgConnection,
+    ) -> Result<Option<Self>, PersistenceError> {
+        // The inactive marker also serializes activation with compatible writers.
+        let generation: Option<Option<String>> =
+            sqlx::query_scalar("SELECT generation::text FROM committed_feed_lifecycle FOR UPDATE")
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(write_error)?;
+        let Some(Some(generation)) = generation else {
+            return Ok(None);
+        };
+
+        // At SERIALIZABLE a writer with an older snapshot must fail here rather
+        // than allocate from an anchor that changed while it waited for the lock.
+        let position = sqlx::query_scalar(
+            "SELECT position FROM committed_feed_anchor WHERE generation = $1::text::uuid FOR UPDATE",
+        )
+        .bind(&generation)
+        .fetch_optional(connection)
+        .await
+        .map_err(write_error)?
+        .ok_or_else(|| PersistenceError::UnknownError(Box::new(HistoryFault::MissingAnchor)))?;
+        Ok(Some(Self {
+            generation,
+            position,
+        }))
+    }
+
+    pub(crate) async fn record(
+        &mut self,
+        connection: &mut PgConnection,
+        event: &SerializedEvent,
+    ) -> Result<(), PersistenceError> {
+        let position = self
+            .position
+            .map_or(Some(1), |position| position.checked_add(1))
+            .ok_or_else(|| PersistenceError::UnknownError(Box::new(FeedPositionExhausted)))?;
+        let sequence = i64::try_from(event.sequence).map_err(event_sorcery::EngineError::from)?;
+        sqlx::query(
+            "INSERT INTO committed_events
+                (generation, position, predecessor, aggregate_type, aggregate_id, sequence)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6)",
+        )
+        .bind(&self.generation)
+        .bind(position)
+        .bind(self.position)
+        .bind(&event.aggregate_type)
+        .bind(&event.aggregate_id)
+        .bind(sequence)
+        .execute(&mut *connection)
+        .await
+        .map_err(write_error)?;
+        sqlx::query(
+            "UPDATE committed_feed_anchor SET position = $1 WHERE generation = $2::text::uuid",
+        )
+        .bind(position)
+        .bind(&self.generation)
+        .execute(connection)
+        .await
+        .map_err(write_error)?;
+        self.position = Some(position);
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("committed feed position space exhausted")]
+struct FeedPositionExhausted;
 
 impl PostgresEventRepository {
     /// Load the envelope at a previously read committed reference.
@@ -530,6 +607,58 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn enqueue_advances_the_feed_only_when_the_queue_write_commits(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let job = JobId::new();
+        repository
+            .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
+            .await
+            .unwrap();
+        let CommittedHead::At(committed) = repository.committed_head().await.unwrap() else {
+            panic!("successful enqueue must advance the committed head");
+        };
+        let page = repository
+            .read_committed(None, committed, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].stream.aggregate_id, job.to_string());
+
+        sqlx::query("ALTER TABLE job_queue_projection ADD CHECK (kind <> 'rejected')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rejected = JobId::new();
+        let error = repository
+            .enqueue(JobSeed::new(rejected, "rejected", json!({}), 0))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            cqrs_es::persist::PersistenceError::ConnectionError(_)
+        ));
+        assert_eq!(
+            repository.committed_head().await.unwrap(),
+            CommittedHead::At(committed)
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE aggregate_id = $1")
+            .bind(rejected.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[sqlx::test(migrations = false)]

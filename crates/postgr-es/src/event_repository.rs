@@ -13,6 +13,7 @@ use event_sorcery::{
 };
 
 use crate::UnknownCommitOutcome;
+use crate::committed_feed::FeedAppend;
 
 /// Pool-backed PostgreSQL repository for the CQRS persistence contract.
 ///
@@ -251,6 +252,7 @@ impl PostgresEventRepository {
             .await
             .map_err(EngineError::from)?;
 
+        let mut feed = FeedAppend::lock(&mut transaction).await?;
         let locked_settlement = if let Some(settlement) = settlement {
             let row = lock_settlement_checkpoint(&mut transaction, &aggregate_id).await?;
             Some((settlement, row))
@@ -302,6 +304,11 @@ impl PostgresEventRepository {
         {
             return Err(write_context.adapter_error(error.into()));
         }
+        if let Some(feed) = &mut feed {
+            for event in events {
+                feed.record(&mut transaction, event).await?;
+            }
+        }
         if let Some(snapshot) = snapshot {
             let snapshot = snapshot.prepare(events)?;
             let previous = repository
@@ -350,6 +357,9 @@ impl PostgresEventRepository {
                 Ok(job.queue_payload().map_err(EngineError::from)?)
             })
             .await?;
+            if let Some(feed) = &mut feed {
+                feed.record(&mut transaction, &event).await?;
+            }
         }
 
         match transaction.commit().await {
@@ -503,7 +513,7 @@ pub(crate) fn adapter_error(error: PersistenceError) -> PersistenceError {
     WriteContext::Ordinary.adapter_error(error)
 }
 
-fn write_error(error: sqlx::Error) -> EngineError {
+pub(crate) fn write_error(error: sqlx::Error) -> EngineError {
     WriteContext::Ordinary.sql_error(error)
 }
 
@@ -1381,6 +1391,14 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn dispatched_job_and_snapshot_commit_with_the_domain_event(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(repository, 1);
@@ -1433,6 +1451,20 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
+        let references: Vec<(String, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT aggregate_type, aggregate_id, position, predecessor
+             FROM committed_events ORDER BY position",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            references,
+            [
+                ("RecordedValues".into(), "stream".into(), 1, None),
+                ("job".into(), job_id.to_string(), 2, Some(1)),
+            ]
+        );
         assert_eq!(event_payload["Enqueued"]["kind"], json!("recorded-value"));
         assert_eq!(
             event_payload["Enqueued"]["payload"],
