@@ -112,8 +112,11 @@ in that transaction. A transaction with no events does not advance the anchor.
 Exhausted position space fails the append without any partial write.
 
 Coverage includes PostgreSQL repository writes, native commands, transactional
-job seeds from dispatch and standalone enqueue. SQLite covers CQRS repository
-and native/binding commands, dispatch and standalone job writes, and direct
+job seeds from dispatch and standalone enqueue, and schema registry events
+appended in the startup recovery transaction. The registry append uses a
+separate transaction-bound repository path and must join the same append-lock
+protocol without opening a second transaction. SQLite covers CQRS repository and
+native/binding commands, dispatch and standalone job writes, and direct
 claim/abandon writers. Any additional job event writer present when an adapter
 integrates the feed must also participate. Custom event tables are outside the
 first feed contract; refuse activation if a writer in the store's replay scope
@@ -246,6 +249,9 @@ this specification. Also verify these boundary cases:
   exist.
 - Restore a consistent backup and present a later external checkpoint from the
   same generation. The restore procedure must reject that checkpoint.
+- Run PostgreSQL startup recovery that records a schema registry event. Its
+  event, reference and anchor update must commit with recovery. Force recovery's
+  transaction to roll back and verify none of those writes become visible.
 - Consume a prefix, then try to delete an interior reference and its envelope
   through supported storage paths. Both deletions must be refused. Separately,
   inject loss before the cursor outside those paths: a suffix read is not a full
