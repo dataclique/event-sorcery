@@ -27,20 +27,31 @@ impl FeedAppend {
                 .fetch_optional(&mut *connection)
                 .await
                 .map_err(write_error)?;
-        let Some(Some(generation)) = generation else {
-            return Ok(None);
-        };
+        let generation = generation.flatten();
+        if generation.is_some() {
+            // A serializable writer with a stale snapshot must fail if the
+            // anchor changed while it waited, even before allocating a position.
+            sqlx::query("SELECT singleton FROM committed_feed_anchor FOR UPDATE")
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(write_error)?;
+        }
 
-        // At SERIALIZABLE a writer with an older snapshot must fail here rather
-        // than allocate from an anchor that changed while it waited for the lock.
-        let position = sqlx::query_scalar(
-            "SELECT position FROM committed_feed_anchor WHERE generation = $1::text::uuid FOR UPDATE",
-        )
-        .bind(&generation)
-        .fetch_optional(connection)
-        .await
-        .map_err(write_error)?
-        .ok_or_else(|| PersistenceError::UnknownError(Box::new(HistoryFault::MissingAnchor)))?;
+        let position = match read_head(connection).await {
+            Ok(CommittedHead::Empty { .. }) => None,
+            Ok(CommittedHead::At(anchor)) => {
+                Some(anchor.into_storage().map_err(history_write_error)?.1)
+            }
+            Ok(_) => return Err(history_write_error(HistoryFault::InvalidMetadata)),
+            Err(CommittedReadError::Inactive) => return Ok(None),
+            Err(CommittedReadError::Storage(source)) => return Err(write_error(source).into()),
+            Err(CommittedReadError::IncompleteHistory(fault)) => {
+                return Err(history_write_error(fault));
+            }
+            Err(source) => return Err(PersistenceError::UnknownError(Box::new(source))),
+        };
+        let generation =
+            generation.ok_or_else(|| history_write_error(HistoryFault::InvalidMetadata))?;
         Ok(Some(Self {
             generation,
             position,
@@ -82,6 +93,10 @@ impl FeedAppend {
         self.position = Some(position);
         Ok(())
     }
+}
+
+fn history_write_error(fault: HistoryFault) -> PersistenceError {
+    PersistenceError::UnknownError(Box::new(fault))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -659,6 +674,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn append_refuses_to_extend_an_anchor_with_missing_history(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation, position)
+                 SELECT generation, 9 FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let error = repository
+            .enqueue(JobSeed::new(JobId::new(), "fixture", json!({}), 0))
+            .await
+            .unwrap_err();
+        let cqrs_es::persist::PersistenceError::UnknownError(source) = error else {
+            panic!("expected a typed history fault: {error:?}");
+        };
+        assert!(matches!(
+            source.downcast_ref::<HistoryFault>(),
+            Some(HistoryFault::MissingAnchor)
+        ));
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 0));
     }
 
     #[sqlx::test(migrations = false)]

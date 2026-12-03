@@ -407,6 +407,41 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rows, [("SchemaRegistry".into(), 1, 1)]);
+
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION reject_anchor_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE check_violation USING MESSAGE = 'reject feed anchor commit';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_anchor_commit
+            AFTER UPDATE ON committed_feed_anchor DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_anchor_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (recovery, decision) = PostgresRecovery::<Note<2>>::begin(&pool).await.unwrap();
+        assert_eq!(decision, SchemaReconciliation::Changed);
+        let error = recovery.finish().await.unwrap_err();
+        let ReconcileError::Sqlx(source) = error else {
+            panic!("expected definitive database rejection: {error:?}");
+        };
+        assert_eq!(
+            source.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        let state: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'SchemaRegistry'),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT position FROM committed_feed_anchor)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, (1, 1, 1));
     }
 
     #[sqlx::test(migrations = false)]
