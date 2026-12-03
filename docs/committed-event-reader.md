@@ -12,7 +12,7 @@ checkpoint persistence and rebuild publication, not the feed.
 
 ## Reader interface
 
-```rust,ignore
+```rust
 pub trait CommittedEventReader {
     /// Backend-specific storage failure, preserved as a source error.
     type Error: std::error::Error + Send + Sync + 'static;
