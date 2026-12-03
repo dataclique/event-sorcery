@@ -180,6 +180,15 @@ impl CommittedPosition {
             position,
         })
     }
+
+    /// Encode this cursor for storage queries, not for consumer arithmetic.
+    #[doc(hidden)]
+    pub fn into_storage(self) -> Result<(Uuid, i64), HistoryFault> {
+        let FeedGeneration(generation) = self.generation;
+        let position =
+            i64::try_from(self.position.get()).map_err(|_| HistoryFault::InvalidMetadata)?;
+        Ok((generation, position))
+    }
 }
 
 impl TryFrom<StoredPosition> for CommittedPosition {
