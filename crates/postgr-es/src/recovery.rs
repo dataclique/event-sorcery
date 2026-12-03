@@ -84,7 +84,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
     pub(crate) async fn recover_projection(
         &mut self,
         mode: &event_sorcery::ProjectionRecoveryMode,
-    ) -> Result<(), event_sorcery::ProjectionError<Entity>>
+    ) -> Result<(), event_sorcery::MaterializedViewError<Entity>>
     where
         Entity: EventSourced<Materialized = event_sorcery::Table>,
     {

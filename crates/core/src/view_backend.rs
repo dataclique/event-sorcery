@@ -20,13 +20,13 @@ use indexed_query::IndexedView;
 /// `(View, Aggregate) -> SomeRepo` that a projection
 /// applies internally to obtain a repository for
 /// `(Lifecycle<Entity>, Lifecycle<Entity>)`. This lets
-/// `Projection<Entity, Backend>` express its repository requirement
+/// `MaterializedView<Entity, Backend>` express its repository requirement
 /// without naming the `pub(crate)` `Lifecycle` type in any public
 /// bound — the `Lifecycle` saturation happens inside the struct,
 /// not in the impl `where` clauses.
 ///
 /// Why this exists: Rust lacks native HKT, so we cannot write
-/// `Projection<Entity, Repo<_, _>>` and have the compiler apply
+/// `MaterializedView<Entity, Repo<_, _>>` and have the compiler apply
 /// `Repo` to `Lifecycle<Entity>`. The GAT-on-trait pattern below
 /// is the standard workaround. The `Send + Sync + 'static` bound
 /// on the GAT itself means downstream impls don't have to repeat

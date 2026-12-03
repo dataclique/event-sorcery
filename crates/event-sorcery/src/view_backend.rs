@@ -4,7 +4,7 @@ use cqrs_es::Aggregate;
 
 pub use event_sorcery_core::{ViewBackend, ViewUpdateError};
 
-use crate::{Column, EventSourced, ProjectionError, ProjectionRecoveryMode, Table};
+use crate::{Column, EventSourced, MaterializedViewError, ProjectionRecoveryMode, Table};
 
 /// Optional native construction, queries and retained-history recovery.
 ///
@@ -25,7 +25,7 @@ use crate::{Column, EventSourced, ProjectionError, ProjectionRecoveryMode, Table
 /// with opaque revisions.
 /// Mixing direct unsequenced `Reactor::react` writes with native framework delivery is
 /// unsupported: direct writes cannot establish event coverage.
-pub trait NativeProjectionBackend: ViewBackend {
+pub trait NativeMaterializedViewBackend: ViewBackend {
     /// Caller-owned connection source used to construct the view repository.
     type Source: Send + Sync + 'static;
     /// Native SQLx encoding contract accepted by typed column filters.
@@ -60,7 +60,7 @@ pub trait NativeProjectionBackend: ViewBackend {
         table: Table,
         column: Column,
         value: &Value,
-    ) -> impl Future<Output = Result<Vec<(String, String)>, ProjectionError<Entity>>> + Send
+    ) -> impl Future<Output = Result<Vec<(String, String)>, MaterializedViewError<Entity>>> + Send
     where
         Entity: EventSourced,
         for<'query> &'query Value: sqlx::Encode<'query, Self::Database>,
@@ -70,7 +70,7 @@ pub trait NativeProjectionBackend: ViewBackend {
     fn recover<Entity>(
         source: &Self::Source,
         mode: &ProjectionRecoveryMode,
-    ) -> impl Future<Output = Result<(), ProjectionError<Entity>>> + Send
+    ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
     where
         Entity: EventSourced<Materialized = Table>;
 }

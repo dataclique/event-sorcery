@@ -7,7 +7,7 @@ use sqlx::{Arguments, AssertSqlSafe, PgPool, Postgres, QueryBuilder};
 use std::ops::ControlFlow;
 
 use event_sorcery::{
-    Column, EngineError, EventSourced, NativeProjectionBackend, ProjectionError,
+    Column, EngineError, EventSourced, MaterializedViewError, NativeMaterializedViewBackend,
     ProjectionRecoveryMode, Table, ViewBackend, ViewUpdateError, recover_projection,
 };
 use indexed_query::{IndexedView, Order, Predicate, ProjectionQueryError, Value};
@@ -163,7 +163,7 @@ where
     }
 }
 
-impl NativeProjectionBackend for PostgresViewBackend {
+impl NativeMaterializedViewBackend for PostgresViewBackend {
     type Source = PgPool;
     type Database = Postgres;
 
@@ -207,7 +207,7 @@ impl NativeProjectionBackend for PostgresViewBackend {
         Table(table): Table,
         column: Column,
         value: &Value,
-    ) -> Result<Vec<(String, String)>, ProjectionError<Entity>>
+    ) -> Result<Vec<(String, String)>, MaterializedViewError<Entity>>
     where
         Entity: EventSourced,
         for<'query> &'query Value: sqlx::Encode<'query, Postgres>,
@@ -228,7 +228,7 @@ impl NativeProjectionBackend for PostgresViewBackend {
         .fetch_one(&mut *transaction)
         .await?;
         if !exists {
-            return Err(ProjectionError::ColumnNotFound {
+            return Err(MaterializedViewError::ColumnNotFound {
                 column,
                 table: table.to_string(),
             });
@@ -246,7 +246,7 @@ impl NativeProjectionBackend for PostgresViewBackend {
             .fetch_one(&mut *transaction)
             .await?;
             if row_count > 0 {
-                return Err(ProjectionError::StaleColumn {
+                return Err(MaterializedViewError::StaleColumn {
                     column,
                     table: table.to_string(),
                     row_count,
@@ -267,7 +267,7 @@ impl NativeProjectionBackend for PostgresViewBackend {
     async fn recover<Entity>(
         source: &PgPool,
         mode: &ProjectionRecoveryMode,
-    ) -> Result<(), ProjectionError<Entity>>
+    ) -> Result<(), MaterializedViewError<Entity>>
     where
         Entity: EventSourced<Materialized = Table>,
     {

@@ -29,7 +29,7 @@ use crate::{EventSourced, Table};
 
 /// A column name for view table queries.
 ///
-/// Used with [`Projection::filter`] to query materialized views
+/// Used with [`MaterializedView::filter`] to query materialized views
 /// by generated column values. Column existence is validated
 /// against the table schema at query time to catch stale
 /// generated columns early.
@@ -42,9 +42,9 @@ impl std::fmt::Display for Column {
     }
 }
 
-/// Errors from [`Projection`] query operations.
+/// Errors from [`MaterializedView`] query operations.
 #[derive(Debug, thiserror::Error)]
-pub enum ProjectionError<Entity: EventSourced> {
+pub enum MaterializedViewError<Entity: EventSourced> {
     /// Replay requires an entity configured to retain its event history.
     #[error("projection recovery requires retained history for aggregate '{aggregate_type}'")]
     RequiresRetainedHistory {
@@ -97,7 +97,7 @@ pub enum ProjectionError<Entity: EventSourced> {
     Lifecycle(Box<LifecycleError<Entity>>),
 }
 
-impl<Entity: EventSourced> From<LifecycleError<Entity>> for ProjectionError<Entity> {
+impl<Entity: EventSourced> From<LifecycleError<Entity>> for MaterializedViewError<Entity> {
     fn from(error: LifecycleError<Entity>) -> Self {
         Self::Lifecycle(Box::new(error))
     }
@@ -108,19 +108,19 @@ impl<Entity: EventSourced> From<LifecycleError<Entity>> for ProjectionError<Enti
 /// Provides [`load`](Self::load) to retrieve a single entity by ID.
 /// Native projections also provide [`load_all`](Self::load_all) and
 /// [`filter`](Self::filter) for typed column queries.
-/// The backend is explicit in named types: `Projection<Position, Backend>`.
+/// The backend is explicit in named types: `MaterializedView<Position, Backend>`.
 /// Constructed through the selected native backend during wiring or directly
 /// in CLI/test code.
-pub struct Projection<Entity: EventSourced, Backend: ViewBackend> {
+pub struct MaterializedView<Entity: EventSourced, Backend: ViewBackend> {
     repo: Arc<Backend::Repo<Lifecycle<Entity>, Lifecycle<Entity>>>,
     table: Option<Table>,
     _entity: PhantomData<Entity>,
 }
 
-impl<Entity, Backend> Projection<Entity, Backend>
+impl<Entity, Backend> MaterializedView<Entity, Backend>
 where
     Entity: EventSourced<Materialized = Table>,
-    Backend: crate::NativeProjectionBackend,
+    Backend: crate::NativeMaterializedViewBackend,
 {
     /// Constructs a native projection without applying migrations or recording schema.
     pub fn with_backend(source: Backend::Source) -> Self {
@@ -135,7 +135,7 @@ where
     }
 
     /// Reads all live entities through the native storage source.
-    pub async fn load_all(&self) -> Result<Vec<(Entity::Id, Entity)>, ProjectionError<Entity>>
+    pub async fn load_all(&self) -> Result<Vec<(Entity::Id, Entity)>, MaterializedViewError<Entity>>
     where
         <Entity::Id as FromStr>::Err: Debug,
     {
@@ -148,7 +148,7 @@ where
         &self,
         column: Column,
         value: &Value,
-    ) -> Result<Vec<(Entity::Id, Entity)>, ProjectionError<Entity>>
+    ) -> Result<Vec<(Entity::Id, Entity)>, MaterializedViewError<Entity>>
     where
         for<'query> &'query Value: sqlx::Encode<'query, Backend::Database>,
         Value: sqlx::Type<Backend::Database> + Send + Sync,
@@ -160,7 +160,7 @@ where
     }
 
     /// Replays missing events through a captured per-stream checkpoint.
-    pub async fn catch_up(&self) -> Result<(), ProjectionError<Entity>> {
+    pub async fn catch_up(&self) -> Result<(), MaterializedViewError<Entity>> {
         let (source, _) = self.native_backing()?;
         Backend::recover::<Entity>(source, &crate::ProjectionRecoveryMode::CatchUp).await
     }
@@ -168,7 +168,7 @@ where
     /// Rebuilds one materialized row from retained history.
     ///
     /// Refuses to replace the row if history covered by a snapshot is unproven.
-    pub async fn rebuild(&self, id: &Entity::Id) -> Result<(), ProjectionError<Entity>> {
+    pub async fn rebuild(&self, id: &Entity::Id) -> Result<(), MaterializedViewError<Entity>> {
         let (source, _) = self.native_backing()?;
         Backend::recover::<Entity>(
             source,
@@ -182,13 +182,13 @@ where
     /// Rebuilds all materialized rows from retained history.
     ///
     /// Refuses the entire rebuild if any snapshot's covered history is unproven.
-    pub async fn rebuild_all(&self) -> Result<(), ProjectionError<Entity>> {
+    pub async fn rebuild_all(&self) -> Result<(), MaterializedViewError<Entity>> {
         let (source, _) = self.native_backing()?;
         Backend::recover::<Entity>(source, &crate::ProjectionRecoveryMode::RebuildAll).await
     }
 
-    fn native_backing(&self) -> Result<(&Backend::Source, Table), ProjectionError<Entity>> {
-        let table = self.table.ok_or(ProjectionError::MissingViewTable)?;
+    fn native_backing(&self) -> Result<(&Backend::Source, Table), MaterializedViewError<Entity>> {
+        let table = self.table.ok_or(MaterializedViewError::MissingViewTable)?;
         Ok((Backend::source(self.repo.as_ref()), table))
     }
 
@@ -225,7 +225,7 @@ where
     }
 }
 
-impl<Entity: EventSourced, Backend: ViewBackend> Projection<Entity, Backend> {
+impl<Entity: EventSourced, Backend: ViewBackend> MaterializedView<Entity, Backend> {
     #[cfg(test)]
     pub(crate) fn new(repo: Arc<Backend::Repo<Lifecycle<Entity>, Lifecycle<Entity>>>) -> Self {
         Self {
@@ -240,7 +240,10 @@ impl<Entity: EventSourced, Backend: ViewBackend> Projection<Entity, Backend> {
     /// Delegates to the underlying view repository, then unwraps
     /// the internal `Lifecycle` wrapper. Returns `None` if the
     /// entity doesn't exist or hasn't been initialized yet.
-    pub async fn load(&self, id: &Entity::Id) -> Result<Option<Entity>, ProjectionError<Entity>> {
+    pub async fn load(
+        &self,
+        id: &Entity::Id,
+    ) -> Result<Option<Entity>, MaterializedViewError<Entity>> {
         let view_id = id.to_string();
 
         trace!(%view_id, "Loading view");
@@ -261,12 +264,12 @@ impl<Entity: EventSourced, Backend: ViewBackend> Projection<Entity, Backend> {
         predicate: &Predicate,
         order: Option<&Order>,
         limit: i64,
-    ) -> Result<Vec<String>, ProjectionError<Entity>> {
+    ) -> Result<Vec<String>, MaterializedViewError<Entity>> {
         Ok(self.repo.find(predicate, order, limit).await?)
     }
 }
 
-impl<Entity: EventSourced, Backend: ViewBackend> Clone for Projection<Entity, Backend> {
+impl<Entity: EventSourced, Backend: ViewBackend> Clone for MaterializedView<Entity, Backend> {
     fn clone(&self) -> Self {
         Self {
             repo: Arc::clone(&self.repo),
@@ -276,7 +279,7 @@ impl<Entity: EventSourced, Backend: ViewBackend> Clone for Projection<Entity, Ba
     }
 }
 
-impl<Entity, Backend> Dependent for Projection<Entity, Backend>
+impl<Entity, Backend> Dependent for MaterializedView<Entity, Backend>
 where
     Entity: EventSourced + 'static,
     Backend: ViewBackend,
@@ -320,14 +323,14 @@ impl GapWait {
 
 pub(crate) struct ProjectionQuery<Entity: EventSourced, Backend: ViewBackend> {
     /// The builder's recovered native projection, shared with the caller.
-    pub(crate) projection: Arc<Projection<Entity, Backend>>,
+    pub(crate) projection: Arc<MaterializedView<Entity, Backend>>,
 }
 
 #[async_trait]
 impl<Entity, Backend> Query<Lifecycle<Entity>> for ProjectionQuery<Entity, Backend>
 where
     Entity: EventSourced<Materialized = Table> + 'static,
-    Backend: crate::NativeProjectionBackend,
+    Backend: crate::NativeMaterializedViewBackend,
     <Entity::Id as FromStr>::Err: Debug,
 {
     async fn dispatch(&self, aggregate_id: &str, events: &[EventEnvelope<Lifecycle<Entity>>]) {
@@ -363,7 +366,7 @@ where
                 let source = Backend::source(&self.projection.repo);
                 if let Err(error) = Backend::recover::<Entity>(source, &mode).await {
                     error!(%view_id, covered, sequence = sequence.get(), ?error,
-                        "Projection catch-up failed after a delivery gap");
+                        "Materialized view catch-up failed after a delivery gap");
                 }
                 // Catch-up captures the durable events, including the rest of this batch.
                 return;
@@ -373,7 +376,7 @@ where
 }
 
 #[async_trait]
-impl<Entity, Backend> Reactor for Projection<Entity, Backend>
+impl<Entity, Backend> Reactor for MaterializedView<Entity, Backend>
 where
     Entity: EventSourced + 'static,
     Backend: ViewBackend,
@@ -403,13 +406,13 @@ where
             .await
         {
             error!(%view_id, covered, sequence = sequence.get(),
-                "Projection delivery is out of order; leaving checkpoint for recovery");
+                "Materialized view delivery is out of order; leaving checkpoint for recovery");
         }
         Ok(())
     }
 }
 
-impl<Entity: EventSourced, Backend: ViewBackend> Projection<Entity, Backend> {
+impl<Entity: EventSourced, Backend: ViewBackend> MaterializedView<Entity, Backend> {
     async fn deliver(
         &self,
         view_id: &str,
@@ -593,7 +596,7 @@ mod tests {
         }
     }
 
-    /// In-memory view repository for testing Projection::load.
+    /// In-memory view repository for testing `MaterializedView::load`.
     struct InMemoryRepo<View, Agg>
     where
         View: cqrs_es::View<Agg>,
@@ -682,7 +685,7 @@ mod tests {
     }
 
     type TestInMemoryRepo = InMemoryRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
-    type TestProjection = Projection<TestEntity, InMemoryViewBackend>;
+    type TestProjection = MaterializedView<TestEntity, InMemoryViewBackend>;
 
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -799,7 +802,7 @@ mod tests {
     }
 
     type TestConflictingRepo = ConflictingRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
-    type TestConflictingProjection = Projection<TestEntity, ConflictingViewBackend>;
+    type TestConflictingProjection = MaterializedView<TestEntity, ConflictingViewBackend>;
 
     /// Minimal `sqlx::error::DatabaseError` impl so tests don't need real
     /// SQLite lock contention -- just a stand-in with a controllable
@@ -885,7 +888,7 @@ mod tests {
 
         /// Fails `load_with_context` a configurable number of times before
         /// succeeding, instead of `update_view`. Exercises the load-side busy
-        /// retry branch in `Projection::react`.
+        /// retry branch in `MaterializedView::react`.
         fn new_with_load_failures(load_busy_failures: u32) -> Self {
             Self {
                 views: RwLock::new(HashMap::new()),
@@ -993,7 +996,7 @@ mod tests {
     }
 
     type TestBusyRepo = BusyRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
-    type TestBusyProjection = Projection<TestEntity, BusyViewBackend>;
+    type TestBusyProjection = MaterializedView<TestEntity, BusyViewBackend>;
 
     // `Counter` (defined below for the `catch_up` tests) has an `evolve` that
     // actually mutates its state, unlike `TestEntity`'s no-op `evolve`. The
@@ -1001,7 +1004,7 @@ mod tests {
     // than a genuinely retried-and-applied one) would show up as a failed
     // assertion instead of passing either way.
     type CounterBusyRepo = BusyRepo<Lifecycle<Counter>, Lifecycle<Counter>>;
-    type CounterBusyProjection = Projection<Counter, BusyViewBackend>;
+    type CounterBusyProjection = MaterializedView<Counter, BusyViewBackend>;
 
     #[tokio::test]
     async fn react_retries_on_optimistic_lock_conflict() {
@@ -1010,7 +1013,7 @@ mod tests {
         };
         let repo: TestConflictingRepo =
             ConflictingRepo::new(2).with_view("id-1", Lifecycle::Live(entity));
-        let projection: TestConflictingProjection = Projection::new(Arc::new(repo));
+        let projection: TestConflictingProjection = MaterializedView::new(Arc::new(repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
@@ -1034,7 +1037,7 @@ mod tests {
         };
         let repo: Arc<TestConflictingRepo> =
             Arc::new(ConflictingRepo::new(11).with_view("id-1", Lifecycle::Live(entity.clone())));
-        let projection: TestConflictingProjection = Projection::new(Arc::clone(&repo));
+        let projection: TestConflictingProjection = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
@@ -1056,7 +1059,7 @@ mod tests {
         };
         let repo: TestConflictingRepo =
             ConflictingRepo::new(0).with_view("id-1", Lifecycle::Live(entity));
-        let projection: TestConflictingProjection = Projection::new(Arc::new(repo));
+        let projection: TestConflictingProjection = MaterializedView::new(Arc::new(repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
@@ -1071,7 +1074,7 @@ mod tests {
         );
     }
 
-    impl crate::NativeProjectionBackend for BusyViewBackend {
+    impl crate::NativeMaterializedViewBackend for BusyViewBackend {
         type Source = AtomicU32;
         type Database = sqlx::Any;
 
@@ -1111,7 +1114,7 @@ mod tests {
             _table: Table,
             _column: Column,
             _value: &Value,
-        ) -> impl Future<Output = Result<Vec<(String, String)>, ProjectionError<Entity>>> + Send
+        ) -> impl Future<Output = Result<Vec<(String, String)>, MaterializedViewError<Entity>>> + Send
         where
             Entity: EventSourced,
             for<'query> &'query Value: sqlx::Encode<'query, Self::Database>,
@@ -1123,7 +1126,7 @@ mod tests {
         fn recover<Entity>(
             recoveries: &Self::Source,
             mode: &crate::ProjectionRecoveryMode,
-        ) -> impl Future<Output = Result<(), ProjectionError<Entity>>> + Send
+        ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
         where
             Entity: EventSourced<Materialized = Table>,
         {
@@ -1183,7 +1186,7 @@ mod tests {
     async fn a_second_gap_cannot_restart_the_batch_wait() {
         let repo: Arc<CounterBusyRepo> =
             Arc::new(BusyRepo::new(0).with_view("id-1", Lifecycle::Live(Counter { value: 0 })));
-        let projection: CounterBusyProjection = Projection::new(repo);
+        let projection: CounterBusyProjection = MaterializedView::new(repo);
         let event = CounterEvent::Incremented;
         let mut wait = GapWait::for_batch();
         let initial_time = tokio::time::Instant::now();
@@ -1211,7 +1214,7 @@ mod tests {
     async fn custom_repository_keeps_opaque_versions_during_sequenced_delivery() {
         let repo: Arc<CounterBusyRepo> =
             Arc::new(BusyRepo::new(0).with_view("id-1", Lifecycle::Live(Counter { value: 0 })));
-        let projection: CounterBusyProjection = Projection::new(repo);
+        let projection: CounterBusyProjection = MaterializedView::new(repo);
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
         projection
@@ -1234,7 +1237,7 @@ mod tests {
         // Succeeds on the 3rd attempt, so total sleep is 10ms + 20ms -- fast.
         let repo: Arc<CounterBusyRepo> =
             Arc::new(BusyRepo::new(2).with_view("id-1", Lifecycle::Live(Counter { value: 0 })));
-        let projection: CounterBusyProjection = Projection::new(Arc::clone(&repo));
+        let projection: CounterBusyProjection = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
@@ -1258,7 +1261,7 @@ mod tests {
             BusyRepo::new_with_load_failures(2)
                 .with_view("id-1", Lifecycle::Live(Counter { value: 0 })),
         );
-        let projection: CounterBusyProjection = Projection::new(Arc::clone(&repo));
+        let projection: CounterBusyProjection = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
@@ -1282,7 +1285,7 @@ mod tests {
             BusyRepo::new_with_load_failures(11)
                 .with_view("id-1", Lifecycle::Live(Counter { value: 0 })),
         );
-        let projection: CounterBusyProjection = Projection::new(Arc::clone(&repo));
+        let projection: CounterBusyProjection = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
@@ -1306,7 +1309,7 @@ mod tests {
         };
         let repo: Arc<TestBusyRepo> =
             Arc::new(BusyRepo::new(11).with_view("id-1", Lifecycle::Live(entity.clone())));
-        let projection: TestBusyProjection = Projection::new(Arc::clone(&repo));
+        let projection: TestBusyProjection = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
@@ -1328,7 +1331,7 @@ mod tests {
         };
         let repo: TestInMemoryRepo =
             InMemoryRepo::with(vec![("id-1", Lifecycle::Live(entity.clone()))]);
-        let projection: TestProjection = Projection::new(Arc::new(repo));
+        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
 
         let result = projection.load(&"id-1".to_string()).await.unwrap();
 
@@ -1338,7 +1341,7 @@ mod tests {
     #[tokio::test]
     async fn load_missing_view_returns_none() {
         let repo: TestInMemoryRepo = InMemoryRepo::with(vec![]);
-        let projection: TestProjection = Projection::new(Arc::new(repo));
+        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
 
         let result = projection.load(&"nonexistent".to_string()).await.unwrap();
 
@@ -1348,7 +1351,7 @@ mod tests {
     #[tokio::test]
     async fn load_uninitialized_returns_none() {
         let repo: TestInMemoryRepo = InMemoryRepo::with(vec![("id-1", Lifecycle::Uninitialized)]);
-        let projection: TestProjection = Projection::new(Arc::new(repo));
+        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
 
         let result = projection.load(&"id-1".to_string()).await.unwrap();
 
@@ -1365,13 +1368,13 @@ mod tests {
                 last_valid_entity: None,
             },
         )]);
-        let projection: TestProjection = Projection::new(Arc::new(repo));
+        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
 
         let result = projection.load(&"id-1".to_string()).await;
 
         assert!(matches!(
             result.unwrap_err(),
-            ProjectionError::Lifecycle(boxed)
+            MaterializedViewError::Lifecycle(boxed)
                 if matches!(*boxed, LifecycleError::EventCantOriginate { .. })
         ));
     }
