@@ -140,6 +140,14 @@ pub enum EnvelopeDecodeError {
 #[serde(transparent)]
 pub struct FeedGeneration(Uuid);
 
+impl FeedGeneration {
+    /// Decode a UUID read from an adapter's generation record.
+    #[doc(hidden)]
+    pub fn from_storage(generation: Uuid) -> Self {
+        Self(generation)
+    }
+}
+
 /// Opaque, persistable position within one committed feed generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredPosition")]
