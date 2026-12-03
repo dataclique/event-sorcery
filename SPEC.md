@@ -174,7 +174,9 @@ corresponding state. Rebuilds MUST use retained history through a captured
 committed boundary and MUST NOT expose incomplete state as successfully rebuilt.
 Publication MUST use the same competing-processor fence as live processing and
 MUST NOT replace a newer consumed position with an older one. A stale rebuild
-must catch up or retry before publication rather than regress visible state.
+must catch up or retry before publication rather than regress visible state. The
+[projection persistence contract](docs/projection-persistence.md) specifies
+instance registration, decoding, publication units and conflict recovery.
 Activation over historical events requires an explicit bootstrap policy; missing
 historical cross-stream order MUST NOT be silently fabricated.
 
