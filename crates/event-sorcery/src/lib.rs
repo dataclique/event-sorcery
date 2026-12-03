@@ -88,6 +88,7 @@ mod configuration_contracts;
 
 pub(crate) mod dependency;
 mod dependency_decoder;
+mod deterministic_projection;
 mod dispatch;
 mod engine;
 mod job;
@@ -125,6 +126,7 @@ pub use dependency::Cons;
 pub use dependency::Nil;
 pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
 pub use dependency_decoder::{DependencyDecodeError, DependencyDecoder};
+pub use deterministic_projection::Projection;
 #[doc(hidden)]
 pub use dispatch::fx_marker;
 pub use dispatch::{
