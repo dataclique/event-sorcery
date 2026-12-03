@@ -94,9 +94,10 @@ Use a singleton active feed state (generation and nullable committed anchor) and
 `committed_events` in the same database as `events`. Each feed row stores its
 generation, positive position, optional predecessor position, and the existing
 `(aggregate_type, aggregate_id, sequence)` key. `NULL` predecessor means
-genesis. Enforce unique positions and unique referenced event identities;
-protect references, anchor state, and event targets from deletion or mutation.
-No event envelope is copied and the existing `events` schema is unchanged.
+genesis. Enforce unique positions and unique referenced event identities, and
+allow only one successor per predecessor (including genesis). Protect
+references, anchor state, and event targets from deletion or mutation. No event
+envelope is copied and the existing `events` schema is unchanged.
 
 Acquire the common database-wide append lock before allocating any position and
 hold it until transaction completion. Coordinate the lock order with other
@@ -117,42 +118,64 @@ claim/abandon writers. Any additional job event writer present when an adapter
 integrates the feed must also participate. Custom event tables are outside the
 first feed contract; refuse activation if a writer in the store's replay scope
 can route to an uncovered table. Snapshots and projection updates are not feed
-entries. Do not permit a pre-feed writer alongside an activated feed.
+entries. Before activation each adapter must enumerate the inserting routes and
+covered tables and verify an enforceable fence against older writers and
+uncovered table configurations. The fence must remain in effect on reopen. The
+append lock does not fence a writer that never takes it.
 
 ## Activation and retention
 
 Activation is explicit and serialized with writes. It succeeds only for a
-provably fresh store: no legacy events, snapshots, or other durable evidence of
-prior event history, and an established fresh database provenance. An empty
-`events` table alone does not establish freshness. Exclude legacy writers before
-activation and ensure they cannot write afterward. If freshness or writer
-coverage cannot be established, refuse with a typed activation error that
-distinguishes legacy history, unknown provenance and incompatible writers. Do
-not silently start a feed after an unrecorded prefix. Failure or cancellation
-before commit leaves activation unchanged. Opening an active feed does not
-activate it again or invent a new generation if its metadata is missing.
+provably fresh store: trusted provisioning creates the event schema in a new
+database before granting writer access and records an inactive feed lifecycle
+marker there. Do not create this marker retroactively on an existing store.
+Check for legacy events, snapshots, or other durable evidence of prior history
+under the append lock. An empty `events` table alone does not establish
+freshness. Exclude legacy writers before activation and ensure they cannot write
+afterward. Refuse with a typed activation error distinguishing legacy history,
+unknown provenance or incompatible writers.
+
+Commit the marker's transition to active with initialization of the separate
+anchor record for the same generation. Failure or cancellation before commit
+leaves activation unchanged. Reopen an intact active generation without
+reinitializing it. Active marker with missing anchor is `MissingAnchor`; absent
+or inconsistent lifecycle metadata on reopen is `InvalidMetadata`. Do not invent
+a new generation for a damaged store.
 
 Retain every reference and its envelope for the active generation. Reject a
 compaction or deletion policy that would remove either; snapshots and consumer
 progress do not authorize pruning. Backup and restore must preserve events,
 snapshots, generation, anchor, references, and projection state from one
 consistent database point, or discard the projection state and rebuild from a
-verified complete restored feed. Invalidate external checkpoints from a later or
-different restore lineage before resuming. Never combine components from
+verified complete restored feed. Invalidate all external checkpoints unless the
+restore procedure can verify they belong to the same consistent backup. A
+matching generation UUID alone is not proof. Never combine components from
 separate restore points. This detects broken links, missing anchors and missing
 required data; it is not a tamper-proof log or a detector of a coherent rollback
 of the entire store.
 
 ## Bounded replay and failure
 
+Decode durable cursors before seeking: reject malformed generations, zero and
+out-of-range positions. Within one consistent storage read per call, validate
+lifecycle metadata and the live anchor first, then input generations, then range
+and limit, then endpoint/reference rows and contents. Use `MissingAnchor` for an
+absent anchor record or anchor target, `InvalidMetadata` for malformed stored
+feed data, `InvalidRange` for reversed bounds or a boundary beyond the live
+anchor, and `MissingBoundary` for an absent in-range endpoint. Use
+`InvalidLimit` only for an unrepresentable requested page size. A foreign
+reference fails with `ForeignGeneration` before its row is looked up.
+
 - `committed_head` reads the independent anchor, never `MAX(position)`. Return
   `Empty` only for an active generation with a valid empty anchor and no feed
   entries. An inactive or damaged feed is not empty. A nonempty anchor must
-  identify an existing reference.
+  identify an existing reference. A reference beyond the live anchor is
+  inconsistent metadata, not additional committed history.
 - `read_committed` returns at most `limit` references in `(after, through]`.
   `None` means genesis. Reject a foreign generation, reversed bounds, a boundary
-  beyond the live anchor, or a missing endpoint; validate endpoints even when
-  they are equal. In a consistent read, check each predecessor against the
+  beyond the live anchor, or a missing endpoint. Validate the live anchor and
+  both endpoints even for a full page or equal bounds. Equal validated bounds
+  return an empty page. In a consistent read, check each predecessor against the
   preceding position (initially `after`, or genesis) and ensure the page reaches
   `through` unless it is full. An empty page before `through` is incomplete
   history. A page never includes later appends. Do not filter by dependency
@@ -162,6 +185,8 @@ of the entire store.
   read. Missing or changed references and missing or invalid envelopes fail;
   they are not skipped. Load every reference before applying dependency filters,
   so missing history outside a projection's dependencies still fails replay.
+  Validate the serialized storage envelope here; decoding a relevant event's
+  domain payload is the consumer's responsibility.
 - With append-only retention, separate reader calls need no pinned database
   snapshot. Between-call loss must still be detected when validating the
   required boundary, links, references and envelopes. Do not return successful
@@ -176,20 +201,36 @@ checkpoint advances. After an uncertain commit acknowledgement, reread durable
 state before retrying; neither success nor failure may be inferred from the lost
 acknowledgement.
 
+The consumer's acceptance cases belong to #135: it must not reapply a durable
+checkpoint, publish incomplete rebuilds, or retry uncertain writes blindly. Test
+reconciliation for both committed-with-lost-acknowledgement and aborted
+outcomes.
+
 ## Storage acceptance cases
 
 Run these against real storage in #142 and #143; they are not backend changes in
-this specification.
+this specification. Also verify these boundary cases:
 
-| Case                                                                                  | Required result                                                                                                 |
-| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Fresh, legacy, snapshot-only and unknown-provenance stores                            | Only the verified fresh store activates; incompatible writers cannot bypass activation.                         |
-| Paused writer before commit, competing writer and reader                              | No later head becomes visible while the earlier transaction can still commit.                                   |
-| Rollback after allocation, then a successful append                                   | Neither rolled-back row nor anchor change is visible; the allocator gap does not prevent replay.                |
-| Every writer route, chunked batches and dispatched job seeds                          | One reference per committed event; stream order preserved; snapshot or queue failure rolls everything back.     |
-| Empty head, bounded pages, later appends and restart                                  | Replay stops at the captured anchor and resumes after the durable cursor without skipping or reapplying events. |
-| Missing interior reference, missing tail or lost anchor                               | Typed refusal; no apparently successful shortened replay.                                                       |
-| Reference or envelope disappears between page and load, including an irrelevant event | Typed refusal and no publication of the incomplete result.                                                      |
-| Foreign generation, reversed bounds and out-of-range persisted values                 | Typed rejection, no seek from an invented checkpoint.                                                           |
-| Retention request and consistent backup/restore                                       | Required data cannot be pruned; restored replay yields the same order through its restored head.                |
-| Cancellation before commit and uncertain commit acknowledgement                       | No partial write; uncertain completion is reconciled from durable state before retry.                           |
+- Reopen an intact feed with its original generation, then fault-inject loss of
+  the separate anchor record and verify `MissingAnchor`.
+- Race an incompatible writer with activation and try that writer again after
+  activation. Refuse activation or reject the incompatible append; no active
+  feed may coexist with an unreferenced committed event.
+- Capture a head, append another event, then remove the live anchor's target.
+  Paging through the older head must fail even if both requested endpoints still
+  exist.
+- Restore a consistent backup and present a later external checkpoint from the
+  same generation. The restore procedure must reject that checkpoint.
+
+| Case                                                                                  | Required result                                                                                             |
+| ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Fresh, legacy, snapshot-only and unknown-provenance stores                            | Only the verified fresh store activates; incompatible writers cannot bypass activation.                     |
+| Paused writer before commit, competing writer and reader                              | No later head becomes visible while the earlier transaction can still commit.                               |
+| Rollback after allocation, then a successful append                                   | Neither rolled-back row nor anchor change is visible; the allocator gap does not prevent replay.            |
+| Every writer route, chunked batches and dispatched job seeds                          | One reference per committed event; stream order preserved; snapshot or queue failure rolls everything back. |
+| Empty head, bounded pages, later appends and restart                                  | Pages stop at the captured anchor and resume strictly after the supplied cursor.                            |
+| Missing interior reference, missing tail or lost anchor                               | Typed refusal; no apparently successful shortened replay.                                                   |
+| Reference or envelope disappears between page and load, including an irrelevant event | Typed refusal from the reader, even for a reference outside the consumer's dependencies.                    |
+| Foreign generation, reversed bounds and out-of-range persisted values                 | Typed rejection, no seek from an invented checkpoint.                                                       |
+| Retention request and consistent backup/restore                                       | Required data cannot be pruned; restored replay yields the same order through its restored head.            |
+| Cancellation before commit and uncertain commit acknowledgement                       | No partial write; uncertain completion is reconciled from durable state before retry.                       |
