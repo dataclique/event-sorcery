@@ -159,6 +159,21 @@ struct StoredPosition {
     position: NonZeroU64,
 }
 
+impl CommittedPosition {
+    /// Decode the generation and signed position read by a storage adapter.
+    #[doc(hidden)]
+    pub fn from_storage(generation: Uuid, position: i64) -> Result<Self, HistoryFault> {
+        let position = u64::try_from(position)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or(HistoryFault::InvalidMetadata)?;
+        Ok(Self {
+            generation: FeedGeneration(generation),
+            position,
+        })
+    }
+}
+
 impl TryFrom<StoredPosition> for CommittedPosition {
     type Error = PositionOutOfRange;
 
@@ -175,9 +190,23 @@ impl TryFrom<StoredPosition> for CommittedPosition {
 mod tests {
     use serde_json::json;
 
-    use super::CommittedPosition;
+    use super::{CommittedPosition, HistoryFault};
 
     const GENERATION: &str = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+
+    #[test]
+    fn storage_cursor_preserves_generation_and_positive_position() {
+        let generation = GENERATION.parse().unwrap();
+        let cursor = CommittedPosition::from_storage(generation, i64::MAX).unwrap();
+        assert_eq!(
+            serde_json::to_value(cursor).unwrap(),
+            json!({"generation": GENERATION, "position": i64::MAX})
+        );
+        for invalid in [i64::MIN, -1, 0] {
+            let error = CommittedPosition::from_storage(generation, invalid).unwrap_err();
+            assert!(matches!(error, HistoryFault::InvalidMetadata));
+        }
+    }
 
     #[test]
     fn cursor_round_trips_the_storage_ceiling() {
