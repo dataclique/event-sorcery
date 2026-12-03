@@ -1249,25 +1249,41 @@ async fn ack<Backend: EventBackend>(
         .checked_add(config.settlement_timeout)
         .ok_or(SettlementTimeoutOutOfRange)?;
 
+    retry_settlement(deadline, ctx.job_id, settled, || {
+        let command = command.clone();
+        async move { classify_settlement(jobs.send(&ctx.job_id, command).await) }
+    })
+    .await
+}
+
+async fn retry_settlement<Attempt>(
+    deadline: Instant,
+    job_id: JobId,
+    settled: SettledOutcome,
+    mut send: impl FnMut() -> Attempt + Send,
+) -> Result<(), BoxDynError>
+where
+    Attempt: Future<Output = SettlementVerdict> + Send,
+{
     loop {
-        let result = timeout_at(deadline, jobs.send(&ctx.job_id, command.clone())).await?;
-        match classify_settlement(result) {
+        match timeout_at(deadline, send()).await? {
             SettlementVerdict::Applied => return Ok(()),
             SettlementVerdict::Fenced => {
-                report_fenced_settlement(ctx.job_id, settled);
+                report_fenced_settlement(job_id, settled);
                 return Ok(());
             }
             SettlementVerdict::Transient(error) => {
                 if timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
                     .await
                     .is_err()
+                    || Instant::now() >= deadline
                 {
                     return Err(error);
                 }
-                warn!(?error, job_id = %ctx.job_id, "ack transient error; retrying settlement");
+                warn!(?error, %job_id, "ack transient error; retrying settlement");
             }
             SettlementVerdict::Rejected(error) => {
-                error!(?error, job_id = %ctx.job_id, "ack rejected by the job aggregate; giving up");
+                error!(?error, %job_id, "ack rejected by the job aggregate; giving up");
                 return Ok(());
             }
         }
@@ -1460,9 +1476,54 @@ macro_rules! build_supervised_worker {
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
+    use std::future::ready;
+    use std::task::Poll;
+    use tokio::time::advance;
 
     use super::*;
     use crate::job::Label;
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_does_not_retry_if_worker_resumes_past_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        let settlement =
+            retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+                attempts += 1;
+                ready(if attempts == 1 {
+                    SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
+                } else {
+                    SettlementVerdict::Applied
+                })
+            });
+        tokio::pin!(settlement);
+        assert!(futures_util::poll!(&mut settlement).is_pending());
+        advance(Duration::from_millis(101)).await;
+        let Poll::Ready(Err(error)) = futures_util::poll!(&mut settlement) else {
+            panic!("expired settlement must return its last transient failure");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "first attempt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_retries_after_backoff_with_budget_remaining() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+            attempts += 1;
+            ready(if attempts == 1 {
+                SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
+            } else {
+                SettlementVerdict::Applied
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn invalid_backoff_configuration_is_rejected() {

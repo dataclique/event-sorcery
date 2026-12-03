@@ -29,9 +29,9 @@ connection pool and shares it with the backend:
 use sqlx::PgPool;
 
 use event_sorcery::PersistenceBackend;
-use postgr_es::PostgresBackend;
+use postgr_es::{PostgresBackend, PostgresBackendError};
 
-async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, sqlx::Error> {
+async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, PostgresBackendError> {
     let backend = PostgresBackend { pool };
     backend.bootstrap_persistence().await?;
     Ok(backend)
