@@ -561,6 +561,8 @@ mod tests {
             first_page
         );
 
+        verify_page_input_precedence(&repository, cursor, through, changed.position).await;
+
         // Model storage damage outside the supported write paths.
         sqlx::query(
             "ALTER TABLE committed_events
@@ -595,12 +597,64 @@ mod tests {
             matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::MissingBoundary(missing)) if missing == cursor)
         );
         let error = repository
+            .read_committed(Some(cursor), cursor, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::MissingBoundary(missing))
+                if missing == cursor
+        ));
+        let error = repository
             .read_committed(None, through, limit)
             .await
             .unwrap_err();
         assert!(
             matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::BrokenPredecessor { expected: None, next }) if next == through)
         );
+    }
+
+    async fn verify_page_input_precedence(
+        repository: &PostgresEventRepository,
+        cursor: CommittedPosition,
+        through: CommittedPosition,
+        foreign: CommittedPosition,
+    ) {
+        let limit = NonZeroUsize::MIN;
+        assert_eq!(
+            repository
+                .read_committed(Some(cursor), cursor, limit)
+                .await
+                .unwrap(),
+            []
+        );
+        let error = repository
+            .read_committed(Some(through), cursor, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CommittedReadError::InvalidRange));
+        let (generation, _) = through.into_storage().unwrap();
+        let beyond = CommittedPosition::from_storage(generation, 16).unwrap();
+        let error = repository
+            .read_committed(None, beyond, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CommittedReadError::InvalidRange));
+        let error = repository
+            .read_committed(Some(foreign), beyond, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CommittedReadError::ForeignGeneration));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let missing = CommittedPosition::from_storage(generation, 10).unwrap();
+            let error = repository
+                .read_committed(None, missing, NonZeroUsize::MAX)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CommittedReadError::InvalidLimit));
+        }
     }
 
     #[sqlx::test(migrations = false)]
