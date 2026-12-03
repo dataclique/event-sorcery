@@ -436,6 +436,10 @@ impl From<SettlementCheckpointError> for PersistenceError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("job queue seed must insert one row, inserted {0}")]
+struct QueueSeedRowCount(u64);
+
 async fn append_and_seed_job(
     repository: &postgres_es::PostgresEventRepository,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -452,7 +456,7 @@ async fn append_and_seed_job(
     {
         return Err(adapter_error(error.into()));
     }
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO job_queue_projection (view_id, version, payload, lease_until)
          VALUES ($1, 1, $2::JSONB, NULL)",
     )
@@ -461,6 +465,12 @@ async fn append_and_seed_job(
     .execute(&mut **transaction)
     .await
     .map_err(write_error)?;
+    let count = inserted.rows_affected();
+    if count != 1 {
+        return Err(PersistenceError::UnknownError(Box::new(QueueSeedRowCount(
+            count,
+        ))));
+    }
     Ok(())
 }
 
@@ -1777,6 +1787,44 @@ mod tests {
             stored,
             (1, "JobEnqueued".to_owned(), 1, "pending".to_owned(), None)
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn suppressed_queue_seed_rolls_back_the_enqueue_event(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE FUNCTION suppress_queue_seed() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END;
+             $$;
+             CREATE TRIGGER suppress_queue_seed BEFORE INSERT ON job_queue_projection
+             FOR EACH ROW EXECUTE FUNCTION suppress_queue_seed();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let encoded = JobSeed::new(JobId::new(), "fixture", json!({}), 0);
+        let standalone = JobSeed::new(JobId::new(), "fixture", json!({}), 0);
+        for result in [
+            repository
+                .enqueue_encoded(encoded.event().unwrap(), encoded.queue_payload().unwrap())
+                .await,
+            repository.enqueue(standalone).await,
+        ] {
+            let PersistenceError::UnknownError(source) = result.unwrap_err() else {
+                panic!("expected a queue seed row count failure");
+            };
+            let super::QueueSeedRowCount(rows) =
+                source.downcast_ref::<super::QueueSeedRowCount>().unwrap();
+            assert_eq!(*rows, 0);
+        }
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0));
     }
 
     #[sqlx::test(migrations = false)]
