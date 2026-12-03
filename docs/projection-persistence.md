@@ -90,23 +90,58 @@ non-reusable token, distinct from configuration and write versions. Use a new
 token at cutover even when returning to a previous configuration. Retirement
 invalidates the token. Reject schema downgrades.
 
-Cutover is an explicit administrative rebuild operation, not a side effect of
-opening a handle. Its request supplies the proposed schema/configuration pair
-and a matching fold and decoder. It captures the active token and row fence
-before folding and returns the new published state only after the atomic cutover
-commits. Old handles fail with a stale-registration error after cutover; reopen
-the instance to obtain the new configuration. An ordinary rebuild never changes
-the token or registration.
+### Configuration cutover
+
+Use `rebuild_with` on the active instance's adapter to change its schema or
+configuration. It uses the same rebuild path as `rebuild`, but takes an explicit
+replacement definition and can return a different payload type. Plain `rebuild`
+uses the current definition and cannot change the registration. Opening a handle
+never performs a cutover.
+
+1. Make the new immutable configuration revision and its inputs durably
+   available without changing the active binding. Build the replacement fold
+   from those inputs and use the normal dependency decoder for its `deps!` list,
+   with the upcasters for the proposed schema. The cutover has no separate
+   decoder or event format.
+2. Call `adapter.rebuild_with(replacement).await` on the current handle. The
+   adapter verifies that the replacement belongs to the same projection kind and
+   that the version and configuration are compatible with a cutover. It captures
+   the active token and row fence before folding. Readers still see the old
+   registration and row until publication commits both replacements.
+3. On success the caller receives the new typed state. Reopen the same instance
+   with the replacement definition for subsequent operations; old handles fail
+   with a stale-registration error. On a confirmed failure, this call publishes
+   neither change. On an unknown outcome, reread the durable registration and
+   row before deciding whether to retry or reopen; never reuse the candidate.
 
 ## Caller and storage contracts
 
 ```rust,ignore
+pub struct ProjectionDefinition<Model: Projection> {
+    /// Stable kind that must match the instance's registered kind.
+    pub kind: ProjectionKind,
+    /// Schema interpretation supplied by this fold and decoder.
+    pub schema_version: ProjectionSchemaVersion,
+    /// Revision identifying the durable inputs used to construct the fold.
+    pub configuration: ProjectionConfigRevision,
+    /// Deterministic fold for this definition.
+    pub model: Model,
+    /// Framework dependency decoder configured for this model's declared events.
+    pub decoder: DependencyDecoder<Model::Dependencies>,
+}
+
 pub trait ProjectionAdapter<Model: Projection> {
     type Error: std::error::Error + Send + Sync;
 
     async fn load(&self) -> Result<Option<ProjectionState<Model::Payload>>, Self::Error>;
     async fn catch_up(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
     async fn rebuild(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
+
+    /// Rebuild from genesis and atomically publish the replacement definition and row.
+    async fn rebuild_with<Replacement: Projection>(
+        &self,
+        replacement: ProjectionDefinition<Replacement>,
+    ) -> Result<ProjectionState<Replacement::Payload>, Self::Error>;
 }
 
 pub struct ProjectionState<Payload> {
@@ -194,8 +229,11 @@ event-writer commits separately.
 
 Exercise a reread that sees old state before the original uncertain publication
 wins; the new candidate must lose its fence. Race cutover against old catch-up,
-first insert and equal-checkpoint rebuilds. Verify failed cutover preserves the
-old pair, and a stale token fails after configuration A -> B -> A.
+first insert and equal-checkpoint rebuilds. Exercise `rebuild_with` from the old
+adapter with a replacement payload type; verify its return value and that
+reopening loads the replacement state while the old handle is stale. Verify
+failed cutover preserves the old pair, and a stale token fails after
+configuration A -> B -> A.
 
 - #144 covers typed decode, version/upcast failure, declared versus irrelevant
   types, and synchronous fold behavior; #145 covers ordering, publication units
