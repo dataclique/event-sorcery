@@ -715,6 +715,59 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn exhausted_feed_position_rolls_back_the_next_enqueue(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let existing = JobId::new();
+        repository
+            .enqueue(JobSeed::new(existing, "fixture", json!({}), 0))
+            .await
+            .unwrap();
+
+        // A single reference at the storage ceiling is valid: positions may have gaps.
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_events
+                 (generation, position, aggregate_type, aggregate_id, sequence)
+                 SELECT generation, 9223372036854775807, aggregate_type, aggregate_id, sequence
+                 FROM committed_feed_lifecycle CROSS JOIN events;
+             INSERT INTO committed_feed_anchor (generation, position)
+                 SELECT generation, position FROM committed_events;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let head = repository.committed_head().await.unwrap();
+        let CommittedHead::At(position) = head else {
+            panic!("expected a populated feed at the storage ceiling");
+        };
+        let (_, stored_position) = position.into_storage().unwrap();
+        assert_eq!(stored_position, i64::MAX);
+
+        let rejected = JobId::new();
+        let error = repository
+            .enqueue(JobSeed::new(rejected, "fixture", json!({}), 0))
+            .await
+            .unwrap_err();
+        let cqrs_es::persist::PersistenceError::UnknownError(source) = error else {
+            panic!("expected a typed position exhaustion error: {error:?}");
+        };
+        source
+            .downcast_ref::<super::FeedPositionExhausted>()
+            .unwrap();
+        assert_eq!(repository.committed_head().await.unwrap(), head);
+        let rows: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, (1, 1, 1));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn reader_cannot_checkpoint_past_a_writer_paused_at_commit(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::raw_sql(
