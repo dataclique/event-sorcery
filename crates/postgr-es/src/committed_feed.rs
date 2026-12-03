@@ -1159,9 +1159,10 @@ mod tests {
                 .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
                 .await
         };
-        let (response, result) = timeout(Duration::from_secs(10), async {
-            tokio::join!(exchange, write)
-        })
+        let (response, result) = timeout(
+            Duration::from_secs(10),
+            Box::pin(async { tokio::join!(exchange, write) }),
+        )
         .await
         .expect("the commit exchange must finish");
         response.expect("PostgreSQL must send successful COMMIT before the connection closes");
