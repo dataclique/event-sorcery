@@ -29,9 +29,9 @@ connection pool and shares it with the backend:
 use sqlx::PgPool;
 
 use event_sorcery::PersistenceBackend;
-use postgr_es::PostgresBackend;
+use postgr_es::{PostgresBackend, PostgresBackendError};
 
-async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, sqlx::Error> {
+async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, PostgresBackendError> {
     let backend = PostgresBackend { pool };
     backend.bootstrap_persistence().await?;
     Ok(backend)
@@ -164,12 +164,74 @@ leaves that column unset. The deadline recorded in a claim event is audit data,
 not a lease that replay can restore. A failed or cancelled recovery does not
 publish a partial queue or advance the schema registry.
 
+### Job ownership
+
+`PostgresBackend` implements `EventBackend`. A claim locks the job's queue row,
+reads its current lease, and lets the library decide whether to claim, skip, or
+abandon the job. The claim event, queue version, and lease commit in one
+transaction. An abandoned job records a terminal event and clears the lease. The
+claim budget is separate from the job's failure-attempt counter.
+
+Renewal changes only the lease, in Unix milliseconds. It requires a claimed row
+whose version matches the claim event sequence and whose lease is set. A worker
+cannot restore a lease cleared by recovery. Once a reclaim or settlement
+advances the row, the old sequence cannot renew it. A lease past its deadline is
+eligible for reclaim; the deadline alone does not change the sequence that
+fences renewal.
+
+### Run a worker
+
+After applying the library and application migrations, build one job runtime and
+share it across workers. For example, if `SendEmail` implements `StandaloneJob`
+and `email_client` is its input:
+
+```rust,ignore
+use event_sorcery::{Clock, JobRuntime, JobWorkerConfig, build_supervised_worker};
+use postgr_es::PostgresBackend;
+
+let runtime = JobRuntime::build(PostgresBackend { pool }).await?;
+let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::system(), {
+    SendEmail => email_client,
+});
+monitor.run().await?;
+```
+
+Startup recovers the queue before polling begins. Pending jobs retain their
+scheduled times, and workers can reclaim expired claims. A displaced worker
+cannot settle a reclaimed job. For dispatched jobs, a replacement worker checks
+whether an earlier submission reached the external system; an indeterminate
+result defers the job without resubmitting it or consuming a retry attempt.
+
+`JobWorkerConfig::settlement_timeout` bounds the total time spent recording the
+native worker's outcome, including transient retries and their backoff. It
+defaults to five seconds and does not rerun the handler or change the lease.
+
+A standalone job may repeat an external effect if an earlier attempt performed
+it but did not durably settle. When the provider supports idempotency keys, use
+`JobContext::job_id()` as the key for the same effect on every attempt so the
+provider can deduplicate it.
+
 ## Migrations
 
 Use `PostgresBackend::bootstrap_persistence` to apply the library migrations
-from a pool. It closes its migration connection on drop, so failure or
-cancellation cannot return a connection holding the migration advisory lock to
-the pool.
+from a pool. Bootstrap failures return `PostgresBackendError::Migration`, which
+retains the underlying SQLx migration error. Bootstrap closes its migration
+connection on drop, so failure or cancellation cannot return a connection
+holding the migration advisory lock to the pool.
+
+Existing bootstrap error handlers should match `PostgresBackendError::Migration`
+instead of `sqlx::Error::Migrate`. The inner `sqlx::migrate::MigrateError` is
+unchanged. Import `PersistenceBackend` to call the method:
+
+```rust,ignore
+use event_sorcery::PersistenceBackend;
+use postgr_es::PostgresBackendError;
+
+match backend.bootstrap_persistence().await {
+    Err(PostgresBackendError::Migration(source)) => handle_migration_error(source),
+    result => result?,
+}
+```
 
 Apply the complete migration set from this crate's `migrations/` directory, as
 well as your application's migrations. If one application migrator includes both

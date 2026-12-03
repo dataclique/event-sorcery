@@ -31,7 +31,7 @@ use cqrs_es::AggregateError;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
 use futures_util::{FutureExt, StreamExt};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::util::MapResponse;
@@ -93,6 +93,7 @@ pub struct JobClaimHandle {
     job_id: JobId,
     claim_seq: i64,
     claim_id: crate::job::ClaimId,
+    lease_until_ms: i64,
     attempt: u32,
 }
 
@@ -282,7 +283,10 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         max_claims: u32,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
         let worker = WorkerId::new(worker_name);
-        self.claim_job_as(job_id, &worker, now_ms, lease_ms, max_claims)
+        if !valid_claim_deadline(now_ms, lease_ms) {
+            return Err(JobRuntimeError::InvalidClaimPolicy);
+        }
+        self.claim_job_as(job_id, &worker, || now_ms, lease_ms, max_claims)
             .await
     }
 
@@ -293,28 +297,28 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         &self,
         job_id: JobId,
         worker: &WorkerId,
-        now_ms: i64,
+        claim_time_ms: impl FnOnce() -> i64 + Send,
         lease_ms: i64,
         max_claims: u32,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
-        // The lease instant must also be representable as a chrono timestamp:
-        // the claim planner cannot build a `Claimed` event without it and would
-        // otherwise skip a still-runnable candidate, which a caller cannot tell
-        // apart from ordinary contention.
-        let lease_is_representable = now_ms
-            .checked_add(lease_ms)
-            .is_some_and(|millis| DateTime::from_timestamp_millis(millis).is_some());
-        if lease_ms <= 0 || max_claims == 0 || !lease_is_representable {
+        if lease_ms <= 0 || max_claims == 0 {
             return Err(JobRuntimeError::InvalidClaimPolicy);
         }
         let job_id_text = job_id.to_string();
+        let mut clock_check = Ok(());
         let outcome = self
             .backend
             .claim(&job_id_text, |read| {
+                let now_ms = claim_time_ms();
+                if !valid_claim_deadline(now_ms, lease_ms) {
+                    clock_check = Err(JobRuntimeError::InvalidClaimPolicy);
+                    return crate::ClaimDecision::Skip;
+                }
                 plan_claim(&job_id_text, read, worker, now_ms, lease_ms, max_claims)
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
+        clock_check?;
 
         Ok(match outcome {
             ClaimOutcome::Won(won) => JobClaimResult::Claimed(ClaimedJob {
@@ -322,6 +326,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     job_id,
                     claim_seq: won.claim_seq,
                     claim_id: won.claim_id,
+                    lease_until_ms: won.lease_until_ms,
                     attempt: won.attempt,
                 },
                 payload: won.args,
@@ -549,17 +554,27 @@ impl<Backend: EventBackend> JobPoller<Backend> {
     async fn claim_one(
         &self,
         job_id: JobId,
-        now_ms: i64,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
-        self.runtime
+        let result = self
+            .runtime
             .claim_job_as(
                 job_id,
                 &self.worker_id,
-                now_ms,
+                || self.clock.now().timestamp_millis(),
                 lease_millis(self.config.lease_duration),
                 self.config.max_claims,
             )
-            .await
+            .await?;
+        match result {
+            JobClaimResult::Claimed(claimed)
+                if claimed.handle.lease_until_ms < self.clock.now().timestamp_millis() =>
+            {
+                // The committed claim remains reclaimable; do not execute under an expired lease.
+                warn!(%job_id, "job lease expired before dispatch");
+                Ok(JobClaimResult::Skipped)
+            }
+            other => Ok(other),
+        }
     }
 }
 
@@ -576,6 +591,7 @@ fn build_task<J: StandaloneJob>(claimed: ClaimedJob, config: &JobWorkerConfig) -
         }
     };
     let task = TaskBuilder::new(job)
+        .data(InitialLeaseDeadline(handle.lease_until_ms))
         .data(JobContext {
             job_id,
             claim_seq: handle.claim_seq,
@@ -715,7 +731,7 @@ fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
                     continue;
                 }
             };
-            match backend.claim_one(job_id, now_ms).await {
+            match backend.claim_one(job_id).await {
                 Ok(JobClaimResult::Claimed(claimed)) => {
                     if let Some(task) = build_task::<J>(claimed, &backend.config) {
                         return Some((Some(task), backend));
@@ -755,6 +771,8 @@ pub struct JobWorkerConfig {
     pub renew_interval: Duration,
     /// Hard cap on a single `perform` invocation.
     pub execution_timeout: Duration,
+    /// Total elapsed-time budget for native settlement, including retries and backoff.
+    pub settlement_timeout: Duration,
     /// Recorded-failure budget before a job is dead-lettered.
     pub max_attempts: u32,
     /// Lifetime-claim ceiling (much larger than `max_attempts`) bounding a
@@ -775,6 +793,7 @@ impl Default for JobWorkerConfig {
             lease_duration: Duration::from_secs(30),
             renew_interval: Duration::from_secs(10),
             execution_timeout: Duration::from_mins(5),
+            settlement_timeout: SETTLEMENT_TIMEOUT,
             max_attempts: 5,
             max_claims: 50,
             backoff: Backoff::default(),
@@ -1009,6 +1028,13 @@ fn settled_worker_outcome<Output>(outcome: JobOutcome<Output>) -> JobOutcome<()>
     }
 }
 
+#[derive(Clone, Copy)]
+struct InitialLeaseDeadline(i64);
+
+#[derive(Debug, thiserror::Error)]
+#[error("job lease expired before execution")]
+struct LeaseExpiredBeforeExecution;
+
 /// See [`AckLayer`].
 pub struct AckService<S, J: StandaloneJob, Backend: EventBackend> {
     inner: S,
@@ -1050,6 +1076,17 @@ where
             );
             return async move { Err(Box::new(error) as BoxDynError) }.boxed();
         }
+        let InitialLeaseDeadline(lease_until_ms) = match task.data().get_checked().copied() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                error!(?error, "job task is missing its initial lease deadline");
+                return async move { Err(Box::new(error) as BoxDynError) }.boxed();
+            }
+        };
+        if lease_until_ms < self.clock.now().timestamp_millis() {
+            warn!(job_id = %ctx.job_id, "job lease expired before execution");
+            return async { Err(Box::new(LeaseExpiredBeforeExecution) as BoxDynError) }.boxed();
+        }
         let jobs = self.jobs.clone();
         let backend = self.backend.clone();
         let config = self.config.clone();
@@ -1057,8 +1094,14 @@ where
         let run = self.inner.call(task);
 
         async move {
+            if lease_until_ms < clock.now().timestamp_millis() {
+                warn!(job_id = %ctx.job_id, "job lease expired before polling the handler");
+                return Err(Box::new(LeaseExpiredBeforeExecution) as BoxDynError);
+            }
             let lost = Arc::new(AtomicBool::new(false));
             let cancel = CancellationToken::new();
+            // A dropped worker future must not keep its claim alive.
+            let _cancel_on_drop = cancel.drop_guard_ref();
             let renew = tokio::spawn(renew_loop(
                 backend,
                 config.clone(),
@@ -1151,29 +1194,44 @@ async fn renew_loop<Backend: EventBackend>(
     cancel: CancellationToken,
     lost: Arc<AtomicBool>,
 ) {
+    let job_id = ctx.job_id.to_string();
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => break,
-            () = sleep(config.renew_interval) => {
-                let new_lease = clock.now() + lease_delta(config.lease_duration);
-                match backend.renew(&ctx.job_id.to_string(), ctx.claim_seq, new_lease.timestamp_millis()).await {
-                    Ok(LeaseRenewal::Lost) => {
-                        error!(job_id = %ctx.job_id, claim_seq = ctx.claim_seq, "lease lost; stopping renewal");
-                        lost.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    Ok(LeaseRenewal::Held) => {}
-                    Err(error) => {
-                        warn!(?error, "lease renewal transient error");
-                    }
-                }
+            () = sleep(config.renew_interval) => {},
+        }
+
+        let new_lease = clock.now() + lease_delta(config.lease_duration);
+        // This cancels a pending pool wait, not necessarily a write already sent to the database.
+        let renewal = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            renewal = backend.renew(&job_id, ctx.claim_seq, new_lease.timestamp_millis()) => renewal,
+        };
+        match renewal {
+            Ok(LeaseRenewal::Lost) => {
+                error!(job_id = %ctx.job_id, claim_seq = ctx.claim_seq, "lease lost; stopping renewal");
+                lost.store(true, Ordering::Relaxed);
+                break;
+            }
+            Ok(LeaseRenewal::Held) => {}
+            Err(error) => {
+                warn!(?error, "lease renewal transient error");
             }
         }
     }
 }
 
-/// Acks the outcome by sending a fenced [`JobCommand`], retrying transient errors
-/// while the lease is held. The ack is fenced two ways: the command's `claim_id`
+const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+#[derive(Debug, thiserror::Error)]
+#[error("native job settlement timeout exceeds the monotonic clock range")]
+struct SettlementTimeoutOutOfRange;
+
+/// Sends a fenced [`JobCommand`] and retries transient errors within the
+/// configured settlement budget. The ack is fenced two ways: the command's `claim_id`
 /// (a re-claimer changed the live claim, so `transition` returns
 /// [`JobError::Fenced`]) and, as a backstop, the events UNIQUE (a concurrent ack
 /// took the next sequence -> [`AggregateError::AggregateConflict`]). Either fence
@@ -1184,23 +1242,48 @@ async fn ack<Backend: EventBackend>(
     clock: &Clock,
     ctx: &JobContext,
     plan: AckPlan,
-) -> Result<(), JobScheduleError> {
+) -> Result<(), BoxDynError> {
     let command = ack_command(config, clock, ctx, plan)?;
     let settled = settled_outcome(&command);
+    let deadline = Instant::now()
+        .checked_add(config.settlement_timeout)
+        .ok_or(SettlementTimeoutOutOfRange)?;
 
+    retry_settlement(deadline, ctx.job_id, settled, || {
+        let command = command.clone();
+        async move { classify_settlement(jobs.send(&ctx.job_id, command).await) }
+    })
+    .await
+}
+
+async fn retry_settlement<Attempt>(
+    deadline: Instant,
+    job_id: JobId,
+    settled: SettledOutcome,
+    mut send: impl FnMut() -> Attempt + Send,
+) -> Result<(), BoxDynError>
+where
+    Attempt: Future<Output = SettlementVerdict> + Send,
+{
     loop {
-        match classify_settlement(jobs.send(&ctx.job_id, command.clone()).await) {
+        match timeout_at(deadline, send()).await? {
             SettlementVerdict::Applied => return Ok(()),
             SettlementVerdict::Fenced => {
-                report_fenced_settlement(ctx.job_id, settled);
+                report_fenced_settlement(job_id, settled);
                 return Ok(());
             }
             SettlementVerdict::Transient(error) => {
-                warn!(?error, job_id = %ctx.job_id, "ack transient error; retrying within lease");
-                sleep(Duration::from_millis(50)).await;
+                if timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
+                    .await
+                    .is_err()
+                    || Instant::now() >= deadline
+                {
+                    return Err(error);
+                }
+                warn!(?error, %job_id, "ack transient error; retrying settlement");
             }
             SettlementVerdict::Rejected(error) => {
-                error!(?error, job_id = %ctx.job_id, "ack rejected by the job aggregate; giving up");
+                error!(?error, %job_id, "ack rejected by the job aggregate; giving up");
                 return Ok(());
             }
         }
@@ -1320,6 +1403,12 @@ fn schedule_time(clock: &Clock, delay: Duration) -> Result<DateTime<Utc>, JobSch
         .ok_or(JobScheduleError::TimestampOverflow)
 }
 
+fn valid_claim_deadline(now_ms: i64, lease_ms: i64) -> bool {
+    now_ms
+        .checked_add(lease_ms)
+        .is_some_and(|millis| DateTime::from_timestamp_millis(millis).is_some())
+}
+
 fn lease_delta(duration: Duration) -> TimeDelta {
     TimeDelta::from_std(duration).unwrap_or_else(|_| TimeDelta::seconds(30))
 }
@@ -1387,9 +1476,54 @@ macro_rules! build_supervised_worker {
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
+    use std::future::ready;
+    use std::task::Poll;
+    use tokio::time::advance;
 
     use super::*;
     use crate::job::Label;
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_does_not_retry_if_worker_resumes_past_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        let settlement =
+            retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+                attempts += 1;
+                ready(if attempts == 1 {
+                    SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
+                } else {
+                    SettlementVerdict::Applied
+                })
+            });
+        tokio::pin!(settlement);
+        assert!(futures_util::poll!(&mut settlement).is_pending());
+        advance(Duration::from_millis(101)).await;
+        let Poll::Ready(Err(error)) = futures_util::poll!(&mut settlement) else {
+            panic!("expired settlement must return its last transient failure");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "first attempt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_retries_after_backoff_with_budget_remaining() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+            attempts += 1;
+            ready(if attempts == 1 {
+                SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
+            } else {
+                SettlementVerdict::Applied
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn invalid_backoff_configuration_is_rejected() {

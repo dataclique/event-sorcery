@@ -137,8 +137,8 @@ pub use engine::{
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
 pub use job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobStoreError, Label,
-    PreparedPendingJobs, StandaloneJob,
+    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
+    JobStoreError, Label, PreparedPendingJobs, StandaloneJob,
 };
 pub use job_backend::{
     Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,
@@ -165,7 +165,8 @@ pub use schema_registry::{
 #[cfg(any(test, feature = "test-support"))]
 pub use testing::{
     ReactorHarness, RecoveredJobQueryError, SpyReactor, TestHarness, TestResult, TestStore,
-    buffer_pending_job, find_recovered_jobs, recover_job_queue_row, replay, with_pending_jobs,
+    buffer_pending_job, find_recovered_jobs, plan_test_claim, recover_job_queue_row, replay,
+    with_pending_jobs,
 };
 pub use view_backend::{NativeProjectionBackend, ViewBackend, ViewUpdateError};
 #[cfg(any(test, feature = "test-support"))]
