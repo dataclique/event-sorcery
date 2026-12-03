@@ -6,8 +6,9 @@ mod tests {
     use sqlx::SqlitePool;
 
     use event_sorcery::{
-        CompactionPolicy, Effect, EventSourced, LifecycleError, Never, Nil, Projection,
-        ProjectionError, ReconcileError, StoreBuilder, StreamIdentity, Table, uneventful,
+        CompactionPolicy, Effect, EventSourced, LifecycleError, MaterializedView,
+        MaterializedViewError, Never, Nil, ReconcileError, StoreBuilder, StreamIdentity, Table,
+        uneventful,
     };
     use sqlite_es::{SqliteBackend, SqliteViewBackend};
 
@@ -87,10 +88,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let projection =
-            Projection::<RecoveryEntity<false>, SqliteViewBackend>::with_backend(pool.clone());
+        let projection = MaterializedView::<RecoveryEntity<false>, SqliteViewBackend>::with_backend(
+            pool.clone(),
+        );
         let error = projection.catch_up().await.unwrap_err();
-        assert!(matches!(error, ProjectionError::Lifecycle(source)
+        assert!(matches!(error, MaterializedViewError::Lifecycle(source)
             if matches!(*source, LifecycleError::EventCantOriginate { event: RecoveryEvent::Created })));
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_projection")
             .fetch_one(&pool)
@@ -113,7 +115,7 @@ mod tests {
             panic!("startup must refuse the failed lifecycle");
         };
         assert!(
-            matches!(source.downcast_ref::<ProjectionError<RecoveryEntity<false>>>(), Some(ProjectionError::Lifecycle(source))
+            matches!(source.downcast_ref::<MaterializedViewError<RecoveryEntity<false>>>(), Some(MaterializedViewError::Lifecycle(source))
             if matches!(source.as_ref(), LifecycleError::EventCantOriginate { event: RecoveryEvent::Created }))
         );
         assert_eq!(
@@ -303,7 +305,7 @@ mod tests {
         let pool = setup_catch_up_db().await;
         insert_stale_view(&pool, "z", 1, &Counter { value: 2 }).await;
         insert_stale_view(&pool, "a", 1, &Counter { value: 1 }).await;
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         assert_eq!(
             projection.load_all().await.unwrap(),
@@ -326,7 +328,7 @@ mod tests {
         // View is stale at version 1 (only saw Created)
         insert_stale_view(&pool, "counter-1", 1, &Counter { value: 4 }).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         projection.catch_up().await.unwrap();
 
@@ -343,7 +345,7 @@ mod tests {
         // A different value makes replay from scratch observable.
         insert_stale_view(&pool, "counter-1", 1, &Counter { value: 99 }).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         projection.catch_up().await.unwrap();
 
@@ -355,7 +357,7 @@ mod tests {
     async fn catch_up_with_no_events_is_noop() {
         let pool = setup_catch_up_db().await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         projection.catch_up().await.unwrap();
     }
@@ -371,7 +373,7 @@ mod tests {
 
         insert_stale_view(&pool, "counter-1", 1, &Counter { value: 4 }).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
 
         projection.catch_up().await.unwrap();
         projection.catch_up().await.unwrap();
@@ -403,7 +405,7 @@ mod tests {
         .await;
         insert_event(&pool, "counter-1", 2, &CounterEvent::Incremented).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         projection.catch_up().await.unwrap();
 
@@ -424,7 +426,7 @@ mod tests {
 
         insert_stale_view(&pool, "counter-1", 1, &Counter { value: 0 }).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
 
         projection.catch_up().await.unwrap();
 
@@ -462,7 +464,7 @@ mod tests {
         insert_event(&pool, "counter-1", 4560, &CounterEvent::Incremented).await;
         insert_event(&pool, "counter-1", 4561, &CounterEvent::Incremented).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
 
         projection.catch_up().await.unwrap();
 
@@ -515,7 +517,7 @@ mod tests {
             .await
             .unwrap();
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
         projection.catch_up().await.unwrap();
 
         let payload: String =
@@ -563,11 +565,11 @@ mod tests {
 
         insert_stale_view(&pool, "counter-1", 1, &Counter { value: 0 }).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         let error = projection.catch_up().await.unwrap_err();
         assert!(
-            matches!(error, ProjectionError::Serde { .. }),
+            matches!(error, MaterializedViewError::Serde { .. }),
             "expected Serde error, got: {error:?}"
         );
     }
@@ -621,7 +623,7 @@ mod tests {
             projection.rebuild_all().await,
         ] {
             assert!(matches!(result,
-                Err(ProjectionError::UnprovenSnapshotHistory(ReconcileError::UnprovenSnapshotHistory {
+                Err(MaterializedViewError::UnprovenSnapshotHistory(ReconcileError::UnprovenSnapshotHistory {
                     stream: rejected, covered_sequence: 1, retained_events: 0,
                 })) if rejected == stream
             ));
@@ -656,7 +658,7 @@ mod tests {
             .await
             .unwrap();
         let error = projection.catch_up().await.unwrap_err();
-        assert!(matches!(error, ProjectionError::UnprovenReplayRange {
+        assert!(matches!(error, MaterializedViewError::UnprovenReplayRange {
             stream: rejected, after: 0, covered_through: 1, retained_events: 0,
         } if rejected == stream));
         assert_eq!(projection.load(&id).await.unwrap(), None);
@@ -674,7 +676,7 @@ mod tests {
 
         insert_stale_view(&pool, "counter-1", 3, &Counter { value: 99 }).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         // catch_up would not fix this because version matches max_seq
         projection.rebuild(&"counter-1".to_string()).await.unwrap();
@@ -701,7 +703,7 @@ mod tests {
         insert_stale_view(&pool, "counter-1", 2, &Counter { value: 99 }).await;
         insert_stale_view(&pool, "counter-2", 1, &Counter { value: 99 }).await;
 
-        let projection = Projection::<Counter, SqliteViewBackend>::with_backend(pool);
+        let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
 
         projection.rebuild_all().await.unwrap();
 

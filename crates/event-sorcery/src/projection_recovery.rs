@@ -8,7 +8,7 @@ use tracing::warn;
 
 use crate::lifecycle::Lifecycle;
 use crate::{
-    CompactionPolicy, EventSourced, ProjectionError, StreamIdentity, Table,
+    CompactionPolicy, EventSourced, MaterializedViewError, StreamIdentity, Table,
     validate_snapshot_history,
 };
 
@@ -23,14 +23,14 @@ use crate::{
 pub async fn recover_projection<Entity: EventSourced<Materialized = Table>>(
     storage: &mut impl ProjectionRecoveryStorage,
     mode: &ProjectionRecoveryMode,
-) -> Result<(), ProjectionError<Entity>> {
+) -> Result<(), MaterializedViewError<Entity>> {
     use CompactionPolicy::{CompactAfterSnapshot, Retain, RetainLast};
 
     let aggregate_type = <Lifecycle<Entity> as Aggregate>::TYPE;
     match Entity::COMPACTION_POLICY {
         Retain => {}
         CompactAfterSnapshot | RetainLast { .. } => {
-            return Err(ProjectionError::RequiresRetainedHistory { aggregate_type });
+            return Err(MaterializedViewError::RequiresRetainedHistory { aggregate_type });
         }
     }
 
@@ -51,7 +51,7 @@ pub async fn recover_projection<Entity: EventSourced<Materialized = Table>>(
             history.covered_sequence,
             history.retained_events,
         )
-        .map_err(ProjectionError::UnprovenSnapshotHistory)?;
+        .map_err(MaterializedViewError::UnprovenSnapshotHistory)?;
     }
 
     let table = Entity::PROJECTION;
@@ -90,7 +90,7 @@ pub async fn recover_projection<Entity: EventSourced<Materialized = Table>>(
             )
             .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
             if retained_events != covered_through - after {
-                return Err(ProjectionError::UnprovenReplayRange {
+                return Err(MaterializedViewError::UnprovenReplayRange {
                     stream: StreamIdentity::new(aggregate_type, aggregate_id),
                     after,
                     covered_through,
@@ -100,7 +100,7 @@ pub async fn recover_projection<Entity: EventSourced<Materialized = Table>>(
         }
         for (_, payload) in events {
             let event =
-                serde_json::from_str(&payload).map_err(|source| ProjectionError::Serde {
+                serde_json::from_str(&payload).map_err(|source| MaterializedViewError::Serde {
                     aggregate_id: aggregate_id.clone(),
                     source,
                 })?;
@@ -108,7 +108,7 @@ pub async fn recover_projection<Entity: EventSourced<Materialized = Table>>(
         }
         lifecycle.clone().into_result()?;
         let payload =
-            serde_json::to_string(&lifecycle).map_err(|source| ProjectionError::Serde {
+            serde_json::to_string(&lifecycle).map_err(|source| MaterializedViewError::Serde {
                 aggregate_id: aggregate_id.clone(),
                 source,
             })?;

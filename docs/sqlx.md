@@ -175,8 +175,8 @@ Two sub-cases, and they are not symmetric:
   `is_retryable_sqlite_busy` special-cases it: match `ConnectionError`/
   `UnknownError` and manually continue the walk into the boxed inner error as
   the next "source". This closes the gap for any reactor error chain that passes
-  through `PersistenceError` directly (e.g. via `ProjectionError<Entity>` or
-  `sqlite_event_repository.rs`'s conversions).
+  through `PersistenceError` directly (e.g. via `MaterializedViewError<Entity>`
+  or `sqlite_event_repository.rs`'s conversions).
 - `cqrs_es::AggregateError<T>` (what `Store::send`'s error type resolves to) is
   **generic over `T`**. Downcasting to a concrete
   `AggregateError<LifecycleError<Entity>>` requires naming `Entity`, which is
@@ -215,9 +215,9 @@ to `Box<dyn
 DatabaseError>` (in addition to `sqlx::Error` for the
 non-transparent shape) to close this gap for arbitrary downstream reactor error
 types, without requiring those types to avoid `transparent` the way
-`ProjectionError`'s own `Sqlx` and `Persistence` variants do (see above -- that
-fix still stands for this crate's own error type, it just isn't the only way to
-close the gap anymore).
+`MaterializedViewError`'s own `Sqlx` and `Persistence` variants do (see above --
+that fix still stands for this crate's own error type, it just isn't the only
+way to close the gap anymore).
 
 Downstream reactor error types are free to use either shape:
 `#[error(transparent)] Sqlx(#[from] sqlx::Error)` now works, and an explicit
