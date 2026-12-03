@@ -1,7 +1,7 @@
 //! Worker-side durable-job execution: a generic [`apalis_core::Backend`].
 //!
 //! [`JobRuntime`] turns one [`EventBackend`] into the whole durable-jobs
-//! capability -- the job [`Store`] (cqrs/es) and the `job_queue_projection` [`Projection`],
+//! capability -- the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`],
 //! auto-wired by [`StoreBuilder`](crate::StoreBuilder). [`EventStoreBackend`] polls that projection
 //! for runnable jobs, claims each via [`EventBackend::claim`], runs it through an
 //! apalis worker, and durably records the outcome as a [`JobCommand`] fenced on
@@ -48,15 +48,15 @@ use crate::job::{
     pending_seed_payload, plan_claim,
 };
 use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
-use crate::projection::Projection;
+use crate::projection::MaterializedView;
 use crate::view_backend::ViewBackend;
 use crate::{
-    LifecycleError, ProjectedStoreBackend, ProjectionError, ReconcileError, SendError, Store,
+    LifecycleError, MaterializedViewError, ProjectedStoreBackend, ReconcileError, SendError, Store,
 };
 
 /// The durable-jobs runtime over one [`EventBackend`].
 ///
-/// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`Projection`], built
+/// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`], built
 /// once per process. Cheap to clone (the store and projection are `Arc`); one
 /// runtime is shared by every job type's worker.
 pub struct JobRuntime<Backend: EventBackend> {
@@ -200,16 +200,16 @@ trait JobQueueIndex: Send + Sync {
         predicate: &'query Predicate,
         order: Option<&'query Order>,
         limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, ProjectionError<JobState>>>;
+    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>>;
 }
 
-impl<Backend: ViewBackend> JobQueueIndex for Projection<JobState, Backend> {
+impl<Backend: ViewBackend> JobQueueIndex for MaterializedView<JobState, Backend> {
     fn find<'query>(
         &'query self,
         predicate: &'query Predicate,
         order: Option<&'query Order>,
         limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, ProjectionError<JobState>>> {
+    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>> {
         Box::pin(Self::find(self, predicate, order, limit))
     }
 }

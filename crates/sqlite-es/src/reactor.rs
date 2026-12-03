@@ -18,9 +18,9 @@ use crate::is_retryable_sqlite_busy;
 /// Implement this only if the whole delivery, including any `react_with_context()`
 /// override, performs exclusively SQLite writes, with no side effect preceding the write that would double-
 /// fire on retry: no HTTP/RPC calls, no `Store::send()` to another aggregate,
-/// no message-queue publish. `Projection` does not need this -- it has its
+/// no message-queue publish. `MaterializedView` does not need this -- it has its
 /// own internal retry already, covering both optimistic-lock conflicts and
-/// transient SQLite busy errors (see `Projection::react`). Reactors that
+/// transient SQLite busy errors (see `MaterializedView::react`). Reactors that
 /// orchestrate across aggregates (e.g. the `RebalancingTrigger` example in
 /// `docs/cqrs.md`) must NOT implement this unless the downstream command
 /// handler is independently confirmed idempotent under re-invocation.
@@ -120,7 +120,7 @@ mod tests {
     use super::*;
 
     use event_sorcery::{
-        CompactionPolicy, Effect, EventSourced, Never, Nil, OneOf, ProjectionError, deps,
+        CompactionPolicy, Effect, EventSourced, MaterializedViewError, Never, Nil, OneOf, deps,
         uneventful,
     };
 
@@ -313,15 +313,15 @@ mod tests {
     /// Regression test for the `#[error(transparent)]` blind spot: thiserror
     /// makes a transparent variant's `source()` delegate to the wrapped
     /// field's *own* `source()` rather than returning the field itself, so a
-    /// naive walk skips straight past it. `ProjectionError::Sqlx` and
-    /// `ProjectionError::Persistence` used to be declared `transparent` --
+    /// naive walk skips straight past it. `MaterializedViewError::Sqlx` and
+    /// `MaterializedViewError::Persistence` used to be declared `transparent` --
     /// this exercises the real (non-generic-instantiation-specific) type
     /// after switching those variants to an explicit `#[error("...: {0}")]`
     /// message, which makes thiserror return the wrapped field itself from
     /// `source()` so the existing walk can reach it.
     #[test]
     fn is_retryable_sqlite_busy_true_for_projection_error_sqlx_variant() {
-        let error = ProjectionError::<TestEntity>::Sqlx(sqlx_error_with_code("5"));
+        let error = MaterializedViewError::<TestEntity>::Sqlx(sqlx_error_with_code("5"));
         assert!(is_retryable_sqlite_busy(&error));
     }
 
@@ -329,7 +329,7 @@ mod tests {
     fn is_retryable_sqlite_busy_true_for_projection_error_persistence_variant() {
         let boxed_sqlx_error: Box<dyn std::error::Error + Send + Sync + 'static> =
             Box::new(sqlx_error_with_code("517"));
-        let error = ProjectionError::<TestEntity>::Persistence(
+        let error = MaterializedViewError::<TestEntity>::Persistence(
             cqrs_es::persist::PersistenceError::ConnectionError(boxed_sqlx_error),
         );
         assert!(is_retryable_sqlite_busy(&error));

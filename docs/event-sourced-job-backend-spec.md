@@ -35,7 +35,7 @@ durable-jobs capability is built from one consumer-supplied **`EventBackend`** â
 a cqrs-es event repository plus `claim`, `renew`, and atomic standalone
 [`enqueue`](#8-command-born-and-standalone-enqueue). The backend also implements
 `ProjectedStoreBackend` so `JobRuntime::build(backend)` opens the job `Store`
-and recovers the `job_queue_projection` [`Projection`]. The caller applies
+and recovers the `job_queue_projection` [`MaterializedView`]. The caller applies
 migrations first.
 
 Acknowledgement runs a `JobCommand` through cqrs-es `execute`. Claiming owns its
@@ -128,7 +128,7 @@ rows (`done`/`dead`) are retained, not deleted (the full history is the audit).
 
 ## 6. Poll -> claim -> run -> ack
 
-**Poll** (`EventStoreBackend::poll`): a generic `Projection::find` (the
+**Poll** (`EventStoreBackend::poll`): a generic `MaterializedView::find` (the
 sqlite-es `IndexedView` DNF) over the runnable predicate:
 
 ```
@@ -233,4 +233,4 @@ payload no longer deserializes is skipped at claim time (logged), not silently
 dropped.
 
 [`EventSourced`]: ../crates/event-sorcery/src/lib.rs
-[`Projection`]: ../crates/event-sorcery/src/projection.rs
+[`MaterializedView`]: ../crates/event-sorcery/src/projection.rs
