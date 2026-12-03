@@ -97,6 +97,8 @@ mod job_store;
 mod lifecycle;
 mod persistence;
 mod projection;
+#[cfg(test)]
+mod projection_processor;
 mod projection_recovery;
 mod reactor;
 mod schema_registry;
