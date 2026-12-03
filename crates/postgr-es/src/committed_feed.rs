@@ -799,6 +799,53 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn definitive_commit_rejection_preserves_the_previous_feed_head(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+            INSERT INTO committed_feed_anchor (generation)
+                SELECT generation FROM committed_feed_lifecycle;
+            CREATE FUNCTION reject_feed_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE check_violation USING MESSAGE = 'reject feed commit';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_feed_commit
+            AFTER INSERT ON committed_events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_feed_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let head = repository.committed_head().await.unwrap();
+        let error = repository
+            .enqueue(JobSeed::new(JobId::new(), "fixture", json!({}), 0))
+            .await
+            .unwrap_err();
+        let cqrs_es::persist::PersistenceError::ConnectionError(source) = error else {
+            panic!("expected a definitive database rejection: {error:?}");
+        };
+        let source = source.downcast_ref::<sqlx::Error>().unwrap();
+        assert_eq!(
+            source.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        assert_eq!(repository.committed_head().await.unwrap(), head);
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 0));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn append_refuses_to_extend_an_anchor_with_missing_history(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::raw_sql(
