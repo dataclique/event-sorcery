@@ -427,6 +427,7 @@ macro_rules! register_entities {
 mod tests {
     use async_trait::async_trait;
     use cqrs_es::DomainEvent;
+    use cqrs_es::persist::{EventUpcaster, SerializedEvent};
     use serde::{Deserialize, Serialize};
     use std::cell::Cell;
 
@@ -613,6 +614,102 @@ mod tests {
             malformed.aggregate_type = "Ignored".into();
             assert!(decoder.decode(malformed).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn stored_decoder_applies_cqrs_upcasters_in_order() {
+        struct UpgradeBorn;
+        struct RenameBorn;
+
+        impl EventUpcaster for RenameBorn {
+            fn can_upcast(&self, event_type: &str, version: &str) -> bool {
+                (event_type, version) == ("LegacyBorn", "0")
+            }
+
+            fn upcast(
+                &self,
+                mut event: cqrs_es::persist::SerializedEvent,
+            ) -> cqrs_es::persist::SerializedEvent {
+                event.event_type = "AlphaBorn".into();
+                event
+            }
+        }
+
+        impl EventUpcaster for UpgradeBorn {
+            fn can_upcast(&self, event_type: &str, version: &str) -> bool {
+                (event_type, version) == ("AlphaBorn", "0")
+            }
+
+            fn upcast(
+                &self,
+                mut event: cqrs_es::persist::SerializedEvent,
+            ) -> cqrs_es::persist::SerializedEvent {
+                event.event_version = "1".into();
+                event.payload = serde_json::json!("Born");
+                event
+            }
+        }
+
+        let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![
+            Box::new(RenameBorn),
+            Box::new(UpgradeBorn),
+        ])
+        .unwrap();
+        let stored = cqrs_es::persist::SerializedEvent::new(
+            "a1".into(),
+            1,
+            "Alpha".into(),
+            "LegacyBorn".into(),
+            "0".into(),
+            serde_json::json!({"legacy": true}),
+            serde_json::json!({}),
+        );
+        assert!(
+            matches!(decoder.decode(stored).unwrap(), Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1")
+        );
+    }
+
+    #[test]
+    fn stored_decoder_rejects_an_upcaster_that_changes_the_stream() {
+        struct Redirect;
+
+        impl EventUpcaster for Redirect {
+            fn can_upcast(&self, _event_type: &str, _version: &str) -> bool {
+                true
+            }
+
+            fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
+                event.aggregate_id = "other".into();
+                event
+            }
+        }
+
+        let decoder =
+            crate::DependencyDecoder::<TwoEntityList>::new(vec![Box::new(Redirect)]).unwrap();
+        let stored = SerializedEvent::new(
+            "a1".into(),
+            1,
+            "Alpha".into(),
+            "AlphaBorn".into(),
+            "1".into(),
+            serde_json::json!("Born"),
+            serde_json::json!({}),
+        );
+        assert!(matches!(
+            decoder.decode(stored),
+            Err(crate::DependencyDecodeError::UpcastIdentity(stream))
+                if stream == crate::StreamIdentity::new("Alpha", "a1")
+        ));
+    }
+
+    #[test]
+    fn stored_decoder_rejects_ambiguous_dependency_types() {
+        assert!(matches!(
+            crate::DependencyDecoder::<deps![Alpha, Alpha]>::new(vec![]),
+            Err(crate::DependencyDecodeError::DuplicateAggregateType(
+                "Alpha"
+            ))
+        ));
     }
 
     #[test]
