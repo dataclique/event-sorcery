@@ -163,7 +163,9 @@ MUST prevent a consumer from checkpointing beyond an earlier event that can
 still commit. Timestamps and uncoordinated sequence allocation are insufficient.
 Feed order MUST preserve each aggregate stream's sequence, including events
 written in the same transaction. Ordering metadata is authoritative, not a
-disposable projection.
+disposable projection. The
+[committed-event reader contract](docs/committed-event-reader.md) defines the
+shared reader, activation, and history validation rules.
 
 Projection storage MUST atomically persist its JSON payload, optimistic version
 and consumed feed position, with a distinct projection schema version. Failure,
