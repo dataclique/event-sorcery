@@ -3128,6 +3128,68 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn disconnected_commit_is_not_attributed_to_an_identical_later_write(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            CREATE SEQUENCE commit_attempts;
+            CREATE FUNCTION disconnect_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('commit_attempts');
+                PERFORM pg_terminate_backend(pg_backend_pid());
+                RETURN NULL;
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER disconnect_commit
+            AFTER INSERT ON events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION disconnect_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let store = PersistedEventStore::<_, RecordedValues>::new_event_store(repository);
+        let framework = CqrsFramework::new(store, vec![], None);
+        let error = framework
+            .execute("stream", "value".into())
+            .await
+            .unwrap_err();
+        let AggregateError::UnexpectedError(source) = error else {
+            panic!("expected an unknown outcome, got {error:?}");
+        };
+        source
+            .downcast_ref::<crate::UnknownCommitOutcome>()
+            .unwrap();
+
+        let attempts: (i64, bool) =
+            sqlx::query_as("SELECT last_value, is_called FROM commit_attempts")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, (1, true));
+
+        sqlx::query("DROP TRIGGER disconnect_commit ON events")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let competing = PostgresEventRepository { pool: pool.clone() };
+        let store = PersistedEventStore::<_, RecordedValues>::new_event_store(competing);
+        let competing = CqrsFramework::new(store, vec![], None);
+        competing.execute("stream", "value".into()).await.unwrap();
+
+        let repository = PostgresEventRepository { pool };
+        let events = repository
+            .get_events::<RecordedValues>("stream")
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sequence, 1);
+        assert_eq!(events[0].payload, json!({"Recorded": {"value": "value"}}));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn append_preserves_application_unique_constraint_identity(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::query(
