@@ -36,8 +36,8 @@ pub enum RecoveredJobQueryError {
     Serialize(#[from] serde_json::Error),
 }
 
-impl From<crate::ProjectionError<crate::job::JobState>> for RecoveredJobQueryError {
-    fn from(source: crate::ProjectionError<crate::job::JobState>) -> Self {
+impl From<crate::MaterializedViewError<crate::job::JobState>> for RecoveredJobQueryError {
+    fn from(source: crate::MaterializedViewError<crate::job::JobState>) -> Self {
         Self::Projection(Box::new(source))
     }
 }
