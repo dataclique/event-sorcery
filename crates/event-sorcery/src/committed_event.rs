@@ -1,8 +1,139 @@
 //! Durable cursors for ordered cross-aggregate event replay.
 
+use cqrs_es::persist::SerializedEvent;
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU64;
+use std::future::Future;
+use std::num::{NonZeroU64, NonZeroUsize};
 use uuid::Uuid;
+
+use crate::StreamIdentity;
+
+/// Reads an append-only, generation-scoped feed of committed events.
+///
+/// Each call validates the requested data in one consistent storage read.
+/// Page reads validate the requested range, not the history before the cursor.
+pub trait CommittedEventReader {
+    /// Backend-specific storage failure preserved as a source error.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Capture the latest committed boundary, or identify an active empty feed.
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Self::Error>>> + Send;
+
+    /// Read at most `limit` references in `(after, through]`, starting at genesis
+    /// when `after` is absent. Never return partial results after validation fails.
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>>> + Send;
+
+    /// Revalidate the reference and load its original serialized envelope.
+    fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Self::Error>>> + Send;
+}
+
+/// Head of the active committed feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommittedHead {
+    /// The active generation has no committed events.
+    Empty {
+        /// Generation to which an empty checkpoint belongs.
+        generation: FeedGeneration,
+    },
+    /// Last committed position in the active generation.
+    At(CommittedPosition),
+}
+
+/// Reference to a stored event in the committed feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedEventRef {
+    /// Feed cursor that resumes after this reference, not the stream sequence.
+    pub position: CommittedPosition,
+    /// Aggregate type and ID of the referenced event.
+    pub stream: StreamIdentity,
+    /// Sequence of this event within its aggregate stream.
+    pub sequence: NonZeroUsize,
+}
+
+/// Failure to read a validated committed feed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommittedReadError<StorageError> {
+    /// The store has not activated a committed feed.
+    #[error("committed event feed is inactive")]
+    Inactive,
+    /// A cursor or reference belongs to a different generation.
+    #[error("committed feed cursor belongs to another generation")]
+    ForeignGeneration,
+    /// The range is reversed or extends beyond the live anchor.
+    #[error("invalid committed feed range")]
+    InvalidRange,
+    /// The requested limit cannot be represented by the storage backend.
+    #[error("committed feed page limit exceeds the storage range")]
+    InvalidLimit,
+    /// Required history could not be validated.
+    #[error(transparent)]
+    IncompleteHistory(#[from] HistoryFault),
+    /// An underlying storage operation failed.
+    #[error("failed to read committed feed: {0}")]
+    Storage(#[source] StorageError),
+}
+
+/// Location and cause of incomplete or invalid committed history.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HistoryFault {
+    /// The active anchor record or the reference it points to is absent.
+    #[error("committed feed anchor is missing")]
+    MissingAnchor,
+    /// Stored feed or lifecycle metadata violates the feed invariant.
+    #[error("invalid committed feed metadata")]
+    InvalidMetadata,
+    /// A requested in-range endpoint has no reference.
+    #[error("committed feed boundary {0:?} is missing")]
+    MissingBoundary(CommittedPosition),
+    /// The next reference does not link to the expected predecessor.
+    #[error("committed feed reference {next:?} does not link to {expected:?}")]
+    BrokenPredecessor {
+        /// Expected predecessor, or `None` at genesis.
+        expected: Option<CommittedPosition>,
+        /// Reference whose stored predecessor did not match.
+        next: CommittedPosition,
+    },
+    /// A required reference is missing.
+    #[error("committed feed reference {0:?} is missing")]
+    MissingReference(CommittedPosition),
+    /// The stored event key differs from the supplied reference.
+    #[error("committed feed reference {0:?} does not match the stored event key")]
+    ReferenceMismatch(CommittedPosition),
+    /// The stored event referenced by the feed is absent.
+    #[error("event envelope at committed feed position {0:?} is missing")]
+    MissingEnvelope(CommittedPosition),
+    /// The stored event envelope could not be decoded.
+    #[error("invalid event envelope at committed feed position {position:?}: {source}")]
+    InvalidEnvelope {
+        /// Feed position of the malformed envelope.
+        position: CommittedPosition,
+        /// Underlying validation or decoding failure.
+        #[source]
+        source: EnvelopeDecodeError,
+    },
+}
+
+/// Failure decoding the serialized storage envelope, before domain decoding.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EnvelopeDecodeError {
+    /// The database driver could not decode a stored envelope field.
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+}
 
 /// Durable identity of an explicitly activated committed feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
