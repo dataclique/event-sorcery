@@ -41,12 +41,14 @@ deterministic inputs.
 ## Registration and row identity
 
 Bind each adapter handle to one event store and one registered instance.
-Deployment supplies a durable manifest mapping a stable application routing key
-to an opaque `ProjectionId` (ULID), a projection kind, and a caller-owned table.
-Restart resolves the same key to the same ID. The ID is not a routing key, kind
-or aggregate ID. Reject duplicate keys or IDs in a store, missing registrations
-and attempts to move or repurpose an existing ID. Registration does not insert a
-projection row.
+Deployment proposes bindings, but a framework-owned registry in the event store
+database is authoritative. It uniquely reserves the application routing key and
+opaque `ProjectionId` (ULID), and binds them to an immutable projection kind and
+qualified caller-owned table. Restart resolves the same key to the same ID.
+Registration does not insert a projection row. Manifest removal does not delete
+a binding. Explicit retirement prevents publication and reserves both
+identifiers permanently. Only schema and configuration can change on an active
+binding.
 
 The caller owns table creation and migrations. The framework validates table
 identifiers before generating SQL: an unqualified name must match
@@ -59,9 +61,16 @@ Each table has one row per ID. Store the ID as canonical ULID text with a
 primary key; store a schema version and a write version as positive integers
 bounded by `i64::MAX`. Persist immutable configuration identity separately from
 the schema version. Store the feed generation even for a null checkpoint, and
-encode a non-null checkpoint using #134's checked cursor codec. Store the
+encode a non-null checkpoint as the positive signed 64-bit position alongside
+its generation. A shared storage codec reconstructs #134's opaque cursor from
+that pair and rejects malformed values or a generation mismatch. Ordering is
+storage-only and within one generation. Restore follows #134's provenance rules;
+a matching generation does not validate an external checkpoint. Store the
 payload as JSON (JSONB or validated JSON text); the caller receives the typed
-payload. A saved default is a real row, not an absent row.
+payload. The row's logical columns are `projection_id`, `schema_version`,
+`configuration_revision`, `write_version`, `feed_generation`,
+`checkpoint_position` and `payload`. Only `checkpoint_position` is nullable. A
+saved default is a real row, not an absent row.
 
 Each schema version names one interpretation of the payload, dependency set,
 decoder/upcaster set and fold. The configuration identity is an immutable
@@ -72,13 +81,22 @@ replay requires a new revision, never editing the inputs behind an existing
 revision. If configuration changes over event time, record those changes as
 events rather than consulting current settings. Check registry identity and
 input availability before replay; reject missing inputs or incompatible stored
-state. Catch-up cannot mix interpretations. To change the registered schema or
-configuration revision, explicitly rebuild under the new registration from
-genesis; replace the old row only on successful publication. Normal load refuses
-incompatible payloads; rebuild can validate the old row's metadata without
-decoding its old payload. Concurrent operations must verify the current durable
-registration at publication; a stale registration cannot publish or downgrade a
-row.
+state. Catch-up cannot mix interpretations. To change schema or configuration,
+rebuild from genesis using the proposed interpretation while the old
+registration and row remain public. The cutover transaction installs both the
+new active registration and replacement row, or neither. Rebuild validates old
+row metadata without decoding its old payload. Each active registration has a
+non-reusable token, distinct from configuration and write versions. Use a new
+token at cutover even when returning to a previous configuration. Retirement
+invalidates the token. Reject schema downgrades.
+
+Cutover is an explicit administrative rebuild operation, not a side effect of
+opening a handle. Its request supplies the proposed schema/configuration pair
+and a matching fold and decoder. It captures the active token and row fence
+before folding and returns the new published state only after the atomic cutover
+commits. Old handles fail with a stale-registration error after cutover; reopen
+the instance to obtain the new configuration. An ordinary rebuild never changes
+the token or registration.
 
 ## Caller and storage contracts
 
@@ -111,15 +129,21 @@ pub struct ProjectionState<Payload> {
 
 The shared processor owns decoding, folding, page iteration and operation
 semantics. Storage reads a published row and atomically publishes a candidate
-using the expected registration revision and either `Absent` or the observed
-`ProjectionWriteVersion`. Insert under the primary key for `Absent`; update only
-while the fence matches otherwise. Check that generation is unchanged and the
-candidate checkpoint does not precede the published checkpoint. Compare
-positions within the generation at the storage boundary; `None` precedes every
-position. Never compare cursors by serialized bytes or infer coverage from their
-numeric gaps. Insert starts at write version 1. Updates increment once with
-checked arithmetic; exhaustion is an error without publication. Fence miss is a
-typed conflict; the candidate must be discarded.
+using the expected registration token and either `Absent` or the observed
+`ProjectionWriteVersion`. Read registration and row consistently; check both
+preconditions atomically with publication, including first insert and cutover.
+Insert under the primary key for `Absent`; update only while the fence matches
+otherwise. Check that generation is unchanged and the candidate checkpoint does
+not precede the published checkpoint. Compare positions within the generation at
+the storage boundary; `None` precedes every position. Never compare cursors by
+serialized bytes or infer coverage from their numeric gaps. Insert starts at
+write version 1. Updates increment once with checked arithmetic; exhaustion is
+an error without publication. Fence miss is a typed conflict; the candidate must
+be discarded.
+
+`load` returns `None` only for a valid active registration without a row. It
+reads published state, not the feed, and does not certify freshness. Catch-up
+and rebuild validate the feed independently.
 
 Return typed errors distinguishing registration and table validation, missing
 configuration, incompatible state, reader/history failure, envelope or
@@ -159,11 +183,19 @@ uncertain, report unknown, never confirmed success or rollback. Before retrying,
 reread durable registration and row, then start a new operation from that state.
 If a checkpoint already advanced, catch-up does not fold its events again. A
 matching row is evidence of published progress, not proof of which attempt wrote
-it. A dropped caller cannot receive a result; its next operation must perform
-the same durable reread. #134 governs uncertainty of event-writer commits
-separately.
+it. An absent or unchanged row does not prove rollback while the original
+transaction can still commit. Stop the uncertain operation. A new operation that
+sees the old fence must still contend on publication and discard its candidate
+if the original transaction wins. A dropped caller cannot receive a result; its
+next operation must perform the same durable reread. #134 governs uncertainty of
+event-writer commits separately.
 
 ## Conformance obligations
+
+Exercise a reread that sees old state before the original uncertain publication
+wins; the new candidate must lose its fence. Race cutover against old catch-up,
+first insert and equal-checkpoint rebuilds. Verify failed cutover preserves the
+old pair, and a stale token fails after configuration A -> B -> A.
 
 - #144 covers typed decode, version/upcast failure, declared versus irrelevant
   types, and synchronous fold behavior; #145 covers ordering, publication units
