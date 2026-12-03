@@ -87,6 +87,7 @@
 mod configuration_contracts;
 
 pub(crate) mod dependency;
+mod dependency_decoder;
 mod dispatch;
 mod engine;
 mod job;
@@ -123,6 +124,7 @@ pub use event_sorcery_core::{
 pub use dependency::Cons;
 pub use dependency::Nil;
 pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
+pub use dependency_decoder::{DependencyDecodeError, DependencyDecoder};
 #[doc(hidden)]
 pub use dispatch::fx_marker;
 pub use dispatch::{
