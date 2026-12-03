@@ -2116,6 +2116,9 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::raw_sql(
             r"
+            INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+            INSERT INTO committed_feed_anchor (generation)
+                SELECT generation FROM committed_feed_lifecycle;
             CREATE SEQUENCE commit_attempts;
             CREATE FUNCTION disconnect_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -2153,6 +2156,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(attempts, (1, true));
+        let reader = PostgresEventRepository { pool: pool.clone() };
+        assert!(matches!(
+            reader.committed_head().await.unwrap(),
+            event_sorcery::CommittedHead::Empty { .. }
+        ));
 
         sqlx::query("DROP TRIGGER disconnect_commit ON events")
             .execute(&pool)
@@ -2162,6 +2170,22 @@ mod tests {
         let store = PersistedEventStore::<_, RecordedValues>::new_event_store(competing);
         let competing = CqrsFramework::new(store, vec![], None);
         competing.execute("stream", "value".into()).await.unwrap();
+
+        let event_sorcery::CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
+            panic!("expected the competing writer to advance the feed");
+        };
+        let page = reader
+            .read_committed(None, head, std::num::NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        let [reference] = page.as_slice() else {
+            panic!("expected only the competing writer's reference");
+        };
+        assert_eq!(reference.position, head);
+        let envelope = reader.load_committed(reference).await.unwrap();
+        assert_eq!(envelope.aggregate_id, "stream");
+        assert_eq!(envelope.sequence, 1);
+        assert_eq!(envelope.payload, json!({"Recorded": {"value": "value"}}));
 
         let repository = PostgresEventRepository { pool };
         let events = repository
