@@ -387,7 +387,10 @@ async fn read_head<'connection>(
 mod tests {
     use serde_json::json;
     use sqlx::PgPool;
+    use sqlx::postgres::PgPoolOptions;
     use std::num::NonZeroUsize;
+    use std::time::Duration;
+    use tokio::time::timeout;
 
     use event_sorcery::{
         CommittedEventReader, CommittedHead, CommittedPosition, CommittedReadError, FeedGeneration,
@@ -709,6 +712,133 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(counts, (0, 0, 0));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn reader_cannot_checkpoint_past_a_writer_paused_at_commit(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+            INSERT INTO committed_feed_anchor (generation)
+                SELECT generation FROM committed_feed_lifecycle;
+            CREATE FUNCTION pause_feed_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(782342, 1);
+                RETURN NULL;
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER pause_feed_commit
+            AFTER INSERT ON committed_events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION pause_feed_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(782342, 1)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        let (first_writer, first_pid) = single_connection_writer(&pool).await;
+        let (second_writer, second_pid) = single_connection_writer(&pool).await;
+        let reader = PostgresEventRepository { pool: pool.clone() };
+        let empty = reader.committed_head().await.unwrap();
+        let first = JobId::new();
+        let second = JobId::new();
+        let first_write = tokio::spawn(async move {
+            first_writer
+                .enqueue(JobSeed::new(first, "first", json!({}), 0))
+                .await
+        });
+        wait_for_blocker(&pool, first_pid, gate_pid).await;
+        let second_write = tokio::spawn(async move {
+            second_writer
+                .enqueue(JobSeed::new(second, "second", json!({}), 0))
+                .await
+        });
+        wait_for_blocker(&pool, second_pid, first_pid).await;
+
+        let head = timeout(Duration::from_secs(5), reader.committed_head())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, empty);
+        gate.commit().await.unwrap();
+        timeout(Duration::from_secs(5), first_write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second_error = timeout(Duration::from_secs(5), second_write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            second_error,
+            cqrs_es::persist::PersistenceError::OptimisticLockError
+        ));
+
+        let CommittedHead::At(first_head) = reader.committed_head().await.unwrap() else {
+            panic!("expected the first writer's committed boundary");
+        };
+        reader
+            .enqueue(JobSeed::new(second, "second", json!({}), 0))
+            .await
+            .unwrap();
+        let CommittedHead::At(second_head) = reader.committed_head().await.unwrap() else {
+            panic!("expected a new boundary after the second write");
+        };
+        let prefix = reader
+            .read_committed(None, first_head, NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        let suffix = reader
+            .read_committed(Some(first_head), second_head, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(prefix[0].stream.aggregate_id, first.to_string());
+        assert_eq!(suffix[0].stream.aggregate_id, second.to_string());
+    }
+
+    async fn single_connection_writer(pool: &PgPool) -> (PostgresEventRepository, i32) {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        (PostgresEventRepository { pool }, pid)
+    }
+
+    async fn wait_for_blocker(pool: &PgPool, waiter: i32, blocker: i32) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let blockers: Vec<i32> = sqlx::query_scalar("SELECT pg_blocking_pids($1)")
+                    .bind(waiter)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                if blockers.contains(&blocker) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the expected PostgreSQL lock contention must occur");
     }
 
     #[sqlx::test(migrations = false)]
