@@ -123,6 +123,24 @@ covered tables and verify an enforceable fence against older writers and
 uncovered table configurations. The fence must remain in effect on reopen. The
 append lock does not fence a writer that never takes it.
 
+### Uncertain writer commits
+
+The feed does not identify write attempts. After losing a commit
+acknowledgement, report a typed unknown commit outcome and do not automatically
+retry the write. The presence of the expected event key, even with an identical
+envelope and feed reference, proves that an event committed, not which attempt
+committed it. Its absence does not prove rollback while the original transaction
+could still commit. Confirm rollback only with definitive evidence from the
+transaction, not by reading an empty range. Resume reading from durable state
+without attributing any matching event to the uncertain attempt.
+
+Apply the same rule to an independent snapshot write: matching coverage,
+snapshot version and payload do not identify the writer, and the write has no
+feed entry. This contract neither adds durable attempt receipts nor guarantees
+that an uncertain outcome can be resolved. A caller that requires definitive
+attribution needs a separate attempt-identity contract before allowing retries
+based on that attribution.
+
 ## Activation and retention
 
 Activation is explicit and serialized with writes. It succeeds only for a
@@ -144,15 +162,17 @@ a new generation for a damaged store.
 
 Retain every reference and its envelope for the active generation. Reject a
 compaction or deletion policy that would remove either; snapshots and consumer
-progress do not authorize pruning. Backup and restore must preserve events,
-snapshots, generation, anchor, references, and projection state from one
-consistent database point, or discard the projection state and rebuild from a
-verified complete restored feed. Invalidate all external checkpoints unless the
-restore procedure can verify they belong to the same consistent backup. A
-matching generation UUID alone is not proof. Never combine components from
-separate restore points. This detects broken links, missing anchors and missing
-required data; it is not a tamper-proof log or a detector of a coherent rollback
-of the entire store.
+progress do not authorize pruning. The adapter must reject supported deletion or
+mutation paths even for references already consumed. Protecting the full feed is
+a storage invariant, not a promise that each page scans previously consumed
+history. Backup and restore must preserve events, snapshots, generation, anchor,
+references, and projection state from one consistent database point, or discard
+the projection state and rebuild from a verified complete restored feed.
+Invalidate all external checkpoints unless the restore procedure can verify they
+belong to the same consistent backup. A matching generation UUID alone is not
+proof. Never combine components from separate restore points. This detects
+broken links, missing anchors and missing required data; it is not a
+tamper-proof log or a detector of a coherent rollback of the entire store.
 
 ## Bounded replay and failure
 
@@ -188,9 +208,14 @@ reference fails with `ForeignGeneration` before its row is looked up.
   Validate the serialized storage envelope here; decoding a relevant event's
   domain payload is the consumer's responsibility.
 - With append-only retention, separate reader calls need no pinned database
-  snapshot. Between-call loss must still be detected when validating the
-  required boundary, links, references and envelopes. Do not return successful
-  partial pages on storage or validation failure.
+  snapshot. Each call detects loss in the boundaries, links, references and
+  envelopes it is required to validate, not arbitrary corruption outside that
+  scope. For example, after consuming through position 3, a read from 3 through
+  4 does not revalidate position 2. A full rebuild or restore verification must
+  traverse from genesis to the captured anchor and load every envelope; it must
+  detect that missing reference or envelope. Once history loss is known, stop
+  consuming the damaged generation until it is restored and verified. Do not
+  return successful partial pages on a validation or storage failure.
 
 The consumer captures one head per catch-up or rebuild. It loads references in
 order and advances progress past irrelevant events only after validating them.
@@ -221,6 +246,16 @@ this specification. Also verify these boundary cases:
   exist.
 - Restore a consistent backup and present a later external checkpoint from the
   same generation. The restore procedure must reject that checkpoint.
+- Consume a prefix, then try to delete an interior reference and its envelope
+  through supported storage paths. Both deletions must be refused. Separately,
+  inject loss before the cursor outside those paths: a suffix read is not a full
+  audit, but verification from genesis must fail for either deletion.
+- Exercise an append that commits with a lost acknowledgement and an append that
+  aborts with no definitive acknowledgement. In the second case, let a competing
+  writer commit an identical event at the same key. The original call reports
+  unknown in both cases, never attributes the competing write to itself, and
+  does not retry automatically. Repeat for a snapshot-only write with identical
+  coverage, version and payload; neither attempt advances the feed.
 
 | Case                                                                                  | Required result                                                                                             |
 | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -233,4 +268,4 @@ this specification. Also verify these boundary cases:
 | Reference or envelope disappears between page and load, including an irrelevant event | Typed refusal from the reader, even for a reference outside the consumer's dependencies.                    |
 | Foreign generation, reversed bounds and out-of-range persisted values                 | Typed rejection, no seek from an invented checkpoint.                                                       |
 | Retention request and consistent backup/restore                                       | Required data cannot be pruned; restored replay yields the same order through its restored head.            |
-| Cancellation before commit and uncertain commit acknowledgement                       | No partial write; uncertain completion is reconciled from durable state before retry.                       |
+| Cancellation before commit and uncertain commit acknowledgement                       | No partial write; unknown writer outcomes are reported as unknown and are not retried automatically.        |

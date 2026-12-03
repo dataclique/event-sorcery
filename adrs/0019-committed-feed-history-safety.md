@@ -20,7 +20,10 @@ history, including snapshot-only history. Do not import or infer legacy order.
 Persist a generation identity and an independent terminal anchor. Link each
 reference to its predecessor and advance the anchor in the same transaction as
 the events and references. Retain the full active feed and its event envelopes.
-No projection checkpoint, snapshot, or schema version permits pruning them.
+No projection checkpoint, snapshot, or schema version permits pruning them. Page
+reads validate the requested interval and boundaries; verification from genesis
+checks the full prefix. Do not infer the outcome of a writer's lost commit
+acknowledgement from a matching event or snapshot.
 
 The [reader contract](../docs/committed-event-reader.md) defines validation,
 backup/restore, and the storage acceptance cases.
