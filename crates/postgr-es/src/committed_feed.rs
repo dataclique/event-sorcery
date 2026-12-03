@@ -1,16 +1,86 @@
 //! PostgreSQL storage for the committed event feed.
 
+use cqrs_es::persist::SerializedEvent;
 use sqlx::{PgConnection, PgExecutor, Postgres, Transaction};
 use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, FeedGeneration,
-    HistoryFault, StreamIdentity,
+    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
+    EnvelopeDecodeError, FeedGeneration, HistoryFault, StreamIdentity,
 };
 
 use crate::PostgresEventRepository;
 
 impl PostgresEventRepository {
+    /// Load the envelope at a previously read committed reference.
+    pub async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<SerializedEvent, CommittedReadError<sqlx::Error>> {
+        let mut transaction = self.read_snapshot().await?;
+        let head = read_head(&mut *transaction).await?;
+        let active = match head {
+            CommittedHead::Empty { generation, .. } => generation,
+            CommittedHead::At(anchor) => FeedGeneration::from_storage(anchor.into_storage()?.0),
+            _ => return Err(HistoryFault::InvalidMetadata.into()),
+        };
+        let cursor = reference.position;
+        let (generation, position) = cursor.into_storage()?;
+        if active != FeedGeneration::from_storage(generation) {
+            return Err(CommittedReadError::ForeignGeneration);
+        }
+
+        let (aggregate_type, aggregate_id, sequence): (String, String, i64) = sqlx::query_as(
+            "SELECT aggregate_type, aggregate_id, sequence FROM committed_events
+             WHERE generation = $1::text::uuid AND position = $2",
+        )
+        .bind(generation.to_string())
+        .bind(position)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(CommittedReadError::Storage)?
+        .ok_or(HistoryFault::MissingReference(cursor))?;
+        if aggregate_type != reference.stream.aggregate_type
+            || aggregate_id != reference.stream.aggregate_id
+            || usize::try_from(sequence).ok() != Some(reference.sequence.get())
+        {
+            return Err(HistoryFault::ReferenceMismatch(cursor).into());
+        }
+
+        let (event_type, event_version, payload, metadata) = sqlx::query_as(
+            "SELECT event_type, event_version, payload, metadata FROM events
+             WHERE aggregate_type = $1 AND aggregate_id = $2 AND sequence = $3",
+        )
+        .bind(&aggregate_type)
+        .bind(&aggregate_id)
+        .bind(sequence)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|source| match source {
+            source @ sqlx::Error::ColumnDecode { .. } => HistoryFault::InvalidEnvelope {
+                position: cursor,
+                source: EnvelopeDecodeError::from(source),
+            }
+            .into(),
+            source => CommittedReadError::Storage(source),
+        })?
+        .ok_or(HistoryFault::MissingEnvelope(cursor))?;
+
+        transaction
+            .commit()
+            .await
+            .map_err(CommittedReadError::Storage)?;
+        Ok(SerializedEvent::new(
+            aggregate_id,
+            reference.sequence.get(),
+            aggregate_type,
+            event_type,
+            event_version,
+            payload,
+            metadata,
+        ))
+    }
+
     /// Read a bounded page of committed event references.
     pub async fn read_committed(
         &self,
@@ -116,6 +186,30 @@ impl PostgresEventRepository {
     }
 }
 
+impl CommittedEventReader for PostgresEventRepository {
+    type Error = sqlx::Error;
+
+    async fn committed_head(&self) -> Result<CommittedHead, CommittedReadError<Self::Error>> {
+        Self::committed_head(self).await
+    }
+
+    async fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>> {
+        Self::read_committed(self, after, through, limit).await
+    }
+
+    async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<SerializedEvent, CommittedReadError<Self::Error>> {
+        Self::load_committed(self, reference).await
+    }
+}
+
 async fn validate_endpoints(
     connection: &mut PgConnection,
     generation: &str,
@@ -204,8 +298,8 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use event_sorcery::{
-        CommittedHead, CommittedPosition, CommittedReadError, FeedGeneration, HistoryFault, JobId,
-        JobSeed,
+        CommittedEventReader, CommittedHead, CommittedPosition, CommittedReadError, FeedGeneration,
+        HistoryFault, JobId, JobSeed,
     };
 
     use crate::{MIGRATOR, PostgresEventRepository};
@@ -334,6 +428,27 @@ mod tests {
         assert_eq!(reference.position, cursor);
         assert_eq!(reference.stream.aggregate_id, first.to_string());
         assert_eq!(reference.sequence, NonZeroUsize::MIN);
+        let loaded = CommittedEventReader::load_committed(&repository, reference)
+            .await
+            .unwrap();
+        assert_eq!(loaded.aggregate_id, first.to_string());
+        assert_eq!(loaded.aggregate_type, reference.stream.aggregate_type);
+        assert_eq!(loaded.sequence, 1);
+        assert_eq!(loaded.payload["Enqueued"]["kind"], json!("fixture"));
+
+        let mut changed = reference.clone();
+        changed.stream.aggregate_id = second.to_string();
+        let error = repository.load_committed(&changed).await.unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::ReferenceMismatch(position)) if position == cursor)
+        );
+        changed.position = CommittedPosition::from_storage(
+            "c5800eb4-795a-41ce-96bc-8fa5489c7a98".parse().unwrap(),
+            9,
+        )
+        .unwrap();
+        let error = repository.load_committed(&changed).await.unwrap_err();
+        assert!(matches!(error, CommittedReadError::ForeignGeneration));
         let second_page = repository
             .read_committed(Some(cursor), through, limit)
             .await
@@ -351,10 +466,32 @@ mod tests {
             first_page
         );
 
+        // Model storage damage outside the supported write paths.
+        sqlx::query(
+            "ALTER TABLE committed_events
+             DROP CONSTRAINT committed_events_aggregate_type_aggregate_id_sequence_fkey",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM events WHERE aggregate_id = $1")
+            .bind(first.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = repository.load_committed(&first_page[0]).await.unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::MissingEnvelope(position)) if position == cursor)
+        );
+
         sqlx::query("DELETE FROM committed_events WHERE position = 9")
             .execute(&pool)
             .await
             .unwrap();
+        let error = repository.load_committed(&first_page[0]).await.unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::MissingReference(position)) if position == cursor)
+        );
         let error = repository
             .read_committed(Some(cursor), through, limit)
             .await
