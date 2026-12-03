@@ -1266,6 +1266,14 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn snapshot_mid_batch_reloads_every_committed_event(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(repository, 2);
         let context = store.load_aggregate("stream").await.unwrap();
@@ -1276,6 +1284,13 @@ mod tests {
             })
             .collect();
         store.commit(events, context, HashMap::new()).await.unwrap();
+        let references: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT sequence, position, predecessor FROM committed_events ORDER BY position",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(references, [(1, 1, None), (2, 2, Some(1)), (3, 3, Some(2))]);
         let repository = PostgresEventRepository { pool };
         let persisted = repository
             .get_events::<RecordedValues>("stream")
