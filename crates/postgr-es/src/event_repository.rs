@@ -12,6 +12,8 @@ use event_sorcery::{
     validate_expected_version,
 };
 
+use crate::UnknownCommitOutcome;
+
 /// Pool-backed PostgreSQL repository for the CQRS persistence contract.
 ///
 /// Use it through [`cqrs_es::persist::PersistedEventStore`]. For native entity
@@ -352,7 +354,7 @@ impl PostgresEventRepository {
 
         match transaction.commit().await {
             Ok(()) => Ok(()),
-            Err(error) => Err(write_context.persistence_error(error)),
+            Err(error) => Err(write_context.persistence_error(UnknownCommitOutcome::classify(error)?)),
         }
     }
 }
@@ -3084,6 +3086,44 @@ mod tests {
         assert_eq!(
             updated.aggregate,
             json!({"values": ["first", "second", "third", "fourth"]})
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn repository_preserves_unknown_commit_outcome(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE SQLSTATE '40003';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_commit
+            AFTER INSERT ON events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repository = PostgresEventRepository { pool };
+        let store = PersistedEventStore::<_, RecordedValues>::new_event_store(repository);
+        let framework = CqrsFramework::new(store, vec![], None);
+        let error = framework
+            .execute("stream", "value".into())
+            .await
+            .unwrap_err();
+        let AggregateError::UnexpectedError(source) = error else {
+            panic!("expected an unknown outcome, got {error:?}");
+        };
+        let outcome = source
+            .downcast_ref::<crate::UnknownCommitOutcome>()
+            .unwrap();
+        assert_eq!(
+            outcome.0.as_database_error().unwrap().code().as_deref(),
+            Some("40003")
         );
     }
 
