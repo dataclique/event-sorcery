@@ -1,12 +1,15 @@
 //! Shared replay and publication for deterministic projections.
 
-use std::num::NonZeroUsize;
+use serde_json::Value;
+use std::future::Future;
+use std::num::{NonZeroU64, NonZeroUsize};
 use thiserror::Error;
+use ulid::Ulid;
 
 use crate::dependency_decoder::DecodeDependencies;
 use crate::{
-    CommittedEventReader, CommittedEventRef, CommittedPosition, CommittedReadError,
-    DependencyDecodeError, DependencyDecoder, HistoryFault, Projection,
+    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
+    DependencyDecodeError, DependencyDecoder, FeedGeneration, HistoryFault, Projection,
 };
 
 #[derive(Debug, Error)]
@@ -35,6 +38,152 @@ enum ReplayError<ReaderError, FoldError> {
         #[source]
         source: FoldError,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegistrationToken(Ulid);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WriteVersion(NonZeroU64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowFence {
+    Absent,
+    At(WriteVersion),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Candidate {
+    generation: FeedGeneration,
+    checkpoint: Option<CommittedPosition>,
+    payload: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PublishedRow {
+    version: WriteVersion,
+    state: Candidate,
+}
+
+// Bound to one registered instance. Reads validate the registration before the
+// row; publication checks the token and row fence atomically before writing.
+trait CatchUpStorage: Sync {
+    type Error: std::error::Error + Send + Sync;
+
+    fn load(
+        &self,
+        token: RegistrationToken,
+    ) -> impl Future<Output = Result<Option<PublishedRow>, Self::Error>> + Send;
+
+    fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> impl Future<Output = Result<WriteVersion, Self::Error>> + Send;
+}
+
+#[derive(Debug, Error)]
+enum CatchUpError<ReaderError, StorageError, FoldError> {
+    #[error("cannot load projection state")]
+    Load(#[source] StorageError),
+    #[error("cannot capture committed head")]
+    Head(#[source] CommittedReadError<ReaderError>),
+    #[error("published checkpoint is incompatible with the captured feed")]
+    IncompatibleCheckpoint,
+    #[error("cannot decode projection payload")]
+    DecodePayload(#[source] serde_json::Error),
+    #[error("cannot encode projection payload")]
+    EncodePayload(#[source] serde_json::Error),
+    #[error("projection page replay failed")]
+    Replay(#[from] ReplayError<ReaderError, FoldError>),
+    #[error("cannot publish projection state")]
+    Publish(#[source] StorageError),
+}
+
+async fn catch_up<Reader, Store, Model>(
+    reader: &Reader,
+    storage: &Store,
+    token: RegistrationToken,
+    model: &Model,
+    decoder: &DependencyDecoder<Model::Dependencies>,
+    limit: NonZeroUsize,
+) -> Result<PublishedRow, CatchUpError<Reader::Error, Store::Error, Model::Error>>
+where
+    Reader: CommittedEventReader + Sync,
+    Store: CatchUpStorage,
+    Model: Projection,
+    Model::Dependencies: DecodeDependencies,
+{
+    let mut row = storage.load(token).await.map_err(CatchUpError::Load)?;
+    let head = reader.committed_head().await.map_err(CatchUpError::Head)?;
+    let (generation, through) = match head {
+        CommittedHead::Empty { generation } => (generation, None),
+        CommittedHead::At(position) => {
+            let (generation, _) = position
+                .into_storage()
+                .map_err(|_| CatchUpError::IncompatibleCheckpoint)?;
+            (FeedGeneration::from_storage(generation), Some(position))
+        }
+    };
+    let mut checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
+    if row
+        .as_ref()
+        .is_some_and(|row| row.state.generation != generation)
+    {
+        return Err(CatchUpError::IncompatibleCheckpoint);
+    }
+    if let Some(saved) = checkpoint {
+        let through = through.ok_or(CatchUpError::IncompatibleCheckpoint)?;
+        let (saved_generation, saved_position) = saved
+            .into_storage()
+            .map_err(|_| CatchUpError::IncompatibleCheckpoint)?;
+        let (head_generation, head_position) = through
+            .into_storage()
+            .map_err(|_| CatchUpError::IncompatibleCheckpoint)?;
+        if saved_generation != head_generation || saved_position > head_position {
+            return Err(CatchUpError::IncompatibleCheckpoint);
+        }
+    }
+    let mut payload = row
+        .as_ref()
+        .map_or_else(
+            || Ok(Model::Payload::default()),
+            |row| serde_json::from_value(row.state.payload.clone()),
+        )
+        .map_err(CatchUpError::DecodePayload)?;
+
+    loop {
+        if let Some(through) = through {
+            let page =
+                replay_page(reader, model, decoder, checkpoint, through, limit, payload).await?;
+            let Some(page) = page else {
+                return row.ok_or(CatchUpError::IncompatibleCheckpoint);
+            };
+            checkpoint = Some(page.checkpoint);
+            payload = page.payload;
+        } else if let Some(row) = row {
+            return Ok(row);
+        }
+
+        let state = Candidate {
+            generation,
+            checkpoint,
+            payload: serde_json::to_value(&payload).map_err(CatchUpError::EncodePayload)?,
+        };
+        let fence = row
+            .as_ref()
+            .map_or(RowFence::Absent, |row| RowFence::At(row.version));
+        let version = storage
+            .publish(token, fence, state.clone())
+            .await
+            .map_err(CatchUpError::Publish)?;
+        let published = PublishedRow { version, state };
+        if checkpoint == through {
+            return Ok(published);
+        }
+        row = Some(published);
+    }
 }
 
 #[derive(Debug)]

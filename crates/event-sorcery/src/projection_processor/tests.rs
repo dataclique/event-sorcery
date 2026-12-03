@@ -3,9 +3,14 @@
 use cqrs_es::persist::SerializedEvent;
 use serde_json::json;
 use std::future::{Future, ready};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Mutex;
+use ulid::Ulid;
 
-use super::{ReplayError, fold_page, replay_page};
+use super::{
+    Candidate, CatchUpStorage, PublishedRow, RegistrationToken, ReplayError, RowFence,
+    WriteVersion, catch_up, fold_page, replay_page,
+};
 use crate::{
     CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
     DependencyDecoder, Dependent, HistoryFault, Never, Nil, Projection, StreamIdentity,
@@ -82,6 +87,135 @@ impl CommittedEventReader for IrrelevantPage {
             json!({}),
         )))
     }
+}
+
+struct MemoryRow {
+    token: RegistrationToken,
+    row: Mutex<Option<PublishedRow>>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum MemoryError {
+    #[error("stale registration")]
+    Stale,
+    #[error("changed row fence")]
+    Conflict,
+}
+
+impl CatchUpStorage for MemoryRow {
+    type Error = MemoryError;
+
+    fn load(
+        &self,
+        token: RegistrationToken,
+    ) -> impl Future<Output = Result<Option<PublishedRow>, MemoryError>> + Send {
+        ready(if token == self.token {
+            Ok(self.row.lock().unwrap().clone())
+        } else {
+            Err(MemoryError::Stale)
+        })
+    }
+
+    fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> impl Future<Output = Result<WriteVersion, MemoryError>> + Send {
+        ready((|| {
+            if token != self.token {
+                return Err(MemoryError::Stale);
+            }
+            let mut row = self.row.lock().unwrap();
+            let expected = row
+                .as_ref()
+                .map_or(RowFence::Absent, |row| RowFence::At(row.version));
+            if fence != expected {
+                return Err(MemoryError::Conflict);
+            }
+            let version = row
+                .as_ref()
+                .map_or(NonZeroU64::MIN, |row| row.version.0.checked_add(1).unwrap());
+            let version = WriteVersion(version);
+            *row = Some(PublishedRow {
+                version,
+                state: candidate,
+            });
+            drop(row);
+            Ok(version)
+        })())
+    }
+}
+
+#[tokio::test]
+async fn catch_up_publishes_irrelevant_page_once_and_resumes_without_rewriting() {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let position = CommittedPosition::from_storage(generation, 9).unwrap();
+    let reader = IrrelevantPage(CommittedEventRef {
+        position,
+        stream: StreamIdentity::new("Undeclared", "example"),
+        sequence: NonZeroUsize::MIN,
+    });
+    let token = RegistrationToken(Ulid::new());
+    let store = MemoryRow {
+        token,
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::MIN),
+        state: Candidate {
+            generation: crate::FeedGeneration::from_storage(generation),
+            checkpoint: Some(position),
+            payload: json!(null),
+        },
+    };
+
+    let first = catch_up(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert_eq!(first.unwrap(), expected);
+    assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
+    // An operation that read absence before the first publication cannot overwrite it.
+    assert_eq!(
+        store
+            .publish(token, RowFence::Absent, expected.state.clone())
+            .await,
+        Err(MemoryError::Conflict)
+    );
+    let resumed = catch_up(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert_eq!(resumed.unwrap(), expected);
+
+    let stale = RegistrationToken(Ulid::new());
+    let error = catch_up(
+        &reader,
+        &store,
+        stale,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        super::CatchUpError::Load(MemoryError::Stale)
+    ));
+    assert_eq!(store.load(token).await.unwrap(), Some(expected));
 }
 
 struct NoDependencies;
