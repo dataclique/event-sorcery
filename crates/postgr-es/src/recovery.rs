@@ -16,8 +16,8 @@ use event_sorcery::{
     validate_expected_version, validate_snapshot_history,
 };
 
-use crate::PostgresEventRepository;
 use crate::projection_recovery::snapshot_histories;
+use crate::{PostgresEventRepository, UnknownCommitOutcome};
 
 pub(crate) struct PostgresRecovery<Entity: EventSourced> {
     transaction: Transaction<'static, Postgres>,
@@ -102,7 +102,11 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             };
             register_schema::<Entity, _>(repository).await?;
         }
-        self.transaction.commit().await?;
+        if let Err(error) = self.transaction.commit().await {
+            let rejection =
+                UnknownCommitOutcome::classify(error).map_err(PersistenceError::from)?;
+            return Err(ReconcileError::Sqlx(rejection));
+        }
         Ok(())
     }
 }
@@ -357,6 +361,43 @@ mod tests {
                 json!({"VersionUpdated": {"name": "NativeNote", "version": 1}}),
                 json!({"VersionUpdated": {"name": "NativeNote", "version": 2}}),
             ]
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn startup_preserves_unknown_commit_outcome(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION reject_registry_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE SQLSTATE '40003';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_registry_commit
+            AFTER INSERT ON events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.aggregate_type = 'SchemaRegistry')
+            EXECUTE FUNCTION reject_registry_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (recovery, _) = PostgresRecovery::<Note<1>>::begin(&pool).await.unwrap();
+        let error = recovery.finish().await.unwrap_err();
+        let event_sorcery::ReconcileError::Persistence(
+            cqrs_es::persist::PersistenceError::UnknownError(source),
+        ) = error
+        else {
+            panic!("expected an unknown outcome, got {error:?}");
+        };
+        let outcome = source
+            .downcast_ref::<crate::UnknownCommitOutcome>()
+            .unwrap();
+        assert_eq!(
+            outcome.0.as_database_error().unwrap().code().as_deref(),
+            Some("40003")
         );
     }
 
