@@ -12,69 +12,105 @@ use crate::{
     DependencyDecodeError, DependencyDecoder, FeedGeneration, HistoryFault, Projection,
 };
 
+/// Failure while reading, decoding, or applying committed events.
 #[derive(Debug, Error)]
-enum ReplayError<ReaderError, FoldError> {
+pub enum ReplayError<ReaderError, FoldError> {
+    /// A committed page could not be read.
     #[error("cannot read committed page through {through:?}")]
     Page {
+        /// Inclusive boundary captured for this operation.
         through: CommittedPosition,
+        /// Reader or history failure.
         #[source]
         source: CommittedReadError<ReaderError>,
     },
+    /// An event envelope could not be loaded.
     #[error("cannot load committed envelope at {position:?}")]
     Envelope {
+        /// Position of the missing or unreadable envelope.
         position: CommittedPosition,
+        /// Reader or history failure.
         #[source]
         source: CommittedReadError<ReaderError>,
     },
+    /// A declared dependency event did not decode.
     #[error("cannot decode projection input at {position:?}")]
     Decode {
+        /// Position of the undecodable event.
         position: CommittedPosition,
+        /// Dependency decoder failure.
         #[source]
         source: DependencyDecodeError,
     },
+    /// The projection rejected a decoded event.
     #[error("cannot fold projection input at {position:?}")]
     Fold {
+        /// Position of the rejected event.
         position: CommittedPosition,
+        /// Model-specific fold failure.
         #[source]
         source: FoldError,
     },
 }
 
+/// Non-reusable token identifying one active registration revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RegistrationToken(Ulid);
+pub struct RegistrationToken(
+    /// Token persisted by the adapter's instance registry.
+    pub Ulid,
+);
 
+/// Optimistic version of a published row, not a feed position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WriteVersion(NonZeroU64);
+pub struct WriteVersion(
+    /// Positive persisted version, starting at one.
+    pub NonZeroU64,
+);
 
+/// Compare-and-set condition for the projection row within an active registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowFence {
+pub enum RowFence {
+    /// Insert only if no row exists.
     Absent,
+    /// Update only if the durable row still has this version.
     At(WriteVersion),
 }
 
+/// Payload and checkpoint that must become durable together.
 #[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    generation: FeedGeneration,
-    checkpoint: Option<CommittedPosition>,
-    payload: Value,
+pub struct Candidate {
+    /// Identity of the feed, including when the checkpoint is genesis.
+    pub generation: FeedGeneration,
+    /// Last validated position, including irrelevant events; `None` means genesis.
+    pub checkpoint: Option<CommittedPosition>,
+    /// JSON state after consuming the checkpoint.
+    pub payload: Value,
 }
 
+/// Durable state of the registered projection instance.
 #[derive(Clone, Debug, PartialEq)]
-struct PublishedRow {
-    version: WriteVersion,
-    state: Candidate,
+pub struct PublishedRow {
+    /// Version to fence the next publication.
+    pub version: WriteVersion,
+    /// State and checkpoint published together at this version.
+    pub state: Candidate,
 }
 
-// Bound to one registered instance. Reads validate the registration before the
-// row; publication checks the token and row fence atomically before writing.
-trait CatchUpStorage: Sync {
+/// Storage bound to one registered instance.
+///
+/// Reads validate the registration before the row. Publication checks the token,
+/// row fence, feed generation and checkpoint non-regression atomically before writing.
+pub trait CatchUpStorage: Sync {
+    /// Adapter-specific registration, storage, or publication failure.
     type Error: std::error::Error + Send + Sync;
 
+    /// Read the active registration and its row consistently; `None` means no row.
     fn load(
         &self,
         token: RegistrationToken,
     ) -> impl Future<Output = Result<Option<PublishedRow>, Self::Error>> + Send;
 
+    /// Publish one complete page, returning its committed write version.
     fn publish(
         &self,
         token: RegistrationToken,
@@ -83,8 +119,9 @@ trait CatchUpStorage: Sync {
     ) -> impl Future<Output = Result<WriteVersion, Self::Error>> + Send;
 }
 
+/// Failure of an adapter's bounded catch-up operation.
 #[derive(Debug, Error)]
-enum CatchUpError<ReaderError, StorageError, FoldError> {
+pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     #[error("cannot load projection state")]
     Load(#[source] StorageError),
     #[error("cannot capture committed head")]
@@ -101,7 +138,11 @@ enum CatchUpError<ReaderError, StorageError, FoldError> {
     Publish(#[source] StorageError),
 }
 
-async fn catch_up<Reader, Store, Model>(
+/// Resume a registered instance through one captured feed boundary.
+///
+/// Each complete page is published separately; a failure stops the operation without
+/// retrying an unconfirmed publication. Invoke again to reread durable state.
+pub async fn catch_up<Reader, Store, Model>(
     reader: &Reader,
     storage: &Store,
     token: RegistrationToken,
@@ -163,6 +204,7 @@ where
     }
 }
 
+#[cfg(test)]
 async fn rebuild<Reader, Store, Model>(
     reader: &Reader,
     storage: &Store,
