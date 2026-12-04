@@ -1,45 +1,198 @@
-//! PostgreSQL compare-and-insert for a registered projection's first checkpoint.
+//! Load and catch up a registered projection using PostgreSQL checkpoints.
+
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use thiserror::Error;
 
-use event_sorcery::{CommittedPosition, FeedGeneration, HistoryFault};
+use event_sorcery::projection_processor::{
+    self, Candidate, CatchUpError, CatchUpStorage, DecodeDependencies, PublishedRow,
+    RegistrationToken, RowFence, WriteVersion,
+};
+use event_sorcery::{
+    CommittedEventReader, CommittedPosition, DependencyDecoder, FeedGeneration, HistoryFault,
+    Projection,
+};
 
+/// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
+pub struct PostgresProjectionAdapter<Reader, Model: Projection> {
+    store: CheckpointStore,
+    token: RegistrationToken,
+    reader: Reader,
+    model: Model,
+    decoder: DependencyDecoder<Model::Dependencies>,
+    limit: NonZeroUsize,
+}
+
+impl<Reader, Model> PostgresProjectionAdapter<Reader, Model>
+where
+    Reader: CommittedEventReader + Sync,
+    Model: Projection,
+    Model::Dependencies: DecodeDependencies,
+{
+    /// Bind the caller's existing registration, reader, and projection definition.
+    ///
+    /// The caller must supply the definition resolved for `token` and a reader for the
+    /// same event store as `pool`. A stale or retired registration cannot be used.
+    pub async fn bind(
+        pool: PgPool,
+        projection_id: &str,
+        token: RegistrationToken,
+        reader: Reader,
+        model: Model,
+        decoder: DependencyDecoder<Model::Dependencies>,
+        limit: NonZeroUsize,
+    ) -> Result<Self, PublishError> {
+        let store = CheckpointStore {
+            pool,
+            projection_id: projection_id.to_owned(),
+        };
+        store.load(token).await?;
+        Ok(Self {
+            store,
+            token,
+            reader,
+            model,
+            decoder,
+            limit,
+        })
+    }
+
+    /// Read the published state without capturing a feed boundary.
+    pub async fn load(&self) -> Result<Option<PublishedRow>, PublishError> {
+        self.store.load(self.token).await
+    }
+
+    /// Catch up through the committed feed boundary captured by the processor.
+    pub async fn catch_up(
+        &self,
+    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>> {
+        projection_processor::catch_up(
+            &self.reader,
+            &self.store,
+            self.token,
+            &self.model,
+            &self.decoder,
+            self.limit,
+        )
+        .await
+    }
+}
+
+struct CheckpointStore {
+    pool: PgPool,
+    projection_id: String,
+}
+
+impl CatchUpStorage for CheckpointStore {
+    type Error = PublishError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, PublishError> {
+        load_checkpoint(&self.pool, &self.projection_id, &token.0.to_string())
+            .await?
+            .map(|row| {
+                Ok(PublishedRow {
+                    version: write_version(row.version)?,
+                    state: Candidate {
+                        generation: row.generation,
+                        checkpoint: row.position,
+                        payload: row.payload,
+                    },
+                })
+            })
+            .transpose()
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, PublishError> {
+        let token = token.0.to_string();
+        let candidate = FirstCheckpoint {
+            generation: candidate.generation,
+            position: candidate.checkpoint,
+            payload: candidate.payload,
+        };
+        let version = match fence {
+            RowFence::Absent => {
+                publish_first(&self.pool, &self.projection_id, &token, &candidate).await?
+            }
+            RowFence::At(WriteVersion(observed)) => {
+                let observed =
+                    i64::try_from(observed.get()).map_err(|_| PublishError::IncompatibleRow)?;
+                advance_checkpoint(
+                    &self.pool,
+                    &self.projection_id,
+                    &token,
+                    observed,
+                    &candidate,
+                )
+                .await?
+            }
+        };
+        write_version(version)
+    }
+}
+
+fn write_version(version: i64) -> Result<WriteVersion, PublishError> {
+    u64::try_from(version)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .map(WriteVersion)
+        .ok_or(PublishError::IncompatibleRow)
+}
 struct FirstCheckpoint {
     generation: FeedGeneration,
     position: Option<CommittedPosition>,
     payload: Value,
 }
 
+/// PostgreSQL registration, checkpoint validation, or publication failure.
 #[derive(Debug, Error)]
-enum PublishError {
+pub enum PublishError {
+    /// The observed row is no longer current.
     #[error("projection row fence changed")]
     Conflict,
+    /// No registration exists for this instance.
     #[error("projection registration does not exist")]
     Missing,
+    /// The instance was retired and cannot publish again.
     #[error("projection registration is retired")]
     Retired,
+    /// The supplied token does not identify the active registration.
     #[error("projection registration token changed")]
     Stale,
+    /// The registration does not name a supported table or schema version.
     #[error("invalid projection table name or schema version in registration")]
     InvalidRegistration,
+    /// The candidate has a different generation from its cursor or the saved row.
     #[error("checkpoint belongs to a different feed generation")]
     ForeignCheckpoint,
+    /// The cursor cannot be represented in persisted storage.
     #[error("checkpoint cannot be persisted")]
     Position(#[from] HistoryFault),
+    /// The row's version or definition is incompatible with the registration.
     #[error("published checkpoint has incompatible metadata")]
     IncompatibleRow,
+    /// The candidate precedes the saved position in the same feed.
     #[error("checkpoint would move backwards")]
     RegressedCheckpoint,
+    /// No larger signed storage version can be allocated.
     #[error("projection write version is exhausted")]
     VersionExhausted,
+    /// Generation encoding or decoding failed.
     #[error("cannot encode or decode the feed generation")]
     Generation(#[from] serde_json::Error),
-    #[error("first publication affected {0} rows instead of one")]
+    /// A publication affected more than one row.
+    #[error("projection publication affected {0} rows instead of one")]
     UnexpectedRowCount(u64),
-    #[error("cannot write projection checkpoint")]
+    /// PostgreSQL rejected a read or write before commit.
+    #[error("cannot access projection checkpoint")]
     Storage(#[from] sqlx::Error),
+    /// Commit acknowledgement was not confirmed; start over from a durable read.
     #[error("could not confirm projection checkpoint commit; reread durable state before retry")]
     UnknownCommit(#[source] sqlx::Error),
 }
@@ -321,6 +474,92 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    struct EmptyFeed(FeedGeneration);
+
+    impl event_sorcery::CommittedEventReader for EmptyFeed {
+        type Error = event_sorcery::Never;
+
+        fn committed_head(
+            &self,
+        ) -> impl Future<
+            Output = Result<
+                event_sorcery::CommittedHead,
+                event_sorcery::CommittedReadError<Self::Error>,
+            >,
+        > {
+            std::future::ready(Ok(event_sorcery::CommittedHead::Empty {
+                generation: self.0,
+            }))
+        }
+
+        fn read_committed(
+            &self,
+            _: Option<CommittedPosition>,
+            _: CommittedPosition,
+            _: std::num::NonZeroUsize,
+        ) -> impl Future<
+            Output = Result<
+                Vec<event_sorcery::CommittedEventRef>,
+                event_sorcery::CommittedReadError<Self::Error>,
+            >,
+        > {
+            std::future::ready(Err(event_sorcery::CommittedReadError::InvalidRange))
+        }
+
+        fn load_committed(
+            &self,
+            _: &event_sorcery::CommittedEventRef,
+        ) -> impl Future<
+            Output = Result<
+                cqrs_es::persist::SerializedEvent,
+                event_sorcery::CommittedReadError<Self::Error>,
+            >,
+        > {
+            std::future::ready(Err(event_sorcery::CommittedReadError::InvalidRange))
+        }
+    }
+
+    struct Totals;
+
+    impl event_sorcery::Dependent for Totals {
+        type Dependencies = event_sorcery::Nil;
+    }
+
+    impl event_sorcery::Projection for Totals {
+        type Payload = u64;
+        type Error = event_sorcery::Never;
+
+        fn apply(&self, _payload: &u64, event: event_sorcery::Never) -> Result<u64, Self::Error> {
+            match event {}
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn bound_adapter_publishes_and_reloads_the_empty_feed_default(pool: PgPool) {
+        provision(&pool).await;
+        let generation =
+            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
+        let adapter = super::PostgresProjectionAdapter::bind(
+            pool,
+            ID,
+            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
+            EmptyFeed(generation),
+            Totals,
+            event_sorcery::DependencyDecoder::new(vec![]).unwrap(),
+            std::num::NonZeroUsize::MIN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter.load().await.unwrap(), None);
+        let row = adapter.catch_up().await.unwrap();
+        assert_eq!(row.version.0.get(), 1);
+        assert_eq!(row.state.generation, generation);
+        assert_eq!(row.state.checkpoint, None);
+        assert_eq!(row.state.payload, json!(0));
+        assert_eq!(adapter.load().await.unwrap(), Some(row.clone()));
+        assert_eq!(adapter.catch_up().await.unwrap(), row);
     }
 
     #[sqlx::test(migrations = false)]

@@ -1,5 +1,7 @@
 //! PostgreSQL repositories, migrations and native persistence adapters.
 
+pub mod projection_checkpoint;
+
 mod backend;
 mod event_repository;
 mod projection_recovery;
