@@ -651,7 +651,7 @@ mod tests {
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 1;
         const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::CompactAfterSnapshot;
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
 
         fn originate(event: &ValueEvent) -> Option<Self> {
             let ValueEvent::Recorded { value } = event;

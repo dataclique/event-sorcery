@@ -40,7 +40,7 @@ IDs.
 
 ## CQRS dependency for external backends
 
-The 0.6.0 workspace pins a `cqrs-es` fork for explicit snapshot checkpoints and
+The workspace pins a `cqrs-es` fork for explicit snapshot checkpoints and
 transaction-bound PostgreSQL operations. Cargo treats registry and Git packages
 as different identities even when both have version `0.5.0`. Mixing them gives
 different `PersistedEventRepository` traits and `SerializedEvent` types at the
@@ -121,7 +121,7 @@ impl EventSourced for MyEntity {
     type Materialized = Table;  // Table for projected, Nil for non-projected
     type Jobs = Nil;            // or jobs![SendEmail, ChargeCard]
 
-    const PROJECTION: Table = Table("my_entity_view");
+    const MATERIALIZED_VIEW: Table = Table("my_entity_view");
     const SCHEMA_VERSION: u64 = 1;
     const SNAPSHOT_SIZE: usize = 10;
     const AGGREGATE_TYPE: &'static str = "MyEntity";
@@ -162,36 +162,36 @@ sections below.
 
 ## Key Types
 
-| Type                            | Purpose                                      |
-| ------------------------------- | -------------------------------------------- |
-| `EventSourced`                  | Core trait -- implement on domain types      |
-| `Store<Entity, Backend>`        | Type-safe command dispatch                   |
-| `StoreBuilder<Entity, Backend>` | Wires reactors/projections, builds Store     |
-| `Projection<Entity, Backend>`   | Read-side materialized view                  |
-| `Reactor<Entity>`               | Event side-effect handler                    |
-| `SendError<Entity>`             | Error from `Store::send()`                   |
-| `LifecycleError<E>`             | Errors from event application                |
-| `Never`                         | Error type for infallible entities           |
-| `DomainEvent`                   | Trait for event serialization (from cqrs-es) |
-| `Table`                         | Newtype for projection table name            |
-| `Nil`                           | Empty type-level list (no projection / jobs) |
-| `Effect<Entity>`                | Handler result: events, or one job dispatch  |
-| `fx(value)`                     | Wraps events/job/dispatch/error into result  |
-| `uneventful()`                  | No-op outcome: accept command, no events     |
-| `Job`                           | Entity-kicked job (submit/reconcile)         |
-| `StandaloneJob`                 | Origin-less worker job (perform)             |
-| `DispatchedJob<J>`              | Entity-embedded state of a kicked-off job    |
-| `DispatchEvent<J>`              | Dispatch lifecycle facts on the entity       |
-| `DispatchOutcome<J>`            | Sealed verdict delivered by the framework    |
-| `JobDispatch<Entity>`           | Opaque kick-off returned in an `Effect`      |
-| `Settled<Output>`               | Sealed success payload (output + attempts)   |
-| `SettledFailure<E>`             | Sealed failure payload (reason + attempts)   |
-| `DispatchRefused`               | Guard refusal (in-flight, mismatch)          |
-| `Reconciliation<T>`             | reconcile verdict: settled / not / unknown   |
-| `OriginPort<J>`                 | Delivery port for verdicts (impl by `Store`) |
-| `JobInput<J>`                   | Worker input: deps + origin delivery port    |
-| `jobs!`                         | Macro building the type-level `Job` list     |
-| `JobRuntime`                    | Wires the worker-side durable-jobs runtime   |
+| Type                                | Purpose                                      |
+| ----------------------------------- | -------------------------------------------- |
+| `EventSourced`                      | Core trait -- implement on domain types      |
+| `Store<Entity, Backend>`            | Type-safe command dispatch                   |
+| `StoreBuilder<Entity, Backend>`     | Wires reactors/projections, builds Store     |
+| `MaterializedView<Entity, Backend>` | Read-side materialized view                  |
+| `Reactor<Entity>`                   | Event side-effect handler                    |
+| `SendError<Entity>`                 | Error from `Store::send()`                   |
+| `LifecycleError<E>`                 | Errors from event application                |
+| `Never`                             | Error type for infallible entities           |
+| `DomainEvent`                       | Trait for event serialization (from cqrs-es) |
+| `Table`                             | Newtype for projection table name            |
+| `Nil`                               | Empty type-level list (no projection / jobs) |
+| `Effect<Entity>`                    | Handler result: events, or one job dispatch  |
+| `fx(value)`                         | Wraps events/job/dispatch/error into result  |
+| `uneventful()`                      | No-op outcome: accept command, no events     |
+| `Job`                               | Entity-kicked job (submit/reconcile)         |
+| `StandaloneJob`                     | Origin-less worker job (perform)             |
+| `DispatchedJob<J>`                  | Entity-embedded state of a kicked-off job    |
+| `DispatchEvent<J>`                  | Dispatch lifecycle facts on the entity       |
+| `DispatchOutcome<J>`                | Sealed verdict delivered by the framework    |
+| `JobDispatch<Entity>`               | Opaque kick-off returned in an `Effect`      |
+| `Settled<Output>`                   | Sealed success payload (output + attempts)   |
+| `SettledFailure<E>`                 | Sealed failure payload (reason + attempts)   |
+| `DispatchRefused`                   | Guard refusal (in-flight, mismatch)          |
+| `Reconciliation<T>`                 | reconcile verdict: settled / not / unknown   |
+| `OriginPort<J>`                     | Delivery port for verdicts (impl by `Store`) |
+| `JobInput<J>`                       | Worker input: deps + origin delivery port    |
+| `jobs!`                             | Macro building the type-level `Job` list     |
+| `JobRuntime`                        | Wires the worker-side durable-jobs runtime   |
 
 ## Sending Commands
 
@@ -210,11 +210,11 @@ store.send(&symbol, PositionCommand::AcknowledgeFill { /* ... */ }).await?;
 
 ## Reading State via Projections
 
-Production code reads entity state through `Projection`, never by loading
+Production code reads entity state through `MaterializedView`, never by loading
 aggregates directly:
 
 ```rust
-// Projection is returned by StoreBuilder::build() for Table entities
+// StoreBuilder::build() returns a MaterializedView for Table entities
 let (store, projection) = StoreBuilder::<Position, _>::with_backend(backend)
     .build()
     .await?;
@@ -224,7 +224,7 @@ let position: Option<Position> = projection.load(&symbol).await?;
 ```
 
 Projections are materialized views stored in SQLite tables (named by
-`PROJECTION` constant). `StoreBuilder::build()` automatically creates and wires
+`MATERIALIZED_VIEW` constant). `StoreBuilder::build()` automatically creates and wires
 projections for entities with `type Materialized = Table`.
 
 ### Filtered Queries with Columns
@@ -251,7 +251,7 @@ based on the entity's `Materialized` type. It uses type-level linked lists
 (`Cons`/`Nil`) to ensure all required processors are wired at compile time.
 
 For **projected entities** (`type Materialized = Table`), `build()` returns
-`(Arc<Store>, Arc<Projection>)`:
+`(Arc<Store>, Arc<MaterializedView>)`:
 
 ```rust
 let (store, projection) = StoreBuilder::<Position, _>::with_backend(backend)
@@ -325,9 +325,9 @@ Wire reactors via `Unwired` + `StoreBuilder::wire()`.
 ### Retrying on transient SQLite busy errors
 
 `ReactorBridge::dispatch` logs and swallows any `react()` error -- it does not
-retry. `Projection` gets its own retry-with-backoff for free (see
-`Projection::react`), covering both optimistic-lock conflicts and transient
-SQLite busy errors, but a bespoke `Reactor` does not: under SQLite WAL
+retry. `MaterializedView` gets its own retry-with-backoff for free (see
+`MaterializedView::react`), covering both optimistic-lock conflicts and
+transient SQLite busy errors, but a bespoke `Reactor` does not: under SQLite WAL
 contention, a `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` failure is swallowed without
 retry and the write outcome is unknown -- an atomic `react()` lost its update,
 while one that committed earlier non-transactional work is left partially
@@ -595,7 +595,8 @@ let entity: Option<Position> = load_aggregate::<Position>(pool, &symbol)
 ```
 
 Gated behind `#[cfg(test)]` / `feature = "test-support"`. Bypasses the CQRS
-framework (no reactors dispatched). Production code reads through `Projection`.
+framework (no reactors dispatched). Production code reads through
+`MaterializedView`.
 
 ## Event Upcasters
 

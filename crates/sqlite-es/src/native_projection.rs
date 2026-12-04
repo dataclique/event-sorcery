@@ -3,12 +3,13 @@ use cqrs_es::Aggregate;
 use sqlx::{Sqlite, SqlitePool};
 
 use event_sorcery::{
-    Column, EventSourced, NativeProjectionBackend, ProjectionError, ProjectionRecoveryMode, Table,
+    Column, EventSourced, MaterializedViewError, MaterializedViewRecoveryMode,
+    NativeMaterializedViewBackend, Table,
 };
 
 use crate::{SqliteProjectionFilterError, SqliteViewBackend, SqliteViewRepository};
 
-impl NativeProjectionBackend for SqliteViewBackend {
+impl NativeMaterializedViewBackend for SqliteViewBackend {
     type Source = SqlitePool;
     type Database = Sqlite;
 
@@ -45,7 +46,7 @@ impl NativeProjectionBackend for SqliteViewBackend {
         Table(table): Table,
         column: Column,
         value: &Value,
-    ) -> Result<Vec<(String, String)>, ProjectionError<Entity>>
+    ) -> Result<Vec<(String, String)>, MaterializedViewError<Entity>>
     where
         Entity: EventSourced,
         for<'query> &'query Value: sqlx::Encode<'query, Sqlite>,
@@ -58,30 +59,30 @@ impl NativeProjectionBackend for SqliteViewBackend {
                 use SqliteProjectionFilterError::{ColumnNotFound, Sql, StaleColumn};
 
                 match error {
-                    ColumnNotFound => ProjectionError::ColumnNotFound {
+                    ColumnNotFound => MaterializedViewError::ColumnNotFound {
                         column,
                         table: table.to_string(),
                     },
-                    StaleColumn { row_count } => ProjectionError::StaleColumn {
+                    StaleColumn { row_count } => MaterializedViewError::StaleColumn {
                         column,
                         table: table.to_string(),
                         row_count,
                     },
-                    Sql(source) => ProjectionError::Sqlx(source),
+                    Sql(source) => MaterializedViewError::Sqlx(source),
                 }
             })
     }
 
     async fn recover<Entity>(
         source: &SqlitePool,
-        mode: &ProjectionRecoveryMode,
-    ) -> Result<(), ProjectionError<Entity>>
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<(), MaterializedViewError<Entity>>
     where
         Entity: EventSourced<Materialized = Table>,
     {
-        crate::recover_projection(source, mode.clone(), |mut storage, mode| {
+        crate::recover_materialized_view(source, mode.clone(), |mut storage, mode| {
             Box::pin(async move {
-                event_sorcery::recover_projection::<Entity>(&mut storage, &mode).await
+                event_sorcery::recover_materialized_view::<Entity>(&mut storage, &mode).await
             })
         })
         .await

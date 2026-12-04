@@ -2,18 +2,18 @@
 use cqrs_es::persist::PersistenceError;
 
 use event_sorcery::{
-    EventSourced, Nil, ProjectedStoreBackend, Projection, ProjectionError, ReconcileError,
-    SchemaReconciliation, Table, UnmaterializedStoreBackend,
+    EventSourced, MaterializedStoreBackend, MaterializedView, MaterializedViewError, Nil,
+    ReconcileError, SchemaReconciliation, Table, UnmaterializedStoreBackend,
 };
 
 use crate::{Reconciler, SqliteBackend, SqliteViewBackend};
 
-impl ProjectedStoreBackend for SqliteBackend {
+impl MaterializedStoreBackend for SqliteBackend {
     type ViewBackend = SqliteViewBackend;
 
-    async fn reconcile_projected<Entity>(
+    async fn reconcile_materialized<Entity>(
         &self,
-    ) -> Result<Projection<Entity, SqliteViewBackend>, ReconcileError>
+    ) -> Result<MaterializedView<Entity, SqliteViewBackend>, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
@@ -21,7 +21,7 @@ impl ProjectedStoreBackend for SqliteBackend {
         let reconciler = Reconciler::new(pool.clone());
         let reconciliation = reconciler.reconcile::<Entity>().await?;
 
-        let projection = Projection::with_backend(pool);
+        let projection = MaterializedView::with_backend(pool);
 
         // A schema version change can leave stored view payloads in an
         // incompatible format. `catch_up` only revisits views that are behind
@@ -39,8 +39,8 @@ impl ProjectedStoreBackend for SqliteBackend {
             SchemaReconciliation::Unchanged => projection.catch_up().await,
         };
         recovery.map_err(|error| match error {
-            ProjectionError::Sqlx(sqlx_error) => ReconcileError::from(sqlx_error),
-            ProjectionError::Persistence(persistence_error) => {
+            MaterializedViewError::Sqlx(sqlx_error) => ReconcileError::from(sqlx_error),
+            MaterializedViewError::Persistence(persistence_error) => {
                 ReconcileError::from(persistence_error)
             }
             other => ReconcileError::Persistence(PersistenceError::UnknownError(Box::new(other))),

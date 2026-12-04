@@ -19,19 +19,19 @@ without changing the example's domain code.
 
 ## What it covers
 
-| Capability                                            | Where                                        |
-| ----------------------------------------------------- | -------------------------------------------- |
-| `impl EventSourced` (all four methods)                | `support_ticket.rs`                          |
-| Typed `Id` with `Display` + `FromStr`                 | `TicketId`                                   |
-| Domain error with `thiserror`                         | `SupportTicketError`                         |
-| `type Materialized = Table` + `PROJECTION = Table`    | trait consts                                 |
-| Typed durable jobs: `type Jobs = jobs![…]`            | `NotifyClosed`, the `Close` handler          |
-| `impl Job` + a supervised worker via the macro        | `NotifyClosed`, `build_supervised_worker!`   |
-| View-table SQL with a generated column                | `migrations/*_support_ticket_view.sql`       |
-| `StoreBuilder::build()` returning a tuple             | `main.rs`                                    |
-| `Projection::load`, `load_all`, `filter`, `rebuild_*` | `main.rs`                                    |
-| `Column` constant pattern                             | `const STATUS: Column = …`                   |
-| `replay`, `TestHarness`, `TestStore`                  | `#[cfg(test)] mod tests` in `support_ticket` |
+| Capability                                                  | Where                                        |
+| ----------------------------------------------------------- | -------------------------------------------- |
+| `impl EventSourced` (all four methods)                      | `support_ticket.rs`                          |
+| Typed `Id` with `Display` + `FromStr`                       | `TicketId`                                   |
+| Domain error with `thiserror`                               | `SupportTicketError`                         |
+| `type Materialized = Table` + `MATERIALIZED_VIEW = Table`          | trait consts                                 |
+| Typed durable jobs: `type Jobs = jobs![…]`                  | `NotifyClosed`, the `Close` handler          |
+| `impl Job` + a supervised worker via the macro              | `NotifyClosed`, `build_supervised_worker!`   |
+| View-table SQL with a generated column                      | `migrations/*_support_ticket_view.sql`       |
+| `StoreBuilder::build()` returning a tuple                   | `main.rs`                                    |
+| `MaterializedView::load`, `load_all`, `filter`, `rebuild_*` | `main.rs`                                    |
+| `Column` constant pattern                                   | `const STATUS: Column = …`                   |
+| `replay`, `TestHarness`, `TestStore`                        | `#[cfg(test)] mod tests` in `support_ticket` |
 
 ## Why these choices
 
@@ -43,9 +43,9 @@ the canonical case.
 **Generated column on `$.Live.status`.** The library wraps each entity in a
 `Lifecycle::Live(...)` enum before serializing, so struct fields land at
 `$.Live.<field>` in the JSON payload. That path is stable enough to feed a
-SQLite generated column, which lets `Projection::filter` push the predicate into
-SQL. Enum-typed entities have variant-dependent paths and are unsuitable for
-generated columns; prefer `load_all` + filter-in-Rust there.
+SQLite generated column, which lets `MaterializedView::filter` push the
+predicate into SQL. Enum-typed entities have variant-dependent paths and are
+unsuitable for generated columns; prefer `load_all` + filter-in-Rust there.
 
 **Migrations live inside the example crate.** The canonical event-sorcery schema
 (events + snapshots + the `job_queue_projection` view table) and the view-table

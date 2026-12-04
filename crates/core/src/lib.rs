@@ -9,8 +9,8 @@ pub use job_backend::EventBackend;
 pub use job_claim::{ClaimDecision, ClaimOutcome, ClaimRead, JOB_AGGREGATE_TYPE, LeaseRenewal};
 
 pub use projection_recovery::{
-    ProjectionCheckpoint, ProjectionRecoveryMode, ProjectionRecoveryStorage, ProjectionReplayRow,
-    SnapshotHistory,
+    MaterializedViewCheckpoint, MaterializedViewRecoveryMode, MaterializedViewRecoveryStorage,
+    MaterializedViewReplayRow, SnapshotHistory,
 };
 pub use view_backend::{ViewBackend, ViewUpdateError};
 

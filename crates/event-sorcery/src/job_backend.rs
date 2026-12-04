@@ -1,7 +1,7 @@
 //! Worker-side durable-job execution: a generic [`apalis_core::Backend`].
 //!
 //! [`JobRuntime`] turns one [`EventBackend`] into the whole durable-jobs
-//! capability -- the job [`Store`] (cqrs/es) and the `job_queue_projection` [`Projection`],
+//! capability -- the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`],
 //! auto-wired by [`StoreBuilder`](crate::StoreBuilder). [`EventStoreBackend`] polls that projection
 //! for runnable jobs, claims each via [`EventBackend::claim`], runs it through an
 //! apalis worker, and durably records the outcome as a [`JobCommand`] fenced on
@@ -48,15 +48,16 @@ use crate::job::{
     pending_seed_payload, plan_claim,
 };
 use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
-use crate::projection::Projection;
+use crate::projection::MaterializedView;
 use crate::view_backend::ViewBackend;
 use crate::{
-    LifecycleError, ProjectedStoreBackend, ProjectionError, ReconcileError, SendError, Store,
+    LifecycleError, MaterializedStoreBackend, MaterializedViewError, ReconcileError, SendError,
+    Store,
 };
 
 /// The durable-jobs runtime over one [`EventBackend`].
 ///
-/// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`Projection`], built
+/// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`], built
 /// once per process. Cheap to clone (the store and projection are `Arc`); one
 /// runtime is shared by every job type's worker.
 pub struct JobRuntime<Backend: EventBackend> {
@@ -65,7 +66,7 @@ pub struct JobRuntime<Backend: EventBackend> {
     queue: Arc<dyn JobQueueIndex>,
 }
 
-impl<Backend: EventBackend + ProjectedStoreBackend> JobRuntime<Backend> {
+impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
     /// Opens the job store and recovers its queue projection on an already-migrated backend.
     /// The caller owns migrations.
     pub async fn build(backend: Backend) -> Result<Self, ReconcileError> {
@@ -164,9 +165,9 @@ pub enum JobRuntimeError<BackendError> {
     /// The backend claim or renewal transaction failed.
     #[error("job backend operation failed")]
     Backend(#[source] BackendError),
-    /// The rebuildable queue projection could not be queried.
-    #[error("job queue projection failed: {0}")]
-    Projection(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The rebuildable queue materialized view could not be queried.
+    #[error("job queue materialized view failed: {0}")]
+    MaterializedView(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// cqrs-es could not load or persist the job aggregate.
     #[error("job aggregate operation failed: {0}")]
     Aggregate(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -200,16 +201,16 @@ trait JobQueueIndex: Send + Sync {
         predicate: &'query Predicate,
         order: Option<&'query Order>,
         limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, ProjectionError<JobState>>>;
+    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>>;
 }
 
-impl<Backend: ViewBackend> JobQueueIndex for Projection<JobState, Backend> {
+impl<Backend: ViewBackend> JobQueueIndex for MaterializedView<JobState, Backend> {
     fn find<'query>(
         &'query self,
         predicate: &'query Predicate,
         order: Option<&'query Order>,
         limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, ProjectionError<JobState>>> {
+    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>> {
         Box::pin(Self::find(self, predicate, order, limit))
     }
 }
@@ -268,7 +269,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 i64::from(limit),
             )
             .await
-            .map_err(|error| JobRuntimeError::Projection(Box::new(error)))
+            .map_err(|error| JobRuntimeError::MaterializedView(Box::new(error)))
     }
 
     /// Claims one existing queue candidate through the canonical claim planner.

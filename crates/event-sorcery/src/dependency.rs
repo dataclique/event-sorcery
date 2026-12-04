@@ -270,7 +270,7 @@ pub trait HasEntity<Entity: EventSourced>: EntityList {
 /// Blanket impl for single-element dependency lists.
 ///
 /// Covers reactors with exactly one entity dependency (e.g.,
-/// [`Projection`](crate::Projection)) without requiring
+/// [`MaterializedView`](crate::MaterializedView)) without requiring
 /// [`register_entities!`](crate::register_entities). Multi-element lists get their impls
 /// from the macro instead.
 impl<Entity: EventSourced> HasEntity<Entity> for Cons<Entity, Nil> {
@@ -422,7 +422,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Alpha";
@@ -481,7 +481,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Beta";
