@@ -375,6 +375,50 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn advancing_an_exhausted_version_preserves_the_saved_page(pool: PgPool) {
+        provision(&pool).await;
+        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let generation = FeedGeneration::from_storage(uuid);
+        let original_position = CommittedPosition::from_storage(uuid, 2).unwrap();
+        let initial = FirstCheckpoint {
+            generation,
+            position: Some(original_position),
+            payload: json!({"total": 3}),
+        };
+        publish_first(&pool, ID, TOKEN, &initial).await.unwrap();
+        // Seed the last representable version without replaying earlier writes.
+        sqlx::query(
+            "UPDATE public.totals_projection SET write_version = $2 WHERE projection_id = $1",
+        )
+        .bind(ID)
+        .bind(i64::MAX)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let observed = load_checkpoint(&pool, ID, TOKEN).await.unwrap().unwrap();
+        assert_eq!(observed.version, i64::MAX);
+
+        let next = FirstCheckpoint {
+            generation,
+            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            payload: json!({"total": 8}),
+        };
+        let error = advance_checkpoint(&pool, ID, TOKEN, observed.version, &next)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PublishError::VersionExhausted));
+        assert_eq!(
+            load_checkpoint(&pool, ID, TOKEN).await.unwrap(),
+            Some(SavedCheckpoint {
+                version: i64::MAX,
+                generation,
+                position: Some(original_position),
+                payload: json!({"total": 3}),
+            }),
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn competing_page_writes_cannot_both_consume_the_same_version(pool: PgPool) {
         provision(&pool).await;
         let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
