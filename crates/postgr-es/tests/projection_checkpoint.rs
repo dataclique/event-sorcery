@@ -1,7 +1,7 @@
 //! PostgreSQL compare-and-insert for a registered projection's first checkpoint.
 
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use thiserror::Error;
 
 use event_sorcery::{CommittedPosition, FeedGeneration, HistoryFault};
@@ -14,7 +14,7 @@ struct FirstCheckpoint {
 
 #[derive(Debug, Error)]
 enum PublishError {
-    #[error("projection already has a published row")]
+    #[error("projection row fence changed")]
     Conflict,
     #[error("projection registration does not exist")]
     Missing,
@@ -28,7 +28,13 @@ enum PublishError {
     ForeignCheckpoint,
     #[error("checkpoint cannot be persisted")]
     Position(#[from] HistoryFault),
-    #[error("cannot encode the feed generation")]
+    #[error("published checkpoint has incompatible metadata")]
+    IncompatibleRow,
+    #[error("checkpoint would move backwards")]
+    RegressedCheckpoint,
+    #[error("projection write version is exhausted")]
+    VersionExhausted,
+    #[error("cannot encode or decode the feed generation")]
     Generation(#[from] serde_json::Error),
     #[error("first publication affected {0} rows instead of one")]
     UnexpectedRowCount(u64),
@@ -45,28 +51,9 @@ async fn publish_first(
     candidate: &FirstCheckpoint,
 ) -> Result<i64, PublishError> {
     let mut transaction = pool.begin().await?;
-    let binding: Registration = sqlx::query_as(
-        "SELECT token, retired, table_schema, table_name, schema_version, configuration_revision
-         FROM public.projection_registry WHERE projection_id = $1 FOR SHARE",
-    )
-    .bind(projection_id)
-    .fetch_optional(&mut *transaction)
-    .await?
-    .ok_or(PublishError::Missing)?;
+    let binding = lock_registration(&mut transaction, projection_id).await?;
     let table = binding.qualified_table(token)?;
-    let position = candidate
-        .position
-        .map(CommittedPosition::into_storage)
-        .transpose()?;
-    let position = match position {
-        None => None,
-        Some((generation, position))
-            if FeedGeneration::from_storage(generation) == candidate.generation =>
-        {
-            Some(position)
-        }
-        Some(_) => return Err(PublishError::ForeignCheckpoint),
-    };
+    let position = storage_position(candidate)?;
     let generation = serde_json::to_value(candidate.generation)?;
 
     let statement = format!(
@@ -135,6 +122,157 @@ impl Registration {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct SavedCheckpoint {
+    version: i64,
+    generation: FeedGeneration,
+    position: Option<CommittedPosition>,
+    payload: Value,
+}
+
+async fn load_checkpoint(
+    pool: &PgPool,
+    projection_id: &str,
+    token: &str,
+) -> Result<Option<SavedCheckpoint>, PublishError> {
+    let mut transaction = pool.begin().await?;
+    let binding = lock_registration(&mut transaction, projection_id).await?;
+    let table = binding.qualified_table(token)?;
+    let row = read_row(&mut transaction, projection_id, &table, &binding).await?;
+    transaction.commit().await?;
+    Ok(row)
+}
+
+async fn advance_checkpoint(
+    pool: &PgPool,
+    projection_id: &str,
+    token: &str,
+    observed_version: i64,
+    candidate: &FirstCheckpoint,
+) -> Result<i64, PublishError> {
+    let mut transaction = pool.begin().await?;
+    let binding = lock_registration(&mut transaction, projection_id).await?;
+    let table = binding.qualified_table(token)?;
+    let row = read_row(&mut transaction, projection_id, &table, &binding)
+        .await?
+        .filter(|row| row.version == observed_version)
+        .ok_or(PublishError::Conflict)?;
+    if row.generation != candidate.generation {
+        return Err(PublishError::ForeignCheckpoint);
+    }
+    let position = storage_position(candidate)?;
+    let previous = row
+        .position
+        .map(CommittedPosition::into_storage)
+        .transpose()?;
+    if previous.map(|(_, position)| position) > position {
+        return Err(PublishError::RegressedCheckpoint);
+    }
+    let version = observed_version
+        .checked_add(1)
+        .ok_or(PublishError::VersionExhausted)?;
+
+    let statement = format!(
+        "UPDATE {table} SET write_version = $3, checkpoint_position = $4, payload = $5
+         WHERE projection_id = $1 AND write_version = $2",
+    );
+    let written = sqlx::query(AssertSqlSafe(statement))
+        .bind(projection_id)
+        .bind(observed_version)
+        .bind(version)
+        .bind(position)
+        .bind(&candidate.payload)
+        .execute(&mut *transaction)
+        .await?;
+    match written.rows_affected() {
+        0 => return Err(PublishError::Conflict),
+        1 => (),
+        count => return Err(PublishError::UnexpectedRowCount(count)),
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(PublishError::UnknownCommit)?;
+    Ok(version)
+}
+
+async fn lock_registration(
+    connection: &mut PgConnection,
+    projection_id: &str,
+) -> Result<Registration, PublishError> {
+    sqlx::query_as(
+        "SELECT token, retired, table_schema, table_name, schema_version, configuration_revision
+         FROM public.projection_registry WHERE projection_id = $1 FOR SHARE",
+    )
+    .bind(projection_id)
+    .fetch_optional(connection)
+    .await?
+    .ok_or(PublishError::Missing)
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredRow {
+    schema_version: i64,
+    configuration_revision: String,
+    write_version: i64,
+    generation: Value,
+    checkpoint_position: Option<i64>,
+    payload: Value,
+}
+
+async fn read_row(
+    connection: &mut PgConnection,
+    projection_id: &str,
+    table: &str,
+    binding: &Registration,
+) -> Result<Option<SavedCheckpoint>, PublishError> {
+    let statement = format!(
+        "SELECT schema_version, configuration_revision, write_version,
+                to_jsonb(feed_generation) AS generation, checkpoint_position, payload
+         FROM {table} WHERE projection_id = $1",
+    );
+    let row: Option<StoredRow> = sqlx::query_as(AssertSqlSafe(statement))
+        .bind(projection_id)
+        .fetch_optional(connection)
+        .await?;
+    row.map(|row| {
+        if row.schema_version != binding.schema_version
+            || row.configuration_revision != binding.configuration_revision
+            || row.write_version <= 0
+        {
+            return Err(PublishError::IncompatibleRow);
+        }
+        let uuid = serde_json::from_value(row.generation)?;
+        let position = row
+            .checkpoint_position
+            .map(|position| CommittedPosition::from_storage(uuid, position))
+            .transpose()?;
+        Ok(SavedCheckpoint {
+            version: row.write_version,
+            generation: FeedGeneration::from_storage(uuid),
+            position,
+            payload: row.payload,
+        })
+    })
+    .transpose()
+}
+
+fn storage_position(candidate: &FirstCheckpoint) -> Result<Option<i64>, PublishError> {
+    match candidate
+        .position
+        .map(CommittedPosition::into_storage)
+        .transpose()?
+    {
+        None => Ok(None),
+        Some((generation, position))
+            if FeedGeneration::from_storage(generation) == candidate.generation =>
+        {
+            Ok(Some(position))
+        }
+        Some(_) => Err(PublishError::ForeignCheckpoint),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -142,13 +280,15 @@ mod tests {
 
     use event_sorcery::{CommittedPosition, FeedGeneration};
 
-    use super::{FirstCheckpoint, PublishError, publish_first};
+    use super::{
+        FirstCheckpoint, PublishError, SavedCheckpoint, advance_checkpoint, load_checkpoint,
+        publish_first,
+    };
 
     const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const TOKEN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
-    #[sqlx::test(migrations = false)]
-    async fn competing_first_writes_preserve_the_winners_complete_checkpoint(pool: PgPool) {
+    async fn provision(pool: &PgPool) {
         sqlx::raw_sql(
             "CREATE TABLE public.projection_registry (
                 projection_id TEXT PRIMARY KEY,
@@ -169,7 +309,7 @@ mod tests {
                 payload JSONB NOT NULL
             );",
         )
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
         sqlx::query(
@@ -178,10 +318,65 @@ mod tests {
         )
         .bind(ID)
         .bind(TOKEN)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
+    }
 
+    #[sqlx::test(migrations = false)]
+    async fn reload_advances_checkpoint_and_rejects_stale_writers(pool: PgPool) {
+        provision(&pool).await;
+        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let first = FirstCheckpoint {
+            generation: FeedGeneration::from_storage(uuid),
+            position: Some(CommittedPosition::from_storage(uuid, 2).unwrap()),
+            payload: json!({"total": 3}),
+        };
+        let next = FirstCheckpoint {
+            generation: first.generation,
+            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            payload: json!({"total": 8}),
+        };
+        assert_eq!(load_checkpoint(&pool, ID, TOKEN).await.unwrap(), None);
+        publish_first(&pool, ID, TOKEN, &first).await.unwrap();
+        let observed = load_checkpoint(&pool, ID, TOKEN).await.unwrap().unwrap();
+        assert_eq!(
+            observed,
+            SavedCheckpoint {
+                version: 1,
+                generation: first.generation,
+                position: first.position,
+                payload: json!({"total": 3})
+            }
+        );
+        assert_eq!(
+            advance_checkpoint(&pool, ID, TOKEN, observed.version, &next)
+                .await
+                .unwrap(),
+            2
+        );
+        let error = advance_checkpoint(&pool, ID, TOKEN, observed.version, &first)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PublishError::Conflict));
+        let regression = advance_checkpoint(&pool, ID, TOKEN, 2, &first)
+            .await
+            .unwrap_err();
+        assert!(matches!(regression, PublishError::RegressedCheckpoint));
+        assert_eq!(
+            load_checkpoint(&pool, ID, TOKEN).await.unwrap(),
+            Some(SavedCheckpoint {
+                version: 2,
+                generation: next.generation,
+                position: next.position,
+                payload: json!({"total": 8})
+            })
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn competing_first_writes_preserve_the_winners_complete_checkpoint(pool: PgPool) {
+        provision(&pool).await;
         let generation_id = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
         let generation = generation_id.parse().unwrap();
         let first = FirstCheckpoint {
