@@ -124,7 +124,7 @@ where
 {
     /// Constructs a native projection without applying migrations or recording schema.
     pub fn with_backend(source: Backend::Source) -> Self {
-        let table = Entity::PROJECTION;
+        let table = Entity::MATERIALIZED_VIEW;
         Self {
             repo: Arc::new(Backend::repository::<Lifecycle<Entity>, Lifecycle<Entity>>(
                 source, table,
@@ -162,7 +162,7 @@ where
     /// Replays missing events through a captured per-stream checkpoint.
     pub async fn catch_up(&self) -> Result<(), MaterializedViewError<Entity>> {
         let (source, _) = self.native_backing()?;
-        Backend::recover::<Entity>(source, &crate::ProjectionRecoveryMode::CatchUp).await
+        Backend::recover::<Entity>(source, &crate::MaterializedViewRecoveryMode::CatchUp).await
     }
 
     /// Rebuilds one materialized row from retained history.
@@ -172,7 +172,7 @@ where
         let (source, _) = self.native_backing()?;
         Backend::recover::<Entity>(
             source,
-            &crate::ProjectionRecoveryMode::RebuildOne {
+            &crate::MaterializedViewRecoveryMode::RebuildOne {
                 aggregate_id: id.to_string(),
             },
         )
@@ -184,7 +184,7 @@ where
     /// Refuses the entire rebuild if any snapshot's covered history is unproven.
     pub async fn rebuild_all(&self) -> Result<(), MaterializedViewError<Entity>> {
         let (source, _) = self.native_backing()?;
-        Backend::recover::<Entity>(source, &crate::ProjectionRecoveryMode::RebuildAll).await
+        Backend::recover::<Entity>(source, &crate::MaterializedViewRecoveryMode::RebuildAll).await
     }
 
     fn native_backing(&self) -> Result<(&Backend::Source, Table), MaterializedViewError<Entity>> {
@@ -360,7 +360,7 @@ where
                 )
                 .await;
             if let Some(DeliveryGap { covered, sequence }) = gap {
-                let mode = crate::ProjectionRecoveryMode::CatchUpOne {
+                let mode = crate::MaterializedViewRecoveryMode::CatchUpOne {
                     aggregate_id: aggregate_id.to_owned(),
                 };
                 let source = Backend::source(&self.projection.repo);
@@ -571,7 +571,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "TestEntity";
@@ -1125,14 +1125,14 @@ mod tests {
 
         fn recover<Entity>(
             recoveries: &Self::Source,
-            mode: &crate::ProjectionRecoveryMode,
+            mode: &crate::MaterializedViewRecoveryMode,
         ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
         where
             Entity: EventSourced<Materialized = Table>,
         {
             poll_fn(move |_| {
                 assert!(
-                    matches!(mode, crate::ProjectionRecoveryMode::CatchUpOne { aggregate_id } if aggregate_id == "id-1")
+                    matches!(mode, crate::MaterializedViewRecoveryMode::CatchUpOne { aggregate_id } if aggregate_id == "id-1")
                 );
                 recoveries.fetch_add(1, Ordering::SeqCst);
                 // A storage failure leaves the gap unresolved, so processing another
@@ -1414,7 +1414,7 @@ mod tests {
         type Materialized = Table;
         type Jobs = Nil;
 
-        const PROJECTION: Table = Table("counter_view");
+        const MATERIALIZED_VIEW: Table = Table("counter_view");
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Counter";

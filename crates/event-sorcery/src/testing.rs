@@ -59,9 +59,9 @@ pub enum RecoveredJobQueryError {
     /// Native startup could not recover or register the queue projection.
     #[error(transparent)]
     Reconcile(#[from] crate::ReconcileError),
-    /// Reading the recovered projection failed; the source retains the original error.
+    /// Reading the recovered materialized view failed; the source retains the original error.
     #[error("reading the recovered job queue failed: {0}")]
-    Projection(#[source] Box<dyn std::error::Error + Send + Sync>),
+    MaterializedView(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The recovered job state could not be serialized for an assertion.
     #[error(transparent)]
     Serialize(#[from] serde_json::Error),
@@ -69,18 +69,18 @@ pub enum RecoveredJobQueryError {
 
 impl From<crate::MaterializedViewError<crate::job::JobState>> for RecoveredJobQueryError {
     fn from(source: crate::MaterializedViewError<crate::job::JobState>) -> Self {
-        Self::Projection(Box::new(source))
+        Self::MaterializedView(Box::new(source))
     }
 }
 
 /// Recovers the canonical job queue and reads one row through the typed projection.
 /// The serialized state is for adapter conformance assertions, not a public job model.
 pub async fn recover_job_queue_row(
-    backend: &impl crate::ProjectedStoreBackend,
+    backend: &impl crate::MaterializedStoreBackend,
     job_id: &crate::JobId,
 ) -> Result<Option<serde_json::Value>, RecoveredJobQueryError> {
     let projection = backend
-        .reconcile_projected::<crate::job::JobState>()
+        .reconcile_materialized::<crate::job::JobState>()
         .await?;
     let state = projection.load(job_id).await?;
 
@@ -89,11 +89,11 @@ pub async fn recover_job_queue_row(
 
 /// Finds job IDs through the canonical queue's indexed projection after recovery.
 pub async fn find_recovered_jobs(
-    backend: &impl crate::ProjectedStoreBackend,
+    backend: &impl crate::MaterializedStoreBackend,
     predicate: &indexed_query::Predicate,
 ) -> Result<Vec<String>, RecoveredJobQueryError> {
     let projection = backend
-        .reconcile_projected::<crate::job::JobState>()
+        .reconcile_materialized::<crate::job::JobState>()
         .await?;
     Ok(projection.find(predicate, None, 10).await?)
 }
@@ -553,7 +553,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Counter";

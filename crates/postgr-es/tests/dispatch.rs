@@ -90,7 +90,7 @@ impl EventSourced for Request {
     type Materialized = Nil;
     type Jobs = jobs![SubmitRequest];
 
-    const PROJECTION: Nil = Nil;
+    const MATERIALIZED_VIEW: Nil = Nil;
     const SCHEMA_VERSION: u64 = 1;
     const SNAPSHOT_SIZE: usize = 10;
     const AGGREGATE_TYPE: &'static str = "Request";

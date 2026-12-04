@@ -51,7 +51,8 @@ use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
 use crate::projection::MaterializedView;
 use crate::view_backend::ViewBackend;
 use crate::{
-    LifecycleError, MaterializedViewError, ProjectedStoreBackend, ReconcileError, SendError, Store,
+    LifecycleError, MaterializedStoreBackend, MaterializedViewError, ReconcileError, SendError,
+    Store,
 };
 
 /// The durable-jobs runtime over one [`EventBackend`].
@@ -65,7 +66,7 @@ pub struct JobRuntime<Backend: EventBackend> {
     queue: Arc<dyn JobQueueIndex>,
 }
 
-impl<Backend: EventBackend + ProjectedStoreBackend> JobRuntime<Backend> {
+impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
     /// Opens the job store and recovers its queue projection on an already-migrated backend.
     /// The caller owns migrations.
     pub async fn build(backend: Backend) -> Result<Self, ReconcileError> {
@@ -164,9 +165,9 @@ pub enum JobRuntimeError<BackendError> {
     /// The backend claim or renewal transaction failed.
     #[error("job backend operation failed")]
     Backend(#[source] BackendError),
-    /// The rebuildable queue projection could not be queried.
-    #[error("job queue projection failed: {0}")]
-    Projection(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The rebuildable queue materialized view could not be queried.
+    #[error("job queue materialized view failed: {0}")]
+    MaterializedView(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// cqrs-es could not load or persist the job aggregate.
     #[error("job aggregate operation failed: {0}")]
     Aggregate(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -268,7 +269,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 i64::from(limit),
             )
             .await
-            .map_err(|error| JobRuntimeError::Projection(Box::new(error)))
+            .map_err(|error| JobRuntimeError::MaterializedView(Box::new(error)))
     }
 
     /// Claims one existing queue candidate through the canonical claim planner.

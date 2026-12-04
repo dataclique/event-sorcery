@@ -7,8 +7,8 @@ use sqlx::{Arguments, AssertSqlSafe, PgPool, Postgres, QueryBuilder};
 use std::ops::ControlFlow;
 
 use event_sorcery::{
-    Column, EngineError, EventSourced, MaterializedViewError, NativeMaterializedViewBackend,
-    ProjectionRecoveryMode, Table, ViewBackend, ViewUpdateError, recover_projection,
+    Column, EngineError, EventSourced, MaterializedViewError, MaterializedViewRecoveryMode,
+    NativeMaterializedViewBackend, Table, ViewBackend, ViewUpdateError, recover_materialized_view,
 };
 use indexed_query::{IndexedView, Order, Predicate, ProjectionQueryError, Value};
 
@@ -266,17 +266,17 @@ impl NativeMaterializedViewBackend for PostgresViewBackend {
 
     async fn recover<Entity>(
         source: &PgPool,
-        mode: &ProjectionRecoveryMode,
+        mode: &MaterializedViewRecoveryMode,
     ) -> Result<(), MaterializedViewError<Entity>>
     where
         Entity: EventSourced<Materialized = Table>,
     {
         let mut transaction = source.begin().await?;
         {
-            let mut storage = crate::projection_recovery::PostgresProjectionRecovery {
+            let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
                 connection: &mut transaction,
             };
-            recover_projection::<Entity>(&mut storage, mode).await?;
+            recover_materialized_view::<Entity>(&mut storage, mode).await?;
         }
         transaction.commit().await?;
         Ok(())

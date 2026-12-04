@@ -2,16 +2,16 @@
 use cqrs_es::persist::PersistenceError;
 
 use event_sorcery::{
-    EventSourced, MaterializedView, MaterializedViewError, Nil, ProjectedStoreBackend,
+    EventSourced, MaterializedStoreBackend, MaterializedView, MaterializedViewError, Nil,
     ReconcileError, SchemaReconciliation, Table, UnmaterializedStoreBackend,
 };
 
 use crate::{Reconciler, SqliteBackend, SqliteViewBackend};
 
-impl ProjectedStoreBackend for SqliteBackend {
+impl MaterializedStoreBackend for SqliteBackend {
     type ViewBackend = SqliteViewBackend;
 
-    async fn reconcile_projected<Entity>(
+    async fn reconcile_materialized<Entity>(
         &self,
     ) -> Result<MaterializedView<Entity, SqliteViewBackend>, ReconcileError>
     where

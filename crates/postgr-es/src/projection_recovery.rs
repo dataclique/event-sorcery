@@ -4,11 +4,12 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use std::num::NonZeroU64;
 
 use event_sorcery::{
-    ProjectionRecoveryMode, ProjectionRecoveryStorage, ProjectionReplayRow, SnapshotHistory, Table,
+    MaterializedViewRecoveryMode, MaterializedViewRecoveryStorage, MaterializedViewReplayRow,
+    SnapshotHistory, Table,
 };
 use indexed_query::quote_identifier;
 
-pub(crate) struct PostgresProjectionRecovery<'connection> {
+pub(crate) struct PostgresMaterializedViewRecovery<'connection> {
     /// Connection borrowed from the transaction that also owns schema registration.
     pub(crate) connection: &'connection mut PgConnection,
 }
@@ -34,7 +35,7 @@ pub(crate) async fn snapshot_histories(
     Ok(rows.into_iter().map(SnapshotHistory::from).collect())
 }
 
-impl ProjectionRecoveryStorage for PostgresProjectionRecovery<'_> {
+impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
     async fn snapshot_histories(
         &mut self,
         aggregate_type: &str,
@@ -46,9 +47,9 @@ impl ProjectionRecoveryStorage for PostgresProjectionRecovery<'_> {
     async fn reset(
         &mut self,
         Table(table): Table,
-        mode: &ProjectionRecoveryMode,
+        mode: &MaterializedViewRecoveryMode,
     ) -> Result<(), sqlx::Error> {
-        use ProjectionRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
+        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
 
         let table = quote_identifier(table);
         sqlx::query(AssertSqlSafe(format!(
@@ -79,9 +80,9 @@ impl ProjectionRecoveryStorage for PostgresProjectionRecovery<'_> {
         &mut self,
         Table(table): Table,
         aggregate_type: &str,
-        mode: &ProjectionRecoveryMode,
-    ) -> Result<Vec<ProjectionReplayRow>, sqlx::Error> {
-        use ProjectionRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<Vec<MaterializedViewReplayRow>, sqlx::Error> {
+        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
 
         let table = quote_identifier(table);
         let selection = match mode {
@@ -118,7 +119,7 @@ impl ProjectionRecoveryStorage for PostgresProjectionRecovery<'_> {
             .fetch_all(&mut *self.connection)
             .await?
             .into_iter()
-            .map(ProjectionReplayRow::try_from)
+            .map(MaterializedViewReplayRow::try_from)
             .collect()
     }
 

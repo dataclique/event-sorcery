@@ -34,7 +34,7 @@ RetryScheduled / Dead; `JobCommand` = Succeed / RetrySchedule / Kill). The whole
 durable-jobs capability is built from one consumer-supplied **`EventBackend`** —
 a cqrs-es event repository plus `claim`, `renew`, and atomic standalone
 [`enqueue`](#8-command-born-and-standalone-enqueue). The backend also implements
-`ProjectedStoreBackend` so `JobRuntime::build(backend)` opens the job `Store`
+`MaterializedStoreBackend` so `JobRuntime::build(backend)` opens the job `Store`
 and recovers the `job_queue_projection` [`MaterializedView`]. The caller applies
 migrations first.
 

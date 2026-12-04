@@ -449,7 +449,7 @@ impl EventSourced for JobState {
     type Materialized = Table;
     type Jobs = Nil;
 
-    const PROJECTION: Table = Table("job_queue_projection");
+    const MATERIALIZED_VIEW: Table = Table("job_queue_projection");
     // 2: terminal states carry the job kind so queue rows stay
     // attributable after completion or death.
     const SCHEMA_VERSION: u64 = 2;

@@ -43,7 +43,7 @@ mod tests {
         const SCHEMA_VERSION: u64 = if ACCEPT_HISTORY { 1 } else { 2 };
         const SNAPSHOT_SIZE: usize = 2;
         const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
-        const PROJECTION: Table = Table("recovery_projection");
+        const MATERIALIZED_VIEW: Table = Table("recovery_projection");
 
         fn originate(_event: &Self::Event) -> Option<Self> {
             ACCEPT_HISTORY.then_some(Self)
@@ -160,7 +160,7 @@ mod tests {
         type Materialized = Table;
         type Jobs = Nil;
 
-        const PROJECTION: Table = Table("counter_view");
+        const MATERIALIZED_VIEW: Table = Table("counter_view");
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Counter";

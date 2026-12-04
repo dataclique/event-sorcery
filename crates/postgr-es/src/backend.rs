@@ -10,8 +10,8 @@ use sqlx::migrate::MigrateError;
 
 use event_sorcery::{
     ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, EventSourced,
-    LeaseRenewal, MaterializedView, MaterializedViewError, Nil, PersistenceBackend,
-    ProjectedStoreBackend, ProjectionRecoveryMode, ReconcileError, SchemaReconciliation, Table,
+    LeaseRenewal, MaterializedStoreBackend, MaterializedView, MaterializedViewError,
+    MaterializedViewRecoveryMode, Nil, ReconcileError, SchemaReconciliation, Table,
     UnmaterializedStoreBackend, guard_snapshot,
 };
 
@@ -101,10 +101,10 @@ impl UnmaterializedStoreBackend for PostgresBackend {
     }
 }
 
-impl ProjectedStoreBackend for PostgresBackend {
+impl MaterializedStoreBackend for PostgresBackend {
     type ViewBackend = PostgresViewBackend;
 
-    async fn reconcile_projected<Entity>(
+    async fn reconcile_materialized<Entity>(
         &self,
     ) -> Result<MaterializedView<Entity, PostgresViewBackend>, ReconcileError>
     where
@@ -123,11 +123,11 @@ impl ProjectedStoreBackend for PostgresBackend {
 
         let (mut recovery, decision) = PostgresRecovery::<Entity>::begin(&self.pool).await?;
         let mode = match decision {
-            Changed => ProjectionRecoveryMode::RebuildAll,
-            Unchanged => ProjectionRecoveryMode::CatchUp,
+            Changed => MaterializedViewRecoveryMode::RebuildAll,
+            Unchanged => MaterializedViewRecoveryMode::CatchUp,
         };
         recovery
-            .recover_projection(&mode)
+            .recover_materialized_view(&mode)
             .await
             .map_err(|error| match error {
                 MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
@@ -236,8 +236,8 @@ pub(crate) mod tests {
 
     use event_sorcery::{
         Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventSourced,
-        MaterializedView, MaterializedViewError, Never, Nil, OneOf, PersistenceBackend,
-        ProjectedStoreBackend, Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
+        MaterializedStoreBackend, MaterializedView, MaterializedViewError, Never, Nil, OneOf,
+        PersistenceBackend, Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
@@ -322,7 +322,7 @@ pub(crate) mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let NoteEvent::Written { text } = event;
@@ -365,7 +365,7 @@ pub(crate) mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const PROJECTION: Table = Table("note_projection");
+        const MATERIALIZED_VIEW: Table = Table("note_projection");
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let NoteEvent::Written { text } = event;
@@ -430,7 +430,7 @@ pub(crate) mod tests {
         let backend = PostgresBackend { pool: pool.clone() };
 
         let result = backend
-            .reconcile_projected::<ProjectedNote<1, true>>()
+            .reconcile_materialized::<ProjectedNote<1, true>>()
             .await;
 
         assert!(matches!(
@@ -1131,11 +1131,11 @@ pub(crate) mod tests {
             .unwrap();
 
         let mut recovery = control.begin().await.unwrap();
-        event_sorcery::recover_projection::<ProjectedNote<1>>(
-            &mut crate::projection_recovery::PostgresProjectionRecovery {
+        event_sorcery::recover_materialized_view::<ProjectedNote<1>>(
+            &mut crate::projection_recovery::PostgresMaterializedViewRecovery {
                 connection: &mut recovery,
             },
-            &event_sorcery::ProjectionRecoveryMode::RebuildAll,
+            &event_sorcery::MaterializedViewRecoveryMode::RebuildAll,
         )
         .await
         .unwrap();
