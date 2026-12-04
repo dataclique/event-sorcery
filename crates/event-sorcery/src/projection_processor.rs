@@ -117,34 +117,11 @@ where
 {
     let mut row = storage.load(token).await.map_err(CatchUpError::Load)?;
     let head = reader.committed_head().await.map_err(CatchUpError::Head)?;
-    let (generation, through) = match head {
-        CommittedHead::Empty { generation } => (generation, None),
-        CommittedHead::At(position) => {
-            let (generation, _) = position
-                .into_storage()
-                .map_err(|_| CatchUpError::IncompatibleCheckpoint)?;
-            (FeedGeneration::from_storage(generation), Some(position))
-        }
-    };
+    let ReplayBoundary {
+        generation,
+        through,
+    } = ReplayBoundary::new(head, row.as_ref()).ok_or(CatchUpError::IncompatibleCheckpoint)?;
     let mut checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
-    if row
-        .as_ref()
-        .is_some_and(|row| row.state.generation != generation)
-    {
-        return Err(CatchUpError::IncompatibleCheckpoint);
-    }
-    if let Some(saved) = checkpoint {
-        let through = through.ok_or(CatchUpError::IncompatibleCheckpoint)?;
-        let (saved_generation, saved_position) = saved
-            .into_storage()
-            .map_err(|_| CatchUpError::IncompatibleCheckpoint)?;
-        let (head_generation, head_position) = through
-            .into_storage()
-            .map_err(|_| CatchUpError::IncompatibleCheckpoint)?;
-        if saved_generation != head_generation || saved_position > head_position {
-            return Err(CatchUpError::IncompatibleCheckpoint);
-        }
-    }
     let mut payload = row
         .as_ref()
         .map_or_else(
@@ -183,6 +160,85 @@ where
             return Ok(published);
         }
         row = Some(published);
+    }
+}
+
+async fn rebuild<Reader, Store, Model>(
+    reader: &Reader,
+    storage: &Store,
+    token: RegistrationToken,
+    model: &Model,
+    decoder: &DependencyDecoder<Model::Dependencies>,
+    limit: NonZeroUsize,
+) -> Result<PublishedRow, CatchUpError<Reader::Error, Store::Error, Model::Error>>
+where
+    Reader: CommittedEventReader + Sync,
+    Store: CatchUpStorage,
+    Model: Projection,
+    Model::Dependencies: DecodeDependencies,
+{
+    let original = storage.load(token).await.map_err(CatchUpError::Load)?;
+    let head = reader.committed_head().await.map_err(CatchUpError::Head)?;
+    let ReplayBoundary {
+        generation,
+        through,
+    } = ReplayBoundary::new(head, original.as_ref()).ok_or(CatchUpError::IncompatibleCheckpoint)?;
+    let fence = original.map_or(RowFence::Absent, |row| RowFence::At(row.version));
+
+    let mut payload = Model::Payload::default();
+    if let Some(through) = through {
+        let mut checkpoint = None;
+        while checkpoint != Some(through) {
+            let page = replay_page(reader, model, decoder, checkpoint, through, limit, payload)
+                .await?
+                .ok_or(CatchUpError::IncompatibleCheckpoint)?;
+            checkpoint = Some(page.checkpoint);
+            payload = page.payload;
+        }
+    }
+
+    let state = Candidate {
+        generation,
+        checkpoint: through,
+        payload: serde_json::to_value(&payload).map_err(CatchUpError::EncodePayload)?,
+    };
+    let version = storage
+        .publish(token, fence, state.clone())
+        .await
+        .map_err(CatchUpError::Publish)?;
+    Ok(PublishedRow { version, state })
+}
+
+struct ReplayBoundary {
+    generation: FeedGeneration,
+    through: Option<CommittedPosition>,
+}
+
+impl ReplayBoundary {
+    fn new(head: CommittedHead, row: Option<&PublishedRow>) -> Option<Self> {
+        let (generation, through) = match head {
+            CommittedHead::Empty { generation } => (generation, None),
+            CommittedHead::At(position) => {
+                let (generation, _) = position.into_storage().ok()?;
+                (FeedGeneration::from_storage(generation), Some(position))
+            }
+        };
+        if let Some(row) = row {
+            if row.state.generation != generation {
+                return None;
+            }
+            if let Some(saved) = row.state.checkpoint {
+                let (saved_generation, saved_position) = saved.into_storage().ok()?;
+                let (head_generation, head_position) = through?.into_storage().ok()?;
+                if saved_generation != head_generation || saved_position > head_position {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            generation,
+            through,
+        })
     }
 }
 
