@@ -375,6 +375,51 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn competing_page_writes_cannot_both_consume_the_same_version(pool: PgPool) {
+        provision(&pool).await;
+        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let generation = FeedGeneration::from_storage(uuid);
+        let initial = FirstCheckpoint {
+            generation,
+            position: Some(CommittedPosition::from_storage(uuid, 2).unwrap()),
+            payload: json!({"total": 3}),
+        };
+        publish_first(&pool, ID, TOKEN, &initial).await.unwrap();
+        let observed = load_checkpoint(&pool, ID, TOKEN).await.unwrap().unwrap();
+
+        let earlier_position = CommittedPosition::from_storage(uuid, 9).unwrap();
+        let later_position = CommittedPosition::from_storage(uuid, 21).unwrap();
+        let earlier = FirstCheckpoint {
+            generation,
+            position: Some(earlier_position),
+            payload: json!({"total": 8}),
+        };
+        let later = FirstCheckpoint {
+            generation,
+            position: Some(later_position),
+            payload: json!({"total": 13}),
+        };
+        let (earlier_result, later_result) = tokio::join!(
+            advance_checkpoint(&pool, ID, TOKEN, observed.version, &earlier),
+            advance_checkpoint(&pool, ID, TOKEN, observed.version, &later),
+        );
+        let (position, payload) = match (earlier_result, later_result) {
+            (Ok(2), Err(PublishError::Conflict)) => (earlier_position, json!({"total": 8})),
+            (Err(PublishError::Conflict), Ok(2)) => (later_position, json!({"total": 13})),
+            other => panic!("expected one version-2 publication and one fence conflict: {other:?}"),
+        };
+        assert_eq!(
+            load_checkpoint(&pool, ID, TOKEN).await.unwrap(),
+            Some(SavedCheckpoint {
+                version: 2,
+                generation,
+                position: Some(position),
+                payload,
+            }),
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn rejected_page_write_leaves_the_checkpoint_available_for_retry(pool: PgPool) {
         provision(&pool).await;
         sqlx::query(
