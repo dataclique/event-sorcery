@@ -6,11 +6,12 @@ use std::future::{Future, ready};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
 use ulid::Ulid;
 
 use super::{
     Candidate, CatchUpStorage, PublishedRow, RegistrationToken, ReplayError, RowFence,
-    WriteVersion, catch_up, fold_page, replay_page,
+    WriteVersion, catch_up, fold_page, rebuild, replay_page,
 };
 use crate::{
     CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
@@ -325,6 +326,150 @@ async fn catch_up_keeps_one_boundary_across_gaps_and_resumes_on_the_next_run() {
         assert_eq!(store.load(token).await.unwrap(), Some(row));
         assert_eq!(reader.head_reads.load(Ordering::Relaxed), head_reads);
     }
+}
+
+struct LaterPage<BeforeEnvelope> {
+    feed: GrowingFeed,
+    before_envelope: BeforeEnvelope,
+}
+
+impl<BeforeEnvelope, Wait> CommittedEventReader for LaterPage<BeforeEnvelope>
+where
+    BeforeEnvelope: Fn(CommittedPosition) -> Wait + Sync,
+    Wait: Future<Output = Result<(), CommittedReadError<Never>>> + Send,
+{
+    type Error = Never;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
+        self.feed.committed_head()
+    }
+
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>> {
+        self.feed.read_committed(after, through, limit)
+    }
+
+    async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<SerializedEvent, CommittedReadError<Never>> {
+        if reference == &self.feed.references[1] {
+            (self.before_envelope)(reference.position).await?;
+        }
+        self.feed.load_committed(reference).await
+    }
+}
+
+fn rebuild_fixture() -> (GrowingFeed, MemoryRow, PublishedRow) {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let feed = GrowingFeed {
+        references: [2, 9, 21].map(|position| CommittedEventRef {
+            position: CommittedPosition::from_storage(generation, position).unwrap(),
+            stream: StreamIdentity::new("Undeclared", position.to_string()),
+            sequence: NonZeroUsize::MIN,
+        }),
+        head_reads: AtomicUsize::new(0),
+    };
+    let original = PublishedRow {
+        version: WriteVersion(NonZeroU64::MIN),
+        state: Candidate {
+            generation: crate::FeedGeneration::from_storage(generation),
+            checkpoint: None,
+            payload: json!(null),
+        },
+    };
+    let store = MemoryRow {
+        token: RegistrationToken(Ulid::new()),
+        row: Mutex::new(Some(original.clone())),
+    };
+    (feed, store, original)
+}
+
+#[tokio::test]
+async fn rebuild_later_page_failure_preserves_the_published_row() {
+    let (feed, store, original) = rebuild_fixture();
+    let missing = feed.references[1].position;
+    let reader = LaterPage {
+        feed,
+        before_envelope: |position| ready(Err(HistoryFault::MissingEnvelope(position).into())),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let error = rebuild(
+        &reader,
+        &store,
+        store.token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        super::CatchUpError::Replay(ReplayError::Envelope { position, .. }) if position == missing
+    ));
+    assert_eq!(store.load(store.token).await.unwrap(), Some(original));
+}
+
+#[tokio::test]
+async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
+    let (feed, store, original) = rebuild_fixture();
+    let waiting = Notify::new();
+    let resume = Notify::new();
+    let catch_up_reader = GrowingFeed {
+        references: feed.references.clone(),
+        head_reads: AtomicUsize::new(1),
+    };
+    let newer_position = catch_up_reader.references[2].position;
+    let reader = LaterPage {
+        feed,
+        before_envelope: |_| async {
+            waiting.notify_one();
+            resume.notified().await;
+            Ok(())
+        },
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let (rebuild_result, newer) = tokio::join!(
+        rebuild(
+            &reader,
+            &store,
+            store.token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        ),
+        async {
+            waiting.notified().await;
+            assert_eq!(store.load(store.token).await.unwrap(), Some(original));
+            let newer = catch_up(
+                &catch_up_reader,
+                &store,
+                store.token,
+                &NoDependencies,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            resume.notify_one();
+            newer
+        }
+    );
+
+    assert!(matches!(
+        rebuild_result.unwrap_err(),
+        super::CatchUpError::Publish(MemoryError::Conflict)
+    ));
+    assert_eq!(newer.state.checkpoint, Some(newer_position));
+    assert_eq!(store.load(store.token).await.unwrap(), Some(newer));
 }
 
 struct EmptyFeed(crate::FeedGeneration);
