@@ -77,7 +77,7 @@ pub enum RowFence {
 }
 
 /// Payload and checkpoint that must become durable together.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     /// Identity of the feed, including when the checkpoint is genesis.
     pub generation: FeedGeneration,
@@ -88,7 +88,7 @@ pub struct Candidate {
 }
 
 /// Durable state of the registered projection instance.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedRow {
     /// Version to fence the next publication.
     pub version: WriteVersion,
