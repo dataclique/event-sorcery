@@ -6,7 +6,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use thiserror::Error;
 use ulid::Ulid;
 
-use crate::dependency_decoder::DecodeDependencies;
+pub use crate::dependency_decoder::DecodeDependencies;
 use crate::{
     CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
     DependencyDecodeError, DependencyDecoder, FeedGeneration, HistoryFault, Projection,
