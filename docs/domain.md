@@ -87,7 +87,7 @@ Split into:
 
 State derived from events, potentially from several aggregate types. A
 projection may summarize, join or reorganize those facts rather than mirror an
-aggregate. The planned native `Projection` trait is a synchronous deterministic
+aggregate. The native `Projection` trait defines a synchronous deterministic
 fold, separate from asynchronous effectful `Reactor` handling; see
 [ADR 0014](../adrs/0014-replayable-multi-aggregate-projections.md).
 

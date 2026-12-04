@@ -664,9 +664,8 @@ mod tests {
             serde_json::json!({"legacy": true}),
             serde_json::json!({}),
         );
-        assert!(
-            matches!(decoder.decode(stored).unwrap(), Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1")
-        );
+        let decoded = decoder.decode(stored).unwrap();
+        assert!(matches!(decoded, Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1"));
     }
 
     #[test]
