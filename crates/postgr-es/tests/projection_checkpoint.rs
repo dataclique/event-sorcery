@@ -375,6 +375,63 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn rejected_page_write_leaves_the_checkpoint_available_for_retry(pool: PgPool) {
+        provision(&pool).await;
+        sqlx::query(
+            "ALTER TABLE public.totals_projection ADD CONSTRAINT nonnegative_total
+             CHECK ((payload->>'total')::bigint >= 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let first = FirstCheckpoint {
+            generation: FeedGeneration::from_storage(uuid),
+            position: Some(CommittedPosition::from_storage(uuid, 2).unwrap()),
+            payload: json!({"total": 3}),
+        };
+        publish_first(&pool, ID, TOKEN, &first).await.unwrap();
+        let original = load_checkpoint(&pool, ID, TOKEN).await.unwrap().unwrap();
+        let rejected = FirstCheckpoint {
+            generation: first.generation,
+            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            payload: json!({"total": -1}),
+        };
+        let error = advance_checkpoint(&pool, ID, TOKEN, original.version, &rejected)
+            .await
+            .unwrap_err();
+        let PublishError::Storage(sqlx::Error::Database(source)) = error else {
+            panic!("expected the PostgreSQL check constraint failure, got {error:?}");
+        };
+        assert_eq!(source.constraint(), Some("nonnegative_total"));
+        assert_eq!(
+            load_checkpoint(&pool, ID, TOKEN).await.unwrap().as_ref(),
+            Some(&original)
+        );
+
+        let corrected = FirstCheckpoint {
+            payload: json!({"total": 8}),
+            ..rejected
+        };
+        assert_eq!(
+            advance_checkpoint(&pool, ID, TOKEN, original.version, &corrected)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            load_checkpoint(&pool, ID, TOKEN).await.unwrap(),
+            Some(SavedCheckpoint {
+                version: 2,
+                generation: corrected.generation,
+                position: corrected.position,
+                payload: corrected.payload,
+            }),
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn competing_first_writes_preserve_the_winners_complete_checkpoint(pool: PgPool) {
         provision(&pool).await;
         let generation_id = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
