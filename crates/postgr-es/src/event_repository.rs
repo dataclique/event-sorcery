@@ -1958,7 +1958,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn direct_job_commits_distinguish_rejection_from_lost_acknowledgement(pool: PgPool) {
+    async fn direct_job_commits_distinguish_rejection_from_disconnect(pool: PgPool) {
         provision_feed_fixture(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job = JobId::new();

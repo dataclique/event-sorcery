@@ -395,11 +395,11 @@ mod tests {
     use tokio::time::timeout;
 
     use event_sorcery::{
-        CommittedEventReader, CommittedHead, CommittedPosition, CommittedReadError, FeedGeneration,
-        HistoryFault, JobId, JobSeed,
+        CommittedEventReader, CommittedHead, CommittedPosition, CommittedReadError, EventBackend,
+        FeedGeneration, HistoryFault, JobId, JobSeed, plan_test_claim,
     };
 
-    use crate::{MIGRATOR, PostgresEventRepository};
+    use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
 
     #[sqlx::test(migrations = false)]
     async fn head_distinguishes_empty_generation_from_missing_anchor(pool: PgPool) {
@@ -1113,17 +1113,85 @@ mod tests {
         assert_eq!(event.payload["Enqueued"]["kind"], json!("replacement"));
     }
 
-    #[sqlx::test(migrations = false)]
-    async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
-        MIGRATOR.run(&pool).await.unwrap();
+    async fn provision_committed_job_feed(pool: &PgPool) {
+        MIGRATOR.run(pool).await.unwrap();
         sqlx::raw_sql(
             "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
              INSERT INTO committed_feed_anchor (generation)
                  SELECT generation FROM committed_feed_lifecycle;",
         )
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let job = JobId::new();
+        let result = without_commit_response(&pool, async |writer_pool| {
+            PostgresEventRepository { pool: writer_pool }
+                .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+                .await
+        })
+        .await;
+        assert_unknown_job_commit(result.unwrap_err());
+        assert_durable_job_write(pool, job, &[(1, "JobEnqueued")], (1, "pending", None)).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_encoded_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let job = JobId::new();
+        let seed = JobSeed::new(job, "ack-lost", json!({}), 0);
+        let result = without_commit_response(&pool, async |writer_pool| {
+            PostgresBackend { pool: writer_pool }
+                .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
+                .await
+        })
+        .await;
+        let PostgresBackendError::Persistence(error) = result.unwrap_err() else {
+            panic!("expected a persistence error from encoded enqueue");
+        };
+        assert_unknown_job_commit(error);
+        assert_durable_job_write(pool, job, &[(1, "JobEnqueued")], (1, "pending", None)).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_claim_without_acknowledgement_reports_unknown(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let job = JobId::new();
+        let job_key = job.to_string();
+        PostgresEventRepository { pool: pool.clone() }
+            .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+            .await
+            .unwrap();
+
+        let result = without_commit_response(&pool, async |writer_pool| {
+            PostgresBackend { pool: writer_pool }
+                .claim(&job_key, |read| {
+                    plan_test_claim(&job_key, read, 0, 1_000, 2)
+                })
+                .await
+        })
+        .await;
+        let Err(PostgresBackendError::Persistence(error)) = result else {
+            panic!("expected a persistence error from claim");
+        };
+        assert_unknown_job_commit(error);
+        assert_durable_job_write(
+            pool,
+            job,
+            &[(1, "JobEnqueued"), (2, "JobClaimed")],
+            (2, "claimed", Some(1_000)),
+        )
+        .await;
+    }
+
+    async fn without_commit_response<Output>(
+        pool: &PgPool,
+        write: impl AsyncFnOnce(PgPool) -> Output,
+    ) -> Output {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1148,53 +1216,74 @@ mod tests {
                 lose_commit_response(client, server).await
             }
         };
-        let job = JobId::new();
-        let write = async {
+        let client = async {
             let pool = PgPoolOptions::new()
                 .max_connections(1)
                 .connect_with(options)
                 .await
                 .unwrap();
-            PostgresEventRepository { pool }
-                .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
-                .await
+            write(pool).await
         };
         let (response, result) = timeout(
             Duration::from_secs(10),
-            Box::pin(async { tokio::join!(exchange, write) }),
+            Box::pin(async { tokio::join!(exchange, client) }),
         )
         .await
         .expect("the commit exchange must finish");
         response.expect("PostgreSQL must send successful COMMIT before the connection closes");
-        let error = result.unwrap_err();
+        result
+    }
+
+    fn assert_unknown_job_commit(error: cqrs_es::persist::PersistenceError) {
         let cqrs_es::persist::PersistenceError::UnknownError(source) = error else {
             panic!("expected an unknown commit outcome: {error:?}");
         };
         source
             .downcast_ref::<crate::UnknownCommitOutcome>()
             .unwrap();
+    }
 
+    async fn assert_durable_job_write(
+        pool: PgPool,
+        job: JobId,
+        expected_events: &[(usize, &str)],
+        expected_queue: (i64, &str, Option<i64>),
+    ) {
         let reader = PostgresEventRepository { pool };
         let CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
             panic!("the committed transaction must advance the feed");
         };
-        let page = reader
-            .read_committed(None, head, NonZeroUsize::new(2).unwrap())
-            .await
-            .unwrap();
-        let [reference] = page.as_slice() else {
-            panic!("expected one committed reference");
-        };
-        assert_eq!(reference.stream.aggregate_id, job.to_string());
-        let event = reader.load_committed(reference).await.unwrap();
-        assert_eq!(event.payload["Enqueued"]["kind"], json!("ack-lost"));
-        let queued: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM job_queue_projection WHERE view_id = $1")
-                .bind(job.to_string())
-                .fetch_one(&reader.pool)
-                .await
-                .unwrap();
-        assert_eq!(queued, 1);
+        let limit = NonZeroUsize::new(expected_events.len() + 1).unwrap();
+        let page = reader.read_committed(None, head, limit).await.unwrap();
+        let job_key = job.to_string();
+        assert_eq!(page.len(), expected_events.len());
+        assert_eq!(page.last().unwrap().position, head);
+        for (reference, &(sequence, event_type)) in page.iter().zip(expected_events) {
+            assert_eq!(reference.stream.aggregate_type, "job");
+            assert_eq!(reference.stream.aggregate_id, job_key);
+            let event = reader.load_committed(reference).await.unwrap();
+            assert_eq!(event.sequence, sequence);
+            assert_eq!(event.event_type, event_type);
+            if event_type == "JobEnqueued" {
+                assert_eq!(event.payload["Enqueued"]["kind"], json!("ack-lost"));
+            }
+        }
+        let event_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE aggregate_type = 'job' AND aggregate_id = $1",
+        )
+        .bind(&job_key)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap();
+        assert_eq!(usize::try_from(event_count).unwrap(), expected_events.len());
+        let (version, status, lease): (i64, String, Option<i64>) = sqlx::query_as(
+            "SELECT version, status, lease_until FROM job_queue_projection WHERE view_id = $1",
+        )
+        .bind(&job_key)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap();
+        assert_eq!((version, status.as_str(), lease), expected_queue);
     }
 
     async fn lose_commit_response(
