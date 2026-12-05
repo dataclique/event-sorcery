@@ -454,7 +454,7 @@ impl EventSourced for JobState {
     type Materialized = Table;
     type Jobs = Nil;
 
-    const PROJECTION: Table = Table("job_queue_projection");
+    const MATERIALIZED_VIEW: Table = Table("job_queue_projection");
     // Rebuild legacy snapshots and queue rows that omitted the recorded lease.
     const SCHEMA_VERSION: u64 = 3;
     const AGGREGATE_TYPE: &'static str = JOB_AGGREGATE_TYPE;

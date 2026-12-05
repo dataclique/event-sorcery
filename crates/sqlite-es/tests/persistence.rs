@@ -84,7 +84,7 @@ mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let ProbeEvent::ValueWritten { value } = event;

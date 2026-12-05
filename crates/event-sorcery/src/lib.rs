@@ -115,14 +115,14 @@ use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
 pub use event_sorcery_core::{
-    CompactionPolicy, ProjectionCheckpoint, ProjectionRecoveryMode, ProjectionRecoveryStorage,
-    ProjectionReplayRow, SnapshotHistory, Table,
+    CompactionPolicy, MaterializedViewCheckpoint, MaterializedViewRecoveryMode,
+    MaterializedViewRecoveryStorage, MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 
 #[doc(hidden)]
 pub use dependency::Cons;
 pub use dependency::Nil;
-pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf};
+pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
 #[doc(hidden)]
 pub use dispatch::fx_marker;
 pub use dispatch::{
@@ -149,11 +149,11 @@ pub use job_store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseR
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};
 pub use persistence::{
-    PersistenceBackend, ProjectedStoreBackend, SCHEMA_REGISTRY_ID, UnmaterializedStoreBackend,
+    MaterializedStoreBackend, PersistenceBackend, SCHEMA_REGISTRY_ID, UnmaterializedStoreBackend,
     guard_snapshot, reconcile_schema, register_schema,
 };
-pub use projection::{Column, Projection, ProjectionError};
-pub use projection_recovery::recover_projection;
+pub use projection::{Column, MaterializedView, MaterializedViewError};
+pub use projection_recovery::recover_materialized_view;
 pub use reactor::{
     RETRY_BASE_DELAY_MS, RETRY_MAX_ATTEMPTS, RETRY_MAX_DELAY_MS, Reactor, ReactorContext,
     retry_with_backoff,
@@ -168,7 +168,7 @@ pub use testing::{
     buffer_pending_job, find_recovered_jobs, plan_test_claim, recover_job_queue_row, replay,
     with_pending_jobs,
 };
-pub use view_backend::{NativeProjectionBackend, ViewBackend, ViewUpdateError};
+pub use view_backend::{NativeMaterializedViewBackend, ViewBackend, ViewUpdateError};
 #[cfg(any(test, feature = "test-support"))]
 pub use wire::test_store;
 pub use wire::{StoreBuilder, load_entity, send_command};
@@ -266,12 +266,12 @@ pub trait EventSourced:
     type Event: DomainEvent;
     /// Whether this entity has a materialized view.
     ///
-    /// Set to `Table` with `PROJECTION = Table("view_name")` for
+    /// Set to `Table` with `MATERIALIZED_VIEW = Table("view_name")` for
     /// entities with materialized views. Set to `Nil` with
-    /// `PROJECTION = Nil` for entities without views.
+    /// `MATERIALIZED_VIEW = Nil` for entities without views.
     ///
     /// [`StoreBuilder::build()`] uses this to auto-wire projections:
-    /// `Table` entities return `(Store, Projection)`, `Nil` entities
+    /// `Table` entities return `(Store, MaterializedView)`, `Nil` entities
     /// return just `Store`.
     type Materialized;
     /// Type-level list of the [`Job`] types this entity may dispatch.
@@ -286,7 +286,7 @@ pub trait EventSourced:
     type Jobs: JobList;
 
     /// Projection table name (for `Table` entities) or `Nil`.
-    const PROJECTION: Self::Materialized;
+    const MATERIALIZED_VIEW: Self::Materialized;
     /// Schema version for migration reconciliation. Bump when the
     /// event schema changes.
     const SCHEMA_VERSION: u64;

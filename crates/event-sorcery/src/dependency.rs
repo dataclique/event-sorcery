@@ -104,6 +104,22 @@ pub enum OneOf<Head, Tail> {
 }
 
 impl<Id, Event, Tail> OneOf<(Id, Event), Tail> {
+    /// Start a synchronous handler chain in dependency order.
+    ///
+    /// Each handler returns the same result type directly. Only the matching
+    /// handler runs. Supply one handler per dependency before extracting the result:
+    ///
+    /// ```compile_fail,E0599
+    /// use event_sorcery::{Never, OneOf};
+    ///
+    /// let event: OneOf<(u32, bool), OneOf<(u32, String), Never>> =
+    ///     OneOf::Here((1, true));
+    /// let result = event.sync().on(|id, _event| id).exhaustive();
+    /// ```
+    pub fn sync<Output>(self) -> SyncFold<Output, Self> {
+        SyncFold(Fold::Remaining(self))
+    }
+
     /// Handle the head entity in the union.
     ///
     /// The handler returns a future, which is boxed to unify
@@ -179,6 +195,32 @@ impl<A> OneOf<A, Never> {
 pub enum Fold<T, Remaining> {
     Done(T),
     Remaining(Remaining),
+}
+
+/// Synchronous handler chain for a typed dependency event.
+///
+/// The remaining dependency type tracks which handlers still need to be supplied.
+/// Start a chain with [`OneOf::sync`].
+pub struct SyncFold<Output, Remaining>(Fold<Output, Remaining>);
+
+impl<Output, Id, Event, Tail> SyncFold<Output, OneOf<(Id, Event), Tail>> {
+    /// Handle the next dependency, running the handler only if the event matches.
+    pub fn on(self, handler: impl FnOnce(Id, Event) -> Output) -> SyncFold<Output, Tail> {
+        let Self(state) = self;
+        SyncFold(match state {
+            Fold::Done(result) => Fold::Done(result),
+            Fold::Remaining(OneOf::Here((id, event))) => Fold::Done(handler(id, event)),
+            Fold::Remaining(OneOf::There(tail)) => Fold::Remaining(tail),
+        })
+    }
+}
+
+impl<Output> SyncFold<Output, Never> {
+    /// Return the selected handler's result once all dependencies have handlers.
+    pub fn exhaustive(self) -> Output {
+        let Self(state) = self;
+        state.exhaustive()
+    }
 }
 
 /// Boxed future used for type erasure across `.on()` handler chains.
@@ -270,7 +312,7 @@ pub trait HasEntity<Entity: EventSourced>: EntityList {
 /// Blanket impl for single-element dependency lists.
 ///
 /// Covers reactors with exactly one entity dependency (e.g.,
-/// [`Projection`](crate::Projection)) without requiring
+/// [`MaterializedView`](crate::MaterializedView)) without requiring
 /// [`register_entities!`](crate::register_entities). Multi-element lists get their impls
 /// from the macro instead.
 impl<Entity: EventSourced> HasEntity<Entity> for Cons<Entity, Nil> {
@@ -386,6 +428,7 @@ mod tests {
     use async_trait::async_trait;
     use cqrs_es::DomainEvent;
     use serde::{Deserialize, Serialize};
+    use std::cell::Cell;
 
     use super::*;
     use crate::{CompactionPolicy, Effect, uneventful};
@@ -422,7 +465,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Alpha";
@@ -481,7 +524,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Beta";
@@ -543,6 +586,33 @@ mod tests {
                 assert_eq!(original, clone);
             }
             _ => panic!("expected both to be OneOf::There(OneOf::Here(_))"),
+        }
+    }
+
+    #[test]
+    fn sync_dispatches_only_the_selected_dependency_and_returns_its_result() {
+        let alpha = <TwoEntityList as HasEntity<Alpha>>::inject("a1".to_owned(), AlphaEvent::Born);
+        let beta = <TwoEntityList as HasEntity<Beta>>::inject("b1".to_owned(), BetaEvent::Spawned);
+
+        for (event, expected, calls) in [(alpha, Ok(7), (1, 0)), (beta, Err("beta failed"), (0, 1))]
+        {
+            let alpha_calls = Cell::new(0);
+            let beta_calls = Cell::new(0);
+            let result: Result<u8, &str> = event
+                .sync()
+                .on(|id, event| {
+                    assert_eq!((id.as_str(), event), ("a1", AlphaEvent::Born));
+                    alpha_calls.set(alpha_calls.get() + 1);
+                    Ok(7)
+                })
+                .on(|id, event| {
+                    assert_eq!((id.as_str(), event), ("b1", BetaEvent::Spawned));
+                    beta_calls.set(beta_calls.get() + 1);
+                    Err("beta failed")
+                })
+                .exhaustive();
+            assert_eq!(result, expected);
+            assert_eq!((alpha_calls.get(), beta_calls.get()), calls);
         }
     }
 

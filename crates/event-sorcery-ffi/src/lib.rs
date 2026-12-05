@@ -2048,7 +2048,7 @@ where
             refusal: JobRefusal::SettlementRefused,
         },
         infrastructure @ (JobRuntimeError::Backend(_)
-        | JobRuntimeError::Projection(_)
+        | JobRuntimeError::MaterializedView(_)
         | JobRuntimeError::Aggregate(_)) => AbiError::JobRuntime(Box::new(infrastructure)),
     }
 }

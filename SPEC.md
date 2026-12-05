@@ -160,7 +160,10 @@ General multi-aggregate projections MUST use a synchronous deterministic fold
 with an associated serializable payload and typed error, separate from the
 asynchronous `Reactor` trait. The empty payload comes from `Default`, not a
 separate initialization method. Replay MUST NOT perform external effects or
-query present-day state as a substitute for recorded inputs.
+query present-day state as a substitute for recorded inputs. Typed dependency
+events MUST support exhaustive synchronous dispatch in `deps!` order. Only the
+selected handler runs, and its result is returned directly. Asynchronous reactor
+dispatch remains available.
 
 A durable ordered event feed MUST provide reproducible cross-stream ordering.
 Its entries reference the existing event store and commit atomically with their
@@ -169,7 +172,9 @@ MUST prevent a consumer from checkpointing beyond an earlier event that can
 still commit. Timestamps and uncoordinated sequence allocation are insufficient.
 Feed order MUST preserve each aggregate stream's sequence, including events
 written in the same transaction. Ordering metadata is authoritative, not a
-disposable projection.
+disposable projection. The
+[committed-event reader contract](docs/committed-event-reader.md) defines the
+shared reader, activation, and history validation rules.
 
 Projection storage MUST atomically persist its JSON payload, optimistic version
 and consumed feed position, with a distinct projection schema version. Failure,

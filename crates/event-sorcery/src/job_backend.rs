@@ -1,7 +1,7 @@
 //! Worker-side durable-job execution: a generic [`apalis_core::Backend`].
 //!
 //! [`JobRuntime`] turns one [`EventBackend`] into the whole durable-jobs
-//! capability -- the job [`Store`] (cqrs/es) and the `job_queue_projection` [`Projection`],
+//! capability -- the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`],
 //! auto-wired by [`StoreBuilder`](crate::StoreBuilder). [`EventStoreBackend`] polls that projection
 //! for runnable jobs, claims each via [`EventBackend::claim`], runs it through an
 //! apalis worker, and durably records the outcome as a [`JobCommand`] fenced on
@@ -48,15 +48,16 @@ use crate::job::{
     pending_seed_payload, plan_claim,
 };
 use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
-use crate::projection::Projection;
+use crate::projection::MaterializedView;
 use crate::view_backend::ViewBackend;
 use crate::{
-    LifecycleError, ProjectedStoreBackend, ProjectionError, ReconcileError, SendError, Store,
+    LifecycleError, MaterializedStoreBackend, MaterializedViewError, ReconcileError, SendError,
+    Store,
 };
 
 /// The durable-jobs runtime over one [`EventBackend`].
 ///
-/// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`Projection`], built
+/// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`], built
 /// once per process. Cheap to clone (the store and projection are `Arc`); one
 /// runtime is shared by every job type's worker.
 pub struct JobRuntime<Backend: EventBackend> {
@@ -65,7 +66,7 @@ pub struct JobRuntime<Backend: EventBackend> {
     queue: Arc<dyn JobQueueIndex>,
 }
 
-impl<Backend: EventBackend + ProjectedStoreBackend> JobRuntime<Backend> {
+impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
     /// Opens the job store and recovers its queue projection on an already-migrated backend.
     /// The caller owns migrations.
     pub async fn build(backend: Backend) -> Result<Self, ReconcileError> {
@@ -164,9 +165,9 @@ pub enum JobRuntimeError<BackendError> {
     /// The backend claim or renewal transaction failed.
     #[error("job backend operation failed")]
     Backend(#[source] BackendError),
-    /// The rebuildable queue projection could not be queried.
-    #[error("job queue projection failed: {0}")]
-    Projection(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The rebuildable queue materialized view could not be queried.
+    #[error("job queue materialized view failed: {0}")]
+    MaterializedView(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// cqrs-es could not load or persist the job aggregate.
     #[error("job aggregate operation failed: {0}")]
     Aggregate(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -200,16 +201,16 @@ trait JobQueueIndex: Send + Sync {
         predicate: &'query Predicate,
         order: Option<&'query Order>,
         limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, ProjectionError<JobState>>>;
+    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>>;
 }
 
-impl<Backend: ViewBackend> JobQueueIndex for Projection<JobState, Backend> {
+impl<Backend: ViewBackend> JobQueueIndex for MaterializedView<JobState, Backend> {
     fn find<'query>(
         &'query self,
         predicate: &'query Predicate,
         order: Option<&'query Order>,
         limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, ProjectionError<JobState>>> {
+    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>> {
         Box::pin(Self::find(self, predicate, order, limit))
     }
 }
@@ -268,7 +269,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 i64::from(limit),
             )
             .await
-            .map_err(|error| JobRuntimeError::Projection(Box::new(error)))
+            .map_err(|error| JobRuntimeError::MaterializedView(Box::new(error)))
     }
 
     /// Claims one existing queue candidate through the canonical claim planner.
@@ -1239,24 +1240,41 @@ async fn ack<Backend: EventBackend>(
         .checked_add(config.settlement_timeout)
         .ok_or(SettlementTimeoutOutOfRange)?;
 
+    retry_settlement(deadline, ctx.job_id, settled, || {
+        let command = command.clone();
+        settlement_attempt(jobs, &ctx.job_id, command, deadline)
+    })
+    .await
+}
+
+async fn retry_settlement<Attempt>(
+    deadline: Instant,
+    job_id: JobId,
+    settled: SettledOutcome,
+    mut send: impl FnMut() -> Attempt + Send,
+) -> Result<(), BoxDynError>
+where
+    Attempt: Future<Output = Result<SettlementVerdict, tokio::time::error::Elapsed>> + Send,
+{
     loop {
-        match settlement_attempt(jobs, &ctx.job_id, command.clone(), deadline).await? {
+        match send().await? {
             SettlementVerdict::Applied => return Ok(()),
             SettlementVerdict::Fenced => {
-                report_fenced_settlement(ctx.job_id, settled);
+                report_fenced_settlement(job_id, settled);
                 return Ok(());
             }
             SettlementVerdict::Transient(error) => {
                 if timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
                     .await
                     .is_err()
+                    || Instant::now() >= deadline
                 {
                     return Err(error);
                 }
-                warn!(?error, job_id = %ctx.job_id, "ack transient error; retrying settlement");
+                warn!(?error, %job_id, "ack transient error; retrying settlement");
             }
             SettlementVerdict::Rejected(error) => {
-                error!(?error, job_id = %ctx.job_id, "ack rejected by the job aggregate; giving up");
+                error!(?error, %job_id, "ack rejected by the job aggregate; giving up");
                 return Ok(());
             }
         }
@@ -1295,15 +1313,27 @@ async fn settlement_attempt<Backend: EventBackend>(
     command: JobCommand,
     deadline: Instant,
 ) -> Result<SettlementVerdict, tokio::time::error::Elapsed> {
+    retry_settlement_conflicts(deadline, || jobs.send(job_id, command.clone())).await
+}
+
+async fn retry_settlement_conflicts<Attempt>(
+    deadline: Instant,
+    mut send: impl FnMut() -> Attempt + Send,
+) -> Result<SettlementVerdict, tokio::time::error::Elapsed>
+where
+    Attempt: Future<Output = Result<(), SendError<JobState>>> + Send,
+{
     loop {
-        let result = timeout_at(deadline, jobs.send(job_id, command.clone())).await?;
-        match result {
+        match timeout_at(deadline, send()).await? {
             Ok(()) => return Ok(SettlementVerdict::Applied),
             Err(AggregateError::UserError(LifecycleError::Apply(JobError::Fenced))) => {
                 return Ok(SettlementVerdict::Fenced);
             }
-            Err(AggregateError::AggregateConflict) => {
+            Err(conflict @ AggregateError::AggregateConflict) => {
                 timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY)).await?;
+                if Instant::now() >= deadline {
+                    return Ok(SettlementVerdict::Transient(Box::new(conflict)));
+                }
             }
             Err(AggregateError::DatabaseConnectionError(error)) => {
                 return Ok(SettlementVerdict::Transient(error));
@@ -1461,9 +1491,80 @@ macro_rules! build_supervised_worker {
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
+    use std::future::ready;
+    use std::task::Poll;
+    use tokio::time::advance;
 
     use super::*;
     use crate::job::Label;
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_does_not_retry_if_worker_resumes_past_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        let settlement =
+            retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+                attempts += 1;
+                ready(Ok(if attempts == 1 {
+                    SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
+                } else {
+                    SettlementVerdict::Applied
+                }))
+            });
+        tokio::pin!(settlement);
+        assert!(futures_util::poll!(&mut settlement).is_pending());
+        advance(Duration::from_millis(101)).await;
+        let Poll::Ready(Err(error)) = futures_util::poll!(&mut settlement) else {
+            panic!("expired settlement must return its last transient failure");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "first attempt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_retries_after_backoff_with_budget_remaining() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+            attempts += 1;
+            ready(Ok(if attempts == 1 {
+                SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
+            } else {
+                SettlementVerdict::Applied
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_conflict_does_not_retry_after_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        let settlement = retry_settlement_conflicts(deadline, || {
+            attempts += 1;
+            ready(if attempts == 1 {
+                Err(AggregateError::AggregateConflict)
+            } else {
+                Ok(())
+            })
+        });
+        tokio::pin!(settlement);
+        assert!(futures_util::poll!(&mut settlement).is_pending());
+        advance(Duration::from_millis(101)).await;
+        let Poll::Ready(Ok(SettlementVerdict::Transient(error))) =
+            futures_util::poll!(&mut settlement)
+        else {
+            panic!("expired conflict must not trigger another attempt");
+        };
+        assert!(matches!(
+            error.downcast_ref::<SendError<JobState>>(),
+            Some(AggregateError::AggregateConflict)
+        ));
+    }
 
     #[test]
     fn invalid_backoff_configuration_is_rejected() {

@@ -95,7 +95,7 @@ pub use event_repository::{
 pub use job_queue::{SqliteJobError, claim_job, enqueue_job, renew_job};
 pub use native_repository::NativeRepository;
 pub use projection_queries::{SqliteProjectionFilterError, filter_projection, projection_rows};
-pub use projection_recovery::{SqliteProjectionRecovery, recover_projection};
+pub use projection_recovery::{SqliteMaterializedViewRecovery, recover_materialized_view};
 pub use reactor::{IdempotentReactor, RetryOnBusy};
 pub use reconciler::Reconciler;
 pub use schema_registry::load_schema_registry_payloads;
