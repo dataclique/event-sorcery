@@ -121,7 +121,7 @@ impl EventSourced for MyEntity {
     type Materialized = Table;  // Table for projected, Nil for non-projected
     type Jobs = Nil;            // or jobs![SendEmail, ChargeCard]
 
-    const PROJECTION: Table = Table("my_entity_view");
+    const MATERIALIZED_VIEW: Table = Table("my_entity_view");
     const SCHEMA_VERSION: u64 = 1;
     const SNAPSHOT_SIZE: usize = 10;
     const AGGREGATE_TYPE: &'static str = "MyEntity";
@@ -224,7 +224,7 @@ let position: Option<Position> = projection.load(&symbol).await?;
 ```
 
 Projections are materialized views stored in SQLite tables (named by
-`PROJECTION` constant). `StoreBuilder::build()` automatically creates and wires
+`MATERIALIZED_VIEW` constant). `StoreBuilder::build()` automatically creates and wires
 projections for entities with `type Materialized = Table`.
 
 ### Filtered Queries with Columns

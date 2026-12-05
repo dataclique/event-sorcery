@@ -45,7 +45,7 @@ use crate::projection::{MaterializedView, ProjectionQuery};
 use crate::reactor::Reactor;
 use crate::schema_registry::ReconcileError;
 use crate::{
-    CompactionPolicy, EventSourced, PersistenceBackend, ProjectedStoreBackend, SendError, Store,
+    CompactionPolicy, EventSourced, MaterializedStoreBackend, PersistenceBackend, SendError, Store,
     Table, UnmaterializedStoreBackend,
 };
 
@@ -113,7 +113,7 @@ pub(crate) fn es_cqrs<Entity: EventSourced, Repository: PersistedEventRepository
 impl<Entity, Backend> StoreBuilder<Entity, Backend, Table>
 where
     Entity: EventSourced<Materialized = Table> + 'static,
-    Backend: ProjectedStoreBackend,
+    Backend: MaterializedStoreBackend,
     Entity::Id: Clone,
     Entity::Event: Clone,
     <Entity::Id as FromStr>::Err: Debug,
@@ -140,7 +140,7 @@ where
             );
         }
 
-        let projection = Arc::new(self.backend.reconcile_projected::<Entity>().await?);
+        let projection = Arc::new(self.backend.reconcile_materialized::<Entity>().await?);
 
         self.queries.push(Box::new(ProjectionQuery {
             projection: projection.clone(),

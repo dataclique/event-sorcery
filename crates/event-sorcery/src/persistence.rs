@@ -66,12 +66,12 @@ pub trait UnmaterializedStoreBackend: PersistenceBackend {
 }
 
 /// Native startup for entities with a materialized view, independent of workers.
-pub trait ProjectedStoreBackend: PersistenceBackend {
+pub trait MaterializedStoreBackend: PersistenceBackend {
     /// View repository family used by the returned, fully recovered projection.
     type ViewBackend: NativeMaterializedViewBackend;
 
     /// Recovers view state and records the schema before publishing a projection.
-    fn reconcile_projected<Entity>(
+    fn reconcile_materialized<Entity>(
         &self,
     ) -> impl Future<Output = Result<MaterializedView<Entity, Self::ViewBackend>, ReconcileError>> + Send
     where
@@ -197,7 +197,7 @@ mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let ProbeEvent::ValueWritten { value } = event;

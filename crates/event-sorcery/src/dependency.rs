@@ -466,7 +466,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Alpha";
@@ -525,7 +525,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Beta";
@@ -664,8 +664,8 @@ mod tests {
             serde_json::json!({"legacy": true}),
             serde_json::json!({}),
         );
-        let decoded = decoder.decode(stored).unwrap();
-        assert!(matches!(decoded, Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1"));
+        let event = decoder.decode(stored).unwrap();
+        assert!(matches!(event, Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1"));
     }
 
     #[test]

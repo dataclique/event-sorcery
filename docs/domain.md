@@ -264,7 +264,7 @@ materialized views may instead use `_view`, consistent with cqrs-es
 state; the event store remains authoritative.
 
 For entities with `type Materialized = Table`,
-`Entity::PROJECTION =
+`Entity::MATERIALIZED_VIEW =
 Table("...")` declares the materialized table name.
 
 ### Domain types in errors

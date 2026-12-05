@@ -4,7 +4,7 @@ use cqrs_es::Aggregate;
 
 pub use event_sorcery_core::{ViewBackend, ViewUpdateError};
 
-use crate::{Column, EventSourced, MaterializedViewError, ProjectionRecoveryMode, Table};
+use crate::{Column, EventSourced, MaterializedViewError, MaterializedViewRecoveryMode, Table};
 
 /// Optional native construction, queries and retained-history recovery.
 ///
@@ -69,7 +69,7 @@ pub trait NativeMaterializedViewBackend: ViewBackend {
     /// Owns a standalone recovery transaction and reuses borrowed-I/O replay.
     fn recover<Entity>(
         source: &Self::Source,
-        mode: &ProjectionRecoveryMode,
+        mode: &MaterializedViewRecoveryMode,
     ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
     where
         Entity: EventSourced<Materialized = Table>;

@@ -117,8 +117,8 @@ use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
 pub use event_sorcery_core::{
-    CompactionPolicy, ProjectionCheckpoint, ProjectionRecoveryMode, ProjectionRecoveryStorage,
-    ProjectionReplayRow, SnapshotHistory, Table,
+    CompactionPolicy, MaterializedViewCheckpoint, MaterializedViewRecoveryMode,
+    MaterializedViewRecoveryStorage, MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 
 #[doc(hidden)]
@@ -141,8 +141,8 @@ pub use engine::{
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
 pub use job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobStoreError, Label,
-    PreparedPendingJobs, StandaloneJob,
+    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
+    JobStoreError, Label, PreparedPendingJobs, StandaloneJob,
 };
 pub use job_backend::{
     Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,
@@ -153,11 +153,11 @@ pub use job_store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseR
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};
 pub use persistence::{
-    PersistenceBackend, ProjectedStoreBackend, SCHEMA_REGISTRY_ID, UnmaterializedStoreBackend,
+    MaterializedStoreBackend, PersistenceBackend, SCHEMA_REGISTRY_ID, UnmaterializedStoreBackend,
     guard_snapshot, reconcile_schema, register_schema,
 };
 pub use projection::{Column, MaterializedView, MaterializedViewError};
-pub use projection_recovery::recover_projection;
+pub use projection_recovery::recover_materialized_view;
 pub use reactor::{
     RETRY_BASE_DELAY_MS, RETRY_MAX_ATTEMPTS, RETRY_MAX_DELAY_MS, Reactor, ReactorContext,
     retry_with_backoff,
@@ -169,7 +169,8 @@ pub use schema_registry::{
 #[cfg(any(test, feature = "test-support"))]
 pub use testing::{
     ReactorHarness, RecoveredJobQueryError, SpyReactor, TestHarness, TestResult, TestStore,
-    buffer_pending_job, find_recovered_jobs, recover_job_queue_row, replay, with_pending_jobs,
+    buffer_pending_job, find_recovered_jobs, plan_test_claim, recover_job_queue_row, replay,
+    with_pending_jobs,
 };
 pub use view_backend::{NativeMaterializedViewBackend, ViewBackend, ViewUpdateError};
 #[cfg(any(test, feature = "test-support"))]
@@ -269,9 +270,9 @@ pub trait EventSourced:
     type Event: DomainEvent;
     /// Whether this entity has a materialized view.
     ///
-    /// Set to `Table` with `PROJECTION = Table("view_name")` for
+    /// Set to `Table` with `MATERIALIZED_VIEW = Table("view_name")` for
     /// entities with materialized views. Set to `Nil` with
-    /// `PROJECTION = Nil` for entities without views.
+    /// `MATERIALIZED_VIEW = Nil` for entities without views.
     ///
     /// [`StoreBuilder::build()`] uses this to auto-wire projections:
     /// `Table` entities return `(Store, MaterializedView)`, `Nil` entities
@@ -289,7 +290,7 @@ pub trait EventSourced:
     type Jobs: JobList;
 
     /// Projection table name (for `Table` entities) or `Nil`.
-    const PROJECTION: Self::Materialized;
+    const MATERIALIZED_VIEW: Self::Materialized;
     /// Schema version for migration reconciliation. Bump when the
     /// event schema changes.
     const SCHEMA_VERSION: u64;

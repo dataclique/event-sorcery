@@ -3,8 +3,8 @@ use cqrs_es::Aggregate;
 use sqlx::{Sqlite, SqlitePool};
 
 use event_sorcery::{
-    Column, EventSourced, MaterializedViewError, NativeMaterializedViewBackend,
-    ProjectionRecoveryMode, Table,
+    Column, EventSourced, MaterializedViewError, MaterializedViewRecoveryMode,
+    NativeMaterializedViewBackend, Table,
 };
 
 use crate::{SqliteProjectionFilterError, SqliteViewBackend, SqliteViewRepository};
@@ -75,14 +75,14 @@ impl NativeMaterializedViewBackend for SqliteViewBackend {
 
     async fn recover<Entity>(
         source: &SqlitePool,
-        mode: &ProjectionRecoveryMode,
+        mode: &MaterializedViewRecoveryMode,
     ) -> Result<(), MaterializedViewError<Entity>>
     where
         Entity: EventSourced<Materialized = Table>,
     {
-        crate::recover_projection(source, mode.clone(), |mut storage, mode| {
+        crate::recover_materialized_view(source, mode.clone(), |mut storage, mode| {
             Box::pin(async move {
-                event_sorcery::recover_projection::<Entity>(&mut storage, &mode).await
+                event_sorcery::recover_materialized_view::<Entity>(&mut storage, &mode).await
             })
         })
         .await
