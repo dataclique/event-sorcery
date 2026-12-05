@@ -65,10 +65,22 @@ encode a non-null checkpoint as the positive signed 64-bit position alongside
 its generation. A shared storage codec reconstructs #134's opaque cursor from
 that pair and rejects malformed values or a generation mismatch. Ordering is
 storage-only and within one generation. Restore follows #134's provenance rules;
-a matching generation does not validate an external checkpoint. Store the
-payload as JSON (JSONB or validated JSON text); the caller receives the typed
-payload. The row's logical columns are `projection_id`, `schema_version`,
-`configuration_revision`, `write_version`, `feed_generation`,
+a matching generation does not validate an external checkpoint. When restoring
+without projection rows, preserve the registry (including retired routing keys
+and IDs) and required immutable configuration inputs at the same restore point
+as the feed. Only the derived rows are discarded. Resolve instances and replay
+inputs from the restored data, not the current deployment manifest. Missing
+required data must not be treated as a new registration or default inputs.
+
+Before resuming processing, the restore procedure must ensure that pre-restore
+operations cannot continue or publish to the restored store, even if their
+commit outcome was unknown. Discard their candidates whether or not projection
+rows were retained. Start again from restored state; matching metadata does not
+establish that an in-flight replay used the restored feed.
+
+Store the payload as JSON (JSONB or validated JSON text); the caller receives
+the typed payload. The row's logical columns are `projection_id`,
+`schema_version`, `configuration_revision`, `write_version`, `feed_generation`,
 `checkpoint_position` and `payload`. Only `checkpoint_position` is nullable. A
 saved default is a real row, not an absent row.
 
@@ -79,8 +91,14 @@ its inputs is insufficient. Store those inputs in immutable versioned
 configuration records or recorded events. A configuration change that affects
 replay requires a new revision, never editing the inputs behind an existing
 revision. If configuration changes over event time, record those changes as
-events rather than consulting current settings. Check registry identity and
-input availability before replay; reject missing inputs or incompatible stored
+events rather than consulting current settings. On open or reopen, select the
+fold, dependency set and ordered decoder/upcasters for the registered kind and
+schema version, and construct them from the inputs resolved by the registered
+configuration revision. The caller must supply that executable definition;
+matching metadata alone does not establish that a fold or decoder was built from
+those inputs. Do not change replay behavior behind the same kind, schema and
+configuration identity. Before replay, check the definition's identity and
+required inputs against the registry and reject missing inputs or incompatible
 state. Catch-up cannot mix interpretations. To change schema or configuration,
 rebuild from genesis using the proposed interpretation while the old
 registration and row remain public. The cutover transaction installs both the
@@ -98,23 +116,25 @@ replacement definition and can return a different payload type. Plain `rebuild`
 uses the current definition and cannot change the registration. Opening a handle
 never performs a cutover.
 
-1. Make the new immutable configuration revision and its inputs durably
-   available without changing the active binding. Build the replacement fold
-   from those inputs and use the normal dependency decoder for its `deps!` list,
-   with the upcasters for the proposed schema. The cutover has no separate
-   decoder or event format.
+1. Ensure the proposed configuration revision and its immutable inputs are
+   durable without changing the active binding. A schema-only change can reuse
+   the revision if its inputs are unchanged. Build the replacement fold and
+   ordered decoder/upcasters for the registered kind and proposed schema from
+   those inputs, just as for reopen. Use the normal dependency decoder for its
+   `deps!` list; the cutover has no separate decoder or event format.
 2. Call `adapter.rebuild_with(replacement).await` on the current handle. The
    adapter verifies that the replacement belongs to the same projection kind and
-   that the version and configuration are compatible with a cutover. It captures
-   the active token and row fence before folding. Readers still see the old
-   registration and row until publication commits both replacements.
+   that the version and configuration are compatible with a cutover. It checks
+   the handle's token against the active registration and reads the row fence
+   before folding. Readers still see the old registration and row until
+   publication commits both replacements.
 3. On success the caller receives the new typed state. Reopen the same instance
    with the replacement definition for subsequent operations; old handles fail
    with a stale-registration error. On a confirmed failure, this call publishes
    neither change. On an unknown outcome, call `inspect_instance` on the store
-   using the same routing key. Use the returned active definition's kind, schema
-   and configuration to reopen with the corresponding typed definition. Start a
-   new operation if needed; never reuse the candidate.
+   using the same routing key. Use the returned registration's kind, schema and
+   configuration to select the caller-supplied typed definition for reopen.
+   Start a new operation if needed; never reuse the candidate.
 
 ## Caller and storage contracts
 
@@ -124,7 +144,7 @@ pub struct ProjectionDefinition<Model: Projection> {
     pub kind: ProjectionKind,
     /// Schema interpretation supplied by this fold and decoder.
     pub schema_version: ProjectionSchemaVersion,
-    /// Revision identifying the durable inputs used to construct the fold.
+    /// Revision identifying the durable inputs used to construct the fold and decoder.
     pub configuration: ProjectionConfigRevision,
     /// Deterministic fold for this definition.
     pub model: Model,
@@ -157,7 +177,7 @@ pub trait ProjectionAdapter<Model: Projection> {
     async fn catch_up(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
     async fn rebuild(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
 
-    /// Rebuild from genesis and atomically publish the replacement definition and row.
+    /// Rebuild from genesis and atomically publish the replacement registration and row.
     async fn rebuild_with<Replacement: Projection>(
         &self,
         replacement: ProjectionDefinition<Replacement>,
@@ -184,21 +204,28 @@ pub struct ProjectionState<Payload> {
 
 The shared processor owns decoding, folding, page iteration and operation
 semantics. Storage reads a published row and atomically publishes a candidate
-using the expected registration token and either `Absent` or the observed
-`ProjectionWriteVersion`. Read registration and row consistently; check both
-preconditions atomically with publication, including first insert and cutover.
-Insert under the primary key for `Absent`; update only while the fence matches
-otherwise. Check that generation is unchanged and the candidate checkpoint does
-not precede the published checkpoint. Compare positions within the generation at
-the storage boundary; `None` precedes every position. Never compare cursors by
-serialized bytes or infer coverage from their numeric gaps. Insert starts at
-write version 1. Updates increment once with checked arithmetic; exhaustion is
-an error without publication. Check registration before the row fence. A retired
-binding returns `RegistrationError::Retired`; an active binding with a different
-token returns `RegistrationError::Stale`, including at publication. Only a row
-fence miss under the same active token returns `Conflict`. Discard the candidate
-in all three cases. Reopen with the active definition after a stale error;
-retirement is terminal for that key and ID.
+using the handle's registration token from open and either `Absent` or the
+observed `ProjectionWriteVersion`. Read registration and row consistently; check
+both preconditions atomically with publication, including first insert and
+cutover. Insert under the primary key for `Absent`; update only while the fence
+matches otherwise. Check that generation is unchanged and the candidate
+checkpoint does not precede the published checkpoint. Compare positions within
+the generation at the storage boundary; `None` precedes every position. Never
+compare cursors by serialized bytes or infer coverage from their numeric gaps.
+Insert starts at write version 1. Updates increment once with checked
+arithmetic; exhaustion is an error without publication. Check registration
+before the row fence. A retired binding returns `RegistrationError::Retired`; an
+active binding with a different token returns `RegistrationError::Stale`,
+including at publication. Only a row fence miss under the same active token
+returns `Conflict`. Discard the candidate in all three cases. Reopen with the
+active definition after a stale error; retirement is terminal for that key and
+ID.
+
+Table maintenance must not make a previously observed token and row fence match
+a different row state. This applies to `Absent` and to write-version fences,
+including fences observed during maintenance. Changing the token alone is
+insufficient if a publisher observes it with the pre-reset row and that same
+fence can match again afterward.
 
 `load` returns `None` only for a valid active registration without a row. It
 reads published state, not the feed, and does not certify freshness. Catch-up
@@ -219,7 +246,9 @@ configuration, incompatible state, reader/history failure, envelope or
 dependency decoding, fold failure, payload encoding or decoding, numeric
 exhaustion, conflict and unknown commit outcome. Preserve source errors and
 identify the instance and, for event-specific failures, the position. Missing
-history never becomes an empty feed or no-op.
+history never becomes an empty feed or no-op. As required by the reader
+contract, known history loss stops consumption of that generation until it is
+restored and verified, even if a suffix read would still pass.
 
 ## Catch-up and rebuild
 
@@ -239,12 +268,12 @@ visible and restart resumes after their checkpoint.
 
 Rebuild folds privately from `Default` and genesis, using the same captured
 head, and publishes once. On an empty feed it publishes the default, subject to
-the same fence and non-regression checks. A failed rebuild leaves the old row
-untouched. Keep the original fence across the entire rebuild: a newer row, even
-at the same checkpoint, invalidates the candidate. Do not refresh the fence on
-an old candidate. After a conflict, a new operation may reload and recapture a
-head; rebuild recomputes from genesis and catch-up resumes from the durable
-checkpoint. No blind retry of an already folded candidate.
+the same fence and non-regression checks. On confirmed failure, the rebuild
+publishes nothing. Keep the original fence across the entire rebuild: a newer
+row, even at the same checkpoint, invalidates the candidate. Do not refresh the
+fence on an old candidate. After a conflict, a new operation may reload and
+recapture a head; rebuild recomputes from genesis and catch-up resumes from the
+durable checkpoint. No blind retry of an already folded candidate.
 
 On failure or cancellation before publication commit, neither payload nor
 checkpoint changes for that publication unit. If commit acknowledgement is
@@ -267,11 +296,21 @@ first insert and equal-checkpoint rebuilds. Exercise `rebuild_with` from the old
 adapter with a replacement payload type; verify its return value and that
 reopening loads the replacement state while the old handle is stale. Verify
 failed cutover preserves the old pair, and a stale token fails after
-configuration A -> B -> A. After an uncertain cutover, inspect by routing key
-without a typed handle. Verify observation of the old pair after abort and the
-replacement pair after commit, never a mixed pair. Verify that retirement and
-token mismatch return registration errors, even when the row fence also misses,
-and that a row fence miss alone returns `Conflict`.
+configuration A -> B -> A, including a new call made on the original A handle.
+After an uncertain cutover, inspect by routing key without a typed handle.
+Verify observation of the old pair after abort and the replacement pair after
+commit, never a mixed pair. Verify that retirement and token mismatch return
+registration errors, even when the row fence also misses, and that a row fence
+miss alone returns `Conflict`.
+
+Verify that reopen and cutover use the fold and ordered upcasters built from the
+identified durable inputs, not current settings. Restore without projection rows
+and verify stable IDs, preserved retirement reservations and replay from
+restored inputs. With projection rows retained, verify that a replay started
+before restore cannot publish even if generation, token and row fence still
+match. Exercise maintenance with outstanding `Absent` and write-version fences,
+including an observation during maintenance. No fence from before the row reset
+may authorize publication against the reset row.
 
 - #144 covers typed decode, version/upcast failure, declared versus irrelevant
   types, and synchronous fold behavior; #145 covers ordering, publication units
