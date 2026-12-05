@@ -39,28 +39,22 @@ and recovers the `job_queue_projection` [`MaterializedView`]. The caller applies
 migrations first.
 
 Acknowledgement runs a `JobCommand` through cqrs-es `execute`. Claiming owns its
-transaction because the runnable check must read the projection-only lease
-column, which cqrs-es cannot express.
+transaction because the runnable check and claim append must observe the same
+locked, event-derived checkpoint.
 
 ## 2. Keystone decisions (each closes a specific adversarial finding)
 
-- **D1 Lease renewal is a projection-only `UPDATE`, never an event.**
-  `UPDATE job_queue_projection SET lease_until=? WHERE view_id=? AND version=claim_seq AND
-  status='claimed'`.
-  The renewal is invisible to the event stream, so the ack (an `execute`)
-  commits at `claim_seq+1` regardless of how many times the lease was renewed.
-  After the ack advances the row, a late renewal tick matches 0 rows and stops
-  -> the **post-ack resurrection bug cannot happen**. Because the live lease is
-  not folded from events, `JobState::Claimed` carries **no** `lease_until`
-  field; the claim re-reads the column in-txn (D2). On a projection rebuild the
-  column is NULL (reclaimable; rebuild only runs with no live workers).
+- **D1 Lease extensions are events.** A renewal appends `JobLeaseRenewed` and
+  writes the derived queue checkpoint in the same transaction. The original
+  claim sequence stays fixed while stream and queue versions advance. A replaced
+  or settled claim cannot renew. Replay folds the latest recorded deadline into
+  `JobState::Claimed` and restores the indexed deadline.
 - **D2 The claim is one `BEGIN IMMEDIATE` transaction that re-reads the
   `job_queue_projection` row, lets a crate-side closure (`plan_claim`) decide,
   and enacts the decision** (events-UNIQUE compare-and-swap append + row write).
-  The in-txn re-read of the renewed lease **column** is why a live lease cannot
-  be stolen — reading a folded event lease would miss intervening renewals. The
-  SQLx transaction guard owns the connection until commit or rollback;
-  cancellation drops the guard and queues rollback before pool reuse.
+  The in-transaction read uses the folded deadline, including committed
+  renewals. The SQLx transaction guard owns the connection until commit or
+  rollback; cancellation drops the guard and queues rollback before pool reuse.
 - **D3 Concurrency bound is a mandatory `ConcurrencyLimit` layer in
   `middleware()`.** apalis pulls the next stream item only after `poll_ready` is
   `Ready`, and the claim happens inside the stream's `poll_next` -> **a job is
@@ -108,9 +102,8 @@ pool over `:memory:` gives each connection a separate database.
 ## 5. `job_queue_projection` view table
 
 The standard `(view_id, version, payload)` cqrs-es projection of
-`Lifecycle<JobState>`, plus the **projection-only** `lease_until` column (the
-only column the reactor never touches — written by `claim`/`renew` alone). Poll
-keys are generated columns derived from the payload:
+`Lifecycle<JobState>`, plus the indexed `lease_until` derived from the folded
+claim. Other poll keys are generated columns derived from the payload:
 
 ```sql
 kind   TEXT    GENERATED ALWAYS AS (COALESCE(json_extract(payload,'$.Live.Pending.kind'),
@@ -134,7 +127,6 @@ sqlite-es `IndexedView` DNF) over the runnable predicate:
 ```
 (kind=K AND status='pending' AND run_at <= now)
   OR (kind=K AND status='claimed' AND lease_until <  now)   -- expired lease
-  OR (kind=K AND status='claimed' AND lease_until IS NULL)  -- rebuilt, reclaimable
 ```
 
 ordered by `run_at ASC`. Every transient DB condition is logged and downgraded
@@ -145,21 +137,20 @@ D3.
 `BEGIN IMMEDIATE`, re-reads the row into a
 `ClaimRead{version, payload,
 lease_until_ms}`, and runs `plan_claim`, which
-decides on the **state variant** (not on whether `lease_until` is set — a
-retried pending row keeps a stale lease): a runnable Pending/Claimed -> `Claim`
-(append `Claimed`, write the row with the new lease), a budget-exhausted job ->
-`Abandon` (append `Dead`), else `Skip`. The backend enacts: CAS-append via the
-events UNIQUE (`OptimisticLock` -> `Contended`), then write
-`(version=claim_seq, payload,
-lease_until)`. The won claim carries `claim_seq`
-(renew/ack key), `claim_id` (fence key), `attempt`, and the decoded `args`. The
-transaction is cancellation-safe: if the claim future is dropped at any await
-point, SQLx rolls the transaction back before that pooled connection is reused.
+decides on the folded state and its recorded deadline: a runnable
+Pending/Claimed -> `Claim` (append `Claimed`, write the row with the new lease),
+a budget-exhausted job -> `Abandon` (append `Dead`), else `Skip`. The backend
+enacts: CAS-append via the events UNIQUE (`OptimisticLock` -> `Contended`), then
+write `(version=claim_seq, payload,
+lease_until)`. The won claim carries
+`claim_seq` (renew/ack key), `claim_id` (fence key), `attempt`, and the decoded
+`args`. The transaction is cancellation-safe: if the claim future is dropped at
+any await point, SQLx rolls the transaction back before that pooled connection
+is reused.
 
-**Ack** (`AckService`): spawn a `renew_loop` (D1, projection-only UPDATE keyed
-on `claim_seq`) bound to the whole op; run `perform` under `timeout` (D4); ack
-while the lease is still held, then cancel renewal. If the renewal saw 0 rows
-(`lost`), skip the ack — a re-claimer owns it. The ack is
+**Ack** (`AckService`): run `perform` under `timeout` (D4) with a renewer bound
+to the worker attempt. Renewal is fenced by the fixed claim sequence. If the
+renewer reports lost ownership, skip acknowledgement. The ack is
 `jobs.send(job_id, JobCommand::{Succeed | RetrySchedule | Kill})`, fenced per
 §3; transient DB errors retry within the lease.
 

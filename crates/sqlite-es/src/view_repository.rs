@@ -199,9 +199,21 @@ where
                 .await?
                 .rows_affected()
         } else {
-            let mut update = SqlQueryFactory::update_view(&self.view_table);
+            let mut update = if self.view_table == "job_queue_projection" {
+                "UPDATE job_queue_projection
+                 SET version = ?1, payload = ?2,
+                     lease_until = json_extract(?2, '$.Live.Claimed.lease_until')
+                 WHERE view_id = ?3 AND version = ?4"
+                    .to_owned()
+            } else {
+                SqlQueryFactory::update_view(&self.view_table)
+            };
             if observed_payload.is_some() {
-                update.push_str(" AND CAST(payload AS BLOB) = CAST(? AS BLOB)");
+                if self.view_table == "job_queue_projection" {
+                    update.push_str(" AND CAST(payload AS BLOB) = CAST(?5 AS BLOB)");
+                } else {
+                    update.push_str(" AND CAST(payload AS BLOB) = CAST(? AS BLOB)");
+                }
             }
             let query = sqlx::query(AssertSqlSafe(update))
                 .bind(new_version)
