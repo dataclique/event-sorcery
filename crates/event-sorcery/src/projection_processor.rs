@@ -110,7 +110,10 @@ pub trait CatchUpStorage: Sync {
         token: RegistrationToken,
     ) -> impl Future<Output = Result<Option<PublishedRow>, Self::Error>> + Send;
 
-    /// Publish one complete page, returning its committed write version.
+    /// Publish one complete catch-up page or rebuild candidate atomically.
+    ///
+    /// Return a write version only on confirmed commit. Report an unknown
+    /// commit outcome as an error distinct from a rejection or conflict.
     fn publish(
         &self,
         token: RegistrationToken,
@@ -119,7 +122,7 @@ pub trait CatchUpStorage: Sync {
     ) -> impl Future<Output = Result<WriteVersion, Self::Error>> + Send;
 }
 
-/// Failure of an adapter's bounded catch-up operation.
+/// Failure of an adapter's bounded catch-up or rebuild operation.
 #[derive(Debug, Error)]
 pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     #[error("cannot load projection state")]
@@ -204,8 +207,24 @@ where
     }
 }
 
-#[cfg(test)]
-async fn rebuild<Reader, Store, Model>(
+/// Rebuild from genesis through one captured feed boundary, starting at the default payload.
+///
+/// Replay does not change the published row. Publish the complete payload and
+/// checkpoint once, using the row fence read before replay. On an unknown commit
+/// outcome, stop; a new operation rereads durable state and captures a new head.
+/// An unchanged row on reread does not prove that the original write rolled back.
+///
+/// The entry point is available to adapter crates in normal builds:
+///
+/// ```
+/// use event_sorcery::projection_processor::rebuild;
+/// ```
+///
+/// # Errors
+///
+/// Returns a typed failure from loading, reading, decoding, folding, encoding,
+/// or publishing. Publication errors preserve the adapter's error as their source.
+pub async fn rebuild<Reader, Store, Model>(
     reader: &Reader,
     storage: &Store,
     token: RegistrationToken,

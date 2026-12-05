@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 use ulid::Ulid;
 
 use super::{
-    Candidate, CatchUpStorage, PublishedRow, RegistrationToken, ReplayError, RowFence,
-    WriteVersion, catch_up, fold_page, rebuild, replay_page,
+    Candidate, CatchUpError, CatchUpStorage, PublishedRow, RegistrationToken, ReplayError,
+    RowFence, WriteVersion, catch_up, fold_page, rebuild, replay_page,
 };
 use crate::{
     CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
@@ -172,6 +172,8 @@ enum MemoryError {
     Stale,
     #[error("changed row fence")]
     Conflict,
+    #[error("publication outcome is unknown")]
+    UnknownCommit,
 }
 
 impl CatchUpStorage for MemoryRow {
@@ -470,6 +472,252 @@ async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
     ));
     assert_eq!(newer.state.checkpoint, Some(newer_position));
     assert_eq!(store.load(store.token).await.unwrap(), Some(newer));
+}
+
+enum UnacknowledgedPublication {
+    Abort,
+    Commit,
+    InFlight,
+}
+
+struct UncertainStore {
+    durable: MemoryRow,
+    first_outcome: Mutex<Option<UnacknowledgedPublication>>,
+    pending: Mutex<Option<(RowFence, Candidate)>>,
+    attempts: Mutex<Vec<RowFence>>,
+    loads: Mutex<Vec<WriteVersion>>,
+}
+
+impl UncertainStore {
+    fn new(durable: MemoryRow, outcome: UnacknowledgedPublication) -> Self {
+        Self {
+            durable,
+            first_outcome: Mutex::new(Some(outcome)),
+            pending: Mutex::new(None),
+            attempts: Mutex::new(Vec::new()),
+            loads: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn commit_pending(&self) -> WriteVersion {
+        let (fence, candidate) = self.pending.lock().unwrap().take().unwrap();
+        self.durable
+            .publish(self.durable.token, fence, candidate)
+            .await
+            .unwrap()
+    }
+}
+
+impl CatchUpStorage for UncertainStore {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        let row = self.durable.load(token).await?;
+        if let Some(row) = &row {
+            self.loads.lock().unwrap().push(row.version);
+        }
+        Ok(row)
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        self.attempts.lock().unwrap().push(fence);
+        let outcome = self.first_outcome.lock().unwrap().take();
+        use UnacknowledgedPublication::{Abort, Commit, InFlight};
+
+        match outcome {
+            Some(Abort) => Err(MemoryError::UnknownCommit),
+            Some(Commit) => {
+                self.durable.publish(token, fence, candidate).await?;
+                Err(MemoryError::UnknownCommit)
+            }
+            Some(InFlight) => {
+                *self.pending.lock().unwrap() = Some((fence, candidate));
+                Err(MemoryError::UnknownCommit)
+            }
+            None => self.durable.publish(token, fence, candidate).await,
+        }
+    }
+}
+
+fn uncertain_fixture(
+    outcome: UnacknowledgedPublication,
+) -> (GrowingFeed, UncertainStore, PublishedRow) {
+    let (reader, durable, mut original) = rebuild_fixture();
+    original.state.checkpoint = Some(reader.references[1].position);
+    original.state.payload = json!(41);
+    *durable.row.lock().unwrap() = Some(original.clone());
+    (reader, UncertainStore::new(durable, outcome), original)
+}
+
+#[tokio::test]
+async fn rebuild_after_unconfirmed_abort_rereads_and_captures_a_fresh_head() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::Abort);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let run = || {
+        rebuild(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+    };
+    let fence = RowFence::At(original.version);
+
+    assert!(matches!(
+        run().await.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(original.clone())
+    );
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            checkpoint: Some(reader.references[2].position),
+            payload: json!(null),
+            ..original.state
+        },
+    };
+    assert_eq!(run().await.unwrap(), expected);
+    assert_eq!(reader.head_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(*store.attempts.lock().unwrap(), [fence, fence]);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, original.version]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn catch_up_after_unacknowledged_rebuild_commit_keeps_the_durable_row() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::Commit);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let fence = RowFence::At(original.version);
+    let result = rebuild(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            payload: json!(null),
+            ..original.state
+        },
+    };
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(expected.clone())
+    );
+    let reader = GrowingFeed {
+        head_reads: AtomicUsize::new(0),
+        ..reader
+    };
+    let resumed = catch_up(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert_eq!(resumed.unwrap(), expected);
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, expected.version]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn rebuild_recovery_loses_its_reread_fence_to_a_late_original_commit() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::InFlight);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let fence = RowFence::At(original.version);
+    let result = rebuild(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            payload: json!(null),
+            ..original.state.clone()
+        },
+    };
+    let recovery = LaterPage {
+        feed: GrowingFeed {
+            head_reads: AtomicUsize::new(0),
+            ..reader
+        },
+        before_envelope: |_| async {
+            assert_eq!(
+                *store.loads.lock().unwrap(),
+                [original.version, original.version]
+            );
+            assert_eq!(
+                store.durable.load(token).await.unwrap(),
+                Some(original.clone())
+            );
+            assert_eq!(store.commit_pending().await, expected.version);
+            Ok(())
+        },
+    };
+    let result = rebuild(
+        &recovery,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::Conflict)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence, fence]);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, original.version]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
 }
 
 struct EmptyFeed(crate::FeedGeneration);

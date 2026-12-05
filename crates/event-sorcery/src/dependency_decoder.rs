@@ -1,10 +1,9 @@
 //! Decode stored events into a projection's typed dependency union.
 
-use std::collections::HashSet;
-use std::marker::PhantomData;
-
 use cqrs_es::DomainEvent;
 use cqrs_es::persist::{EventUpcaster, SerializedEvent};
+use std::collections::HashSet;
+use std::marker::PhantomData;
 
 use crate::{Cons, EntityList, EventSourced, Nil, OneOf, StreamIdentity};
 
@@ -37,7 +36,6 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
 
 /// Failure to configure a decoder or decode an event for a declared dependency.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum DependencyDecodeError {
     /// More than one dependency uses this aggregate type.
     #[error("duplicate dependency aggregate type '{0}'")]
@@ -113,6 +111,7 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
         if stored.aggregate_type != Head::AGGREGATE_TYPE {
             return Ok(Tail::decode(stored, upcasters)?.map(OneOf::There));
         }
+
         let stream = StreamIdentity::new(&stored.aggregate_type, &stored.aggregate_id);
         let id = stored
             .aggregate_id
@@ -130,6 +129,7 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
                 }
             }
         }
+
         let event: Head::Event = serde_json::from_value(stored.payload)
             .map_err(|source| DependencyDecodeError::Payload { stream, source })?;
         if event.event_type() != stored.event_type {

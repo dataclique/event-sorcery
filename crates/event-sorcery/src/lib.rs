@@ -83,6 +83,8 @@
 //! immediately obvious whether code belongs to this crate or
 //! to cqrs-es.
 
+mod committed_event;
+
 #[cfg(doctest)]
 mod configuration_contracts;
 
@@ -122,6 +124,10 @@ pub use event_sorcery_core::{
     MaterializedViewRecoveryStorage, MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 
+pub use committed_event::{
+    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
+    EnvelopeDecodeError, FeedGeneration, HistoryFault, PositionOutOfRange,
+};
 #[doc(hidden)]
 pub use dependency::Cons;
 pub use dependency::Nil;
