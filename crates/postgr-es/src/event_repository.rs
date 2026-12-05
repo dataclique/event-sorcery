@@ -364,7 +364,9 @@ impl PostgresEventRepository {
 
         match transaction.commit().await {
             Ok(()) => Ok(()),
-            Err(error) => Err(write_context.persistence_error(UnknownCommitOutcome::classify(error)?)),
+            Err(error) => {
+                Err(write_context.persistence_error(UnknownCommitOutcome::classify(error)?))
+            }
         }
     }
 }
