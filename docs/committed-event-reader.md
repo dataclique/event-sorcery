@@ -112,19 +112,21 @@ in that transaction. A transaction with no events does not advance the anchor.
 Exhausted position space fails the append without any partial write.
 
 Coverage includes PostgreSQL repository writes, native commands, transactional
-job seeds from dispatch and standalone enqueue, and schema registry events
-appended in the startup recovery transaction. The registry append uses a
-separate transaction-bound repository path and must join the same append-lock
-protocol without opening a second transaction. SQLite covers CQRS repository and
-native/binding commands, dispatch and standalone job writes, and direct
-claim/abandon writers. Any additional job event writer present when an adapter
-integrates the feed must also participate. Custom event tables are outside the
-first feed contract; refuse activation if a writer in the store's replay scope
-can route to an uncovered table. Snapshots and projection updates are not feed
-entries. Before activation each adapter must enumerate the inserting routes and
-covered tables and verify an enforceable fence against older writers and
-uncovered table configurations. The fence must remain in effect on reopen. The
-append lock does not fence a writer that never takes it.
+job seeds from dispatch and standalone enqueue (including encoded enqueue),
+direct job claim and abandon, and schema registry events appended in the startup
+recovery transaction. PostgreSQL job writers acquire the feed fence before
+taking queue locks; claims take the queue table lock before the row lock. The
+registry append uses a separate transaction-bound repository path and must join
+the same append-lock protocol without opening a second transaction. SQLite
+covers CQRS repository and native/binding commands, dispatch and standalone job
+writes, and direct claim/abandon writers. Any additional job event writer
+present when an adapter integrates the feed must also participate. Custom event
+tables are outside the first feed contract; refuse activation if a writer in the
+store's replay scope can route to an uncovered table. Snapshots and projection
+updates are not feed entries. Before activation each adapter must enumerate the
+inserting routes and covered tables and verify an enforceable fence against
+older writers and uncovered table configurations. The fence must remain in
+effect on reopen. The append lock does not fence a writer that never takes it.
 
 ### Uncertain writer commits
 

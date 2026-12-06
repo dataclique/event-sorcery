@@ -1,0 +1,1365 @@
+//! PostgreSQL storage for the committed event feed.
+
+use cqrs_es::persist::{PersistenceError, SerializedEvent};
+use sqlx::{PgConnection, PgExecutor, Postgres, Transaction};
+use std::num::NonZeroUsize;
+
+use event_sorcery::{
+    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
+    EnvelopeDecodeError, FeedGeneration, HistoryFault, StreamIdentity,
+};
+
+use crate::PostgresEventRepository;
+use crate::event_repository::write_error;
+
+pub(crate) struct FeedAppend {
+    generation: String,
+    position: Option<i64>,
+}
+
+impl FeedAppend {
+    pub(crate) async fn lock(
+        connection: &mut PgConnection,
+    ) -> Result<Option<Self>, PersistenceError> {
+        // The inactive marker also serializes activation with compatible writers.
+        let generation: Option<Option<String>> =
+            sqlx::query_scalar("SELECT generation::text FROM committed_feed_lifecycle FOR UPDATE")
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(write_error)?;
+        let generation = generation.flatten();
+        if generation.is_some() {
+            // A serializable writer with a stale snapshot must fail if the
+            // anchor changed while it waited, even before allocating a position.
+            sqlx::query("SELECT singleton FROM committed_feed_anchor FOR UPDATE")
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(write_error)?;
+        }
+
+        let position = match read_head(connection).await {
+            Ok(CommittedHead::Empty { .. }) => None,
+            Ok(CommittedHead::At(anchor)) => {
+                Some(anchor.into_storage().map_err(history_write_error)?.1)
+            }
+            Ok(_) => return Err(history_write_error(HistoryFault::InvalidMetadata)),
+            Err(CommittedReadError::Inactive) => return Ok(None),
+            Err(CommittedReadError::Storage(source)) => return Err(write_error(source).into()),
+            Err(CommittedReadError::IncompleteHistory(fault)) => {
+                return Err(history_write_error(fault));
+            }
+            Err(source) => return Err(PersistenceError::UnknownError(Box::new(source))),
+        };
+        let generation =
+            generation.ok_or_else(|| history_write_error(HistoryFault::InvalidMetadata))?;
+        Ok(Some(Self {
+            generation,
+            position,
+        }))
+    }
+
+    pub(crate) async fn record(
+        &mut self,
+        connection: &mut PgConnection,
+        event: &SerializedEvent,
+    ) -> Result<(), PersistenceError> {
+        let position = self
+            .position
+            .map_or(Some(1), |position| position.checked_add(1))
+            .ok_or_else(|| PersistenceError::UnknownError(Box::new(FeedPositionExhausted)))?;
+        let sequence = i64::try_from(event.sequence).map_err(event_sorcery::EngineError::from)?;
+        sqlx::query(
+            "INSERT INTO committed_events
+                (generation, position, predecessor, aggregate_type, aggregate_id, sequence)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6)",
+        )
+        .bind(&self.generation)
+        .bind(position)
+        .bind(self.position)
+        .bind(&event.aggregate_type)
+        .bind(&event.aggregate_id)
+        .bind(sequence)
+        .execute(&mut *connection)
+        .await
+        .map_err(write_error)?;
+        sqlx::query(
+            "UPDATE committed_feed_anchor SET position = $1 WHERE generation = $2::text::uuid",
+        )
+        .bind(position)
+        .bind(&self.generation)
+        .execute(connection)
+        .await
+        .map_err(write_error)?;
+        self.position = Some(position);
+        Ok(())
+    }
+}
+
+fn history_write_error(fault: HistoryFault) -> PersistenceError {
+    PersistenceError::UnknownError(Box::new(fault))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("committed feed position space exhausted")]
+struct FeedPositionExhausted;
+
+impl PostgresEventRepository {
+    /// Load the envelope at a previously read committed reference.
+    pub async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<SerializedEvent, CommittedReadError<sqlx::Error>> {
+        let mut transaction = self.read_snapshot().await?;
+        let head = read_head(&mut *transaction).await?;
+        let active = match head {
+            CommittedHead::Empty { generation, .. } => generation,
+            CommittedHead::At(anchor) => FeedGeneration::from_storage(anchor.into_storage()?.0),
+            _ => return Err(HistoryFault::InvalidMetadata.into()),
+        };
+        let cursor = reference.position;
+        let (generation, position) = cursor.into_storage()?;
+        if active != FeedGeneration::from_storage(generation) {
+            return Err(CommittedReadError::ForeignGeneration);
+        }
+
+        let (aggregate_type, aggregate_id, sequence): (String, String, i64) = sqlx::query_as(
+            "SELECT aggregate_type, aggregate_id, sequence FROM committed_events
+             WHERE generation = $1::text::uuid AND position = $2",
+        )
+        .bind(generation.to_string())
+        .bind(position)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(CommittedReadError::Storage)?
+        .ok_or(HistoryFault::MissingReference(cursor))?;
+        if aggregate_type != reference.stream.aggregate_type
+            || aggregate_id != reference.stream.aggregate_id
+            || usize::try_from(sequence).ok() != Some(reference.sequence.get())
+        {
+            return Err(HistoryFault::ReferenceMismatch(cursor).into());
+        }
+
+        let (event_type, event_version, payload, metadata) = sqlx::query_as(
+            "SELECT event_type, event_version, payload, metadata FROM events
+             WHERE aggregate_type = $1 AND aggregate_id = $2 AND sequence = $3",
+        )
+        .bind(&aggregate_type)
+        .bind(&aggregate_id)
+        .bind(sequence)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|source| match source {
+            source @ sqlx::Error::ColumnDecode { .. } => HistoryFault::InvalidEnvelope {
+                position: cursor,
+                source: EnvelopeDecodeError::from(source),
+            }
+            .into(),
+            source => CommittedReadError::Storage(source),
+        })?
+        .ok_or(HistoryFault::MissingEnvelope(cursor))?;
+
+        transaction
+            .commit()
+            .await
+            .map_err(CommittedReadError::Storage)?;
+        Ok(SerializedEvent::new(
+            aggregate_id,
+            reference.sequence.get(),
+            aggregate_type,
+            event_type,
+            event_version,
+            payload,
+            metadata,
+        ))
+    }
+
+    /// Read a bounded page of committed event references.
+    pub async fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<sqlx::Error>> {
+        let mut transaction = self.read_snapshot().await?;
+        let head = read_head(&mut *transaction).await?;
+        let (generation, end) = through.into_storage()?;
+        let start = after.map(CommittedPosition::into_storage).transpose()?;
+        let (active, anchor) = match head {
+            CommittedHead::Empty {
+                generation: active, ..
+            } => (active, None),
+            CommittedHead::At(anchor) => {
+                let (active, anchor) = anchor.into_storage()?;
+                (FeedGeneration::from_storage(active), Some(anchor))
+            }
+            _ => return Err(HistoryFault::InvalidMetadata.into()),
+        };
+        if active != FeedGeneration::from_storage(generation)
+            || start.is_some_and(|(candidate, _)| candidate != generation)
+        {
+            return Err(CommittedReadError::ForeignGeneration);
+        }
+        let start = start.map(|(_, position)| position);
+        if anchor.is_none_or(|anchor| end > anchor) || start.is_some_and(|position| position > end)
+        {
+            return Err(CommittedReadError::InvalidRange);
+        }
+        let bound = i64::try_from(limit.get()).map_err(|_| CommittedReadError::InvalidLimit)?;
+        let generation_text = generation.to_string();
+        validate_endpoints(&mut transaction, &generation_text, after, through).await?;
+
+        let rows: Vec<(i64, Option<i64>, String, String, i64)> = sqlx::query_as(
+            "SELECT position, predecessor, aggregate_type, aggregate_id, sequence
+             FROM committed_events
+             WHERE generation = $1::text::uuid AND position > $2 AND position <= $3
+             ORDER BY position LIMIT $4",
+        )
+        .bind(generation_text)
+        .bind(start.unwrap_or(0))
+        .bind(end)
+        .bind(bound)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(CommittedReadError::Storage)?;
+
+        let mut preceding = after;
+        let mut references = Vec::with_capacity(rows.len());
+        for (position, predecessor, aggregate_type, aggregate_id, sequence) in rows {
+            let cursor = CommittedPosition::from_storage(generation, position)?;
+            let predecessor = predecessor
+                .map(|value| CommittedPosition::from_storage(generation, value))
+                .transpose()?;
+            if predecessor != preceding {
+                return Err(HistoryFault::BrokenPredecessor {
+                    expected: preceding,
+                    next: cursor,
+                }
+                .into());
+            }
+            let sequence = usize::try_from(sequence)
+                .ok()
+                .and_then(NonZeroUsize::new)
+                .ok_or(HistoryFault::InvalidMetadata)?;
+            references.push(CommittedEventRef {
+                position: cursor,
+                stream: StreamIdentity::new(aggregate_type, aggregate_id),
+                sequence,
+            });
+            preceding = Some(cursor);
+        }
+        if references.len() < limit.get() && preceding != Some(through) {
+            return Err(HistoryFault::MissingReference(through).into());
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(CommittedReadError::Storage)?;
+        Ok(references)
+    }
+
+    /// Capture the active feed's independently recorded committed boundary.
+    pub async fn committed_head(&self) -> Result<CommittedHead, CommittedReadError<sqlx::Error>> {
+        read_head(&self.pool).await
+    }
+
+    async fn read_snapshot(
+        &self,
+    ) -> Result<Transaction<'static, Postgres>, CommittedReadError<sqlx::Error>> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(CommittedReadError::Storage)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *transaction)
+            .await
+            .map_err(CommittedReadError::Storage)?;
+        Ok(transaction)
+    }
+}
+
+impl CommittedEventReader for PostgresEventRepository {
+    type Error = sqlx::Error;
+
+    async fn committed_head(&self) -> Result<CommittedHead, CommittedReadError<Self::Error>> {
+        Self::committed_head(self).await
+    }
+
+    async fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>> {
+        Self::read_committed(self, after, through, limit).await
+    }
+
+    async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<SerializedEvent, CommittedReadError<Self::Error>> {
+        Self::load_committed(self, reference).await
+    }
+}
+
+async fn validate_endpoints(
+    connection: &mut PgConnection,
+    generation: &str,
+    after: Option<CommittedPosition>,
+    through: CommittedPosition,
+) -> Result<(), CommittedReadError<sqlx::Error>> {
+    for endpoint in after.into_iter().chain([through]) {
+        let (_, position) = endpoint.into_storage()?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM committed_events
+                            WHERE generation = $1::text::uuid AND position = $2)",
+        )
+        .bind(generation)
+        .bind(position)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(CommittedReadError::Storage)?;
+        if !exists {
+            return Err(HistoryFault::MissingBoundary(endpoint).into());
+        }
+    }
+    Ok(())
+}
+
+async fn read_head<'connection>(
+    executor: impl PgExecutor<'connection>,
+) -> Result<CommittedHead, CommittedReadError<sqlx::Error>> {
+    let (generation, anchor_generation, position, target_exists, extra_rows): (
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        bool,
+        bool,
+    ) = sqlx::query_as(
+        r"
+            SELECT lifecycle.generation::text, anchor.generation::text, anchor.position,
+                   EXISTS (SELECT 1 FROM committed_events
+                           WHERE generation = anchor.generation AND position = anchor.position),
+                   EXISTS (SELECT 1 FROM committed_events
+                           WHERE generation = anchor.generation
+                             AND position > COALESCE(anchor.position, 0))
+                   OR EXISTS (SELECT 1 FROM committed_events
+                              WHERE anchor.generation IS NULL OR generation < anchor.generation
+                                 OR generation > anchor.generation)
+            FROM (VALUES (TRUE)) AS singleton(present)
+            LEFT JOIN committed_feed_lifecycle lifecycle ON lifecycle.singleton = singleton.present
+            LEFT JOIN committed_feed_anchor anchor ON anchor.singleton = singleton.present
+            ",
+    )
+    .fetch_one(executor)
+    .await
+    .map_err(CommittedReadError::Storage)?;
+
+    match (generation, anchor_generation, position) {
+        (None, None, _) if !extra_rows => Err(CommittedReadError::Inactive),
+        (Some(_), None, _) => Err(HistoryFault::MissingAnchor.into()),
+        (Some(generation), Some(anchor_generation), position)
+            if generation == anchor_generation =>
+        {
+            if position.is_some() && !target_exists {
+                return Err(HistoryFault::MissingAnchor.into());
+            }
+            if extra_rows {
+                return Err(HistoryFault::InvalidMetadata.into());
+            }
+            let generation = generation
+                .parse()
+                .map_err(|_| HistoryFault::InvalidMetadata)?;
+            match position {
+                None => Ok(CommittedHead::Empty {
+                    generation: FeedGeneration::from_storage(generation),
+                }),
+                Some(position) => Ok(CommittedHead::At(CommittedPosition::from_storage(
+                    generation, position,
+                )?)),
+            }
+        }
+        _ => Err(HistoryFault::InvalidMetadata.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use sqlx::PgPool;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+    use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UnixStream};
+    use tokio::time::timeout;
+
+    use event_sorcery::{
+        CommittedEventReader, CommittedHead, CommittedPosition, CommittedReadError, EventBackend,
+        FeedGeneration, HistoryFault, JobId, JobSeed, plan_test_claim,
+    };
+
+    use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn head_distinguishes_empty_generation_from_missing_anchor(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+        let error = repository.committed_head().await.unwrap_err();
+        assert!(matches!(error, CommittedReadError::Inactive));
+
+        // Seed storage directly to isolate the reader from writer activation.
+        sqlx::query("INSERT INTO committed_feed_lifecycle (generation) VALUES ($1::text::uuid)")
+            .bind(generation)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = repository.committed_head().await.unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::MissingAnchor)
+        ));
+
+        sqlx::query("INSERT INTO committed_feed_anchor (generation) VALUES ($1::text::uuid)")
+            .bind(generation)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let empty_generation: FeedGeneration = serde_json::from_value(json!(generation)).unwrap();
+        assert_eq!(
+            repository.committed_head().await.unwrap(),
+            CommittedHead::Empty {
+                generation: empty_generation
+            }
+        );
+
+        sqlx::query("UPDATE committed_feed_anchor SET position = 9")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = repository.committed_head().await.unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::MissingAnchor)
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn head_uses_the_anchor_and_rejects_a_later_reference(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let first = JobId::new();
+        let second = JobId::new();
+        for job in [first, second] {
+            repository
+                .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
+                .await
+                .unwrap();
+        }
+        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation)
+                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
+             INSERT INTO committed_feed_anchor (generation, position)
+                 SELECT generation, 9 FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let insert_reference = "INSERT INTO committed_events
+                (generation, position, predecessor, aggregate_type, aggregate_id, sequence)
+            SELECT lifecycle.generation, $2, $3, events.aggregate_type, events.aggregate_id, events.sequence
+            FROM events CROSS JOIN committed_feed_lifecycle lifecycle
+            WHERE events.aggregate_id = $1";
+        sqlx::query(insert_reference)
+            .bind(first.to_string())
+            .bind(9_i64)
+            .bind(None::<i64>)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let CommittedHead::At(cursor) = repository.committed_head().await.unwrap() else {
+            panic!("expected a populated head");
+        };
+        assert_eq!(
+            serde_json::to_value(cursor).unwrap(),
+            json!({"generation": generation, "position": 9})
+        );
+
+        sqlx::query(insert_reference)
+            .bind(second.to_string())
+            .bind(15_i64)
+            .bind(9_i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = repository.committed_head().await.unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::InvalidMetadata)
+        ));
+
+        let limit = NonZeroUsize::MIN;
+        let error = repository
+            .read_committed(None, cursor, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::InvalidMetadata)
+        ));
+
+        sqlx::query("UPDATE committed_feed_anchor SET position = 15")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let through = CommittedPosition::from_storage(generation.parse().unwrap(), 15).unwrap();
+        let first_page = repository
+            .read_committed(None, through, limit)
+            .await
+            .unwrap();
+        let [reference] = first_page.as_slice() else {
+            panic!("expected one first-page reference");
+        };
+        assert_eq!(reference.position, cursor);
+        assert_eq!(reference.stream.aggregate_id, first.to_string());
+        assert_eq!(reference.sequence, NonZeroUsize::MIN);
+        let loaded = CommittedEventReader::load_committed(&repository, reference)
+            .await
+            .unwrap();
+        assert_eq!(loaded.aggregate_id, first.to_string());
+        assert_eq!(loaded.aggregate_type, reference.stream.aggregate_type);
+        assert_eq!(loaded.sequence, 1);
+        assert_eq!(loaded.payload["Enqueued"]["kind"], json!("fixture"));
+
+        let mut changed = reference.clone();
+        changed.stream.aggregate_id = second.to_string();
+        let error = repository.load_committed(&changed).await.unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::ReferenceMismatch(position)) if position == cursor)
+        );
+        changed.position = CommittedPosition::from_storage(
+            "c5800eb4-795a-41ce-96bc-8fa5489c7a98".parse().unwrap(),
+            9,
+        )
+        .unwrap();
+        let error = repository.load_committed(&changed).await.unwrap_err();
+        assert!(matches!(error, CommittedReadError::ForeignGeneration));
+        let second_page = repository
+            .read_committed(Some(cursor), through, limit)
+            .await
+            .unwrap();
+        let [reference] = second_page.as_slice() else {
+            panic!("expected one second-page reference");
+        };
+        assert_eq!(reference.position, through);
+        assert_eq!(reference.stream.aggregate_id, second.to_string());
+        assert_eq!(
+            repository
+                .read_committed(None, cursor, NonZeroUsize::new(3).unwrap())
+                .await
+                .unwrap(),
+            first_page
+        );
+
+        verify_page_input_precedence(&repository, cursor, through, changed.position).await;
+
+        // Model storage damage outside the supported write paths.
+        sqlx::query(
+            "ALTER TABLE committed_events
+             DROP CONSTRAINT committed_events_aggregate_type_aggregate_id_sequence_fkey",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM events WHERE aggregate_id = $1")
+            .bind(first.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = repository.load_committed(&first_page[0]).await.unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::MissingEnvelope(position)) if position == cursor)
+        );
+
+        sqlx::query("DELETE FROM committed_events WHERE position = 9")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = repository.load_committed(&first_page[0]).await.unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::MissingReference(position)) if position == cursor)
+        );
+        let error = repository
+            .read_committed(Some(cursor), through, limit)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::MissingBoundary(missing)) if missing == cursor)
+        );
+        let error = repository
+            .read_committed(Some(cursor), cursor, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::MissingBoundary(missing))
+                if missing == cursor
+        ));
+        let error = repository
+            .read_committed(None, through, limit)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CommittedReadError::IncompleteHistory(HistoryFault::BrokenPredecessor { expected: None, next }) if next == through)
+        );
+    }
+
+    async fn verify_page_input_precedence(
+        repository: &PostgresEventRepository,
+        cursor: CommittedPosition,
+        through: CommittedPosition,
+        foreign: CommittedPosition,
+    ) {
+        let limit = NonZeroUsize::MIN;
+        assert_eq!(
+            repository
+                .read_committed(Some(cursor), cursor, limit)
+                .await
+                .unwrap(),
+            []
+        );
+        let error = repository
+            .read_committed(Some(through), cursor, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CommittedReadError::InvalidRange));
+        let (generation, _) = through.into_storage().unwrap();
+        let beyond = CommittedPosition::from_storage(generation, 16).unwrap();
+        let error = repository
+            .read_committed(None, beyond, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CommittedReadError::InvalidRange));
+        let error = repository
+            .read_committed(Some(foreign), beyond, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CommittedReadError::ForeignGeneration));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let missing = CommittedPosition::from_storage(generation, 10).unwrap();
+            let error = repository
+                .read_committed(None, missing, NonZeroUsize::MAX)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CommittedReadError::InvalidLimit));
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn paging_rejects_missing_live_anchor_before_seeking(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+        sqlx::query("INSERT INTO committed_feed_lifecycle (generation) VALUES ($1::text::uuid)")
+            .bind(generation)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let through = CommittedPosition::from_storage(generation.parse().unwrap(), 1).unwrap();
+        let repository = PostgresEventRepository { pool };
+        let error = repository
+            .read_committed(None, through, NonZeroUsize::MIN)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CommittedReadError::IncompleteHistory(HistoryFault::MissingAnchor)
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn enqueue_advances_the_feed_only_when_the_queue_write_commits(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let job = JobId::new();
+        repository
+            .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
+            .await
+            .unwrap();
+        let CommittedHead::At(committed) = repository.committed_head().await.unwrap() else {
+            panic!("successful enqueue must advance the committed head");
+        };
+        let page = repository
+            .read_committed(None, committed, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].stream.aggregate_id, job.to_string());
+
+        sqlx::query("ALTER TABLE job_queue_projection ADD CHECK (kind <> 'rejected')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rejected = JobId::new();
+        let error = repository
+            .enqueue(JobSeed::new(rejected, "rejected", json!({}), 0))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            cqrs_es::persist::PersistenceError::ConnectionError(_)
+        ));
+        assert_eq!(
+            repository.committed_head().await.unwrap(),
+            CommittedHead::At(committed)
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE aggregate_id = $1")
+            .bind(rejected.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn genesis_replay_detects_missing_history_before_a_valid_resume_cursor(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        for label in ["first", "checkpoint", "suffix"] {
+            repository
+                .enqueue(JobSeed::new(JobId::new(), label, json!({}), 0))
+                .await
+                .unwrap();
+        }
+        let CommittedHead::At(head) = repository.committed_head().await.unwrap() else {
+            panic!("expected the boundary of three committed events");
+        };
+        let limit = NonZeroUsize::new(4).unwrap();
+        let history = repository.read_committed(None, head, limit).await.unwrap();
+        let [first, checkpoint, suffix] = history.as_slice() else {
+            panic!("expected three references");
+        };
+        let (generation, position) = first.position.into_storage().unwrap();
+
+        // Inject loss as the database owner, outside the supported writer path.
+        let deleted = sqlx::query(
+            "DELETE FROM committed_events WHERE generation = $1::text::uuid AND position = $2",
+        )
+        .bind(generation.to_string())
+        .bind(position)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+
+        let reopened = PostgresEventRepository { pool };
+        assert_eq!(
+            reopened.committed_head().await.unwrap(),
+            CommittedHead::At(head)
+        );
+        let page = reopened
+            .read_committed(Some(checkpoint.position), head, limit)
+            .await
+            .unwrap();
+        assert_eq!(page.as_slice(), std::slice::from_ref(suffix));
+        let envelope = reopened.load_committed(suffix).await.unwrap();
+        assert_eq!(envelope.payload["Enqueued"]["kind"], json!("suffix"));
+
+        let error = reopened
+            .read_committed(None, head, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::BrokenPredecessor {
+                expected: None,
+                next,
+            }) if next == checkpoint.position
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn definitive_commit_rejection_preserves_the_previous_feed_head(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+            INSERT INTO committed_feed_anchor (generation)
+                SELECT generation FROM committed_feed_lifecycle;
+            CREATE FUNCTION reject_feed_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE check_violation USING MESSAGE = 'reject feed commit';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_feed_commit
+            AFTER INSERT ON committed_events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_feed_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let head = repository.committed_head().await.unwrap();
+        let error = repository
+            .enqueue(JobSeed::new(JobId::new(), "fixture", json!({}), 0))
+            .await
+            .unwrap_err();
+        let cqrs_es::persist::PersistenceError::ConnectionError(source) = error else {
+            panic!("expected a definitive database rejection: {error:?}");
+        };
+        let source = source.downcast_ref::<sqlx::Error>().unwrap();
+        assert_eq!(
+            source.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        assert_eq!(repository.committed_head().await.unwrap(), head);
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 0));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn append_refuses_to_extend_an_anchor_with_missing_history(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation, position)
+                 SELECT generation, 9 FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let error = repository
+            .enqueue(JobSeed::new(JobId::new(), "fixture", json!({}), 0))
+            .await
+            .unwrap_err();
+        let cqrs_es::persist::PersistenceError::UnknownError(source) = error else {
+            panic!("expected a typed history fault: {error:?}");
+        };
+        assert!(matches!(
+            source.downcast_ref::<HistoryFault>(),
+            Some(HistoryFault::MissingAnchor)
+        ));
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 0));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn exhausted_feed_position_rolls_back_the_next_enqueue(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let existing = JobId::new();
+        repository
+            .enqueue(JobSeed::new(existing, "fixture", json!({}), 0))
+            .await
+            .unwrap();
+
+        // A single reference at the storage ceiling is valid: positions may have gaps.
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_events
+                 (generation, position, aggregate_type, aggregate_id, sequence)
+                 SELECT generation, 9223372036854775807, aggregate_type, aggregate_id, sequence
+                 FROM committed_feed_lifecycle CROSS JOIN events;
+             INSERT INTO committed_feed_anchor (generation, position)
+                 SELECT generation, position FROM committed_events;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let head = repository.committed_head().await.unwrap();
+        let CommittedHead::At(position) = head else {
+            panic!("expected a populated feed at the storage ceiling");
+        };
+        let (_, stored_position) = position.into_storage().unwrap();
+        assert_eq!(stored_position, i64::MAX);
+
+        let rejected = JobId::new();
+        let error = repository
+            .enqueue(JobSeed::new(rejected, "fixture", json!({}), 0))
+            .await
+            .unwrap_err();
+        let cqrs_es::persist::PersistenceError::UnknownError(source) = error else {
+            panic!("expected a typed position exhaustion error: {error:?}");
+        };
+        source
+            .downcast_ref::<super::FeedPositionExhausted>()
+            .unwrap();
+        assert_eq!(repository.committed_head().await.unwrap(), head);
+        let rows: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, (1, 1, 1));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn reader_cannot_checkpoint_past_a_writer_paused_at_commit(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+            INSERT INTO committed_feed_anchor (generation)
+                SELECT generation FROM committed_feed_lifecycle;
+            CREATE FUNCTION pause_feed_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(782342, 1);
+                RETURN NULL;
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER pause_feed_commit
+            AFTER INSERT ON committed_events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION pause_feed_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(782342, 1)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        let (first_writer, first_pid) = single_connection_writer(&pool).await;
+        let (second_writer, second_pid) = single_connection_writer(&pool).await;
+        let reader = PostgresEventRepository { pool: pool.clone() };
+        let empty = reader.committed_head().await.unwrap();
+        let first = JobId::new();
+        let second = JobId::new();
+        let first_write = tokio::spawn(async move {
+            first_writer
+                .enqueue(JobSeed::new(first, "first", json!({}), 0))
+                .await
+        });
+        wait_for_blocker(&pool, first_pid, gate_pid).await;
+        let second_write = tokio::spawn(async move {
+            second_writer
+                .enqueue(JobSeed::new(second, "second", json!({}), 0))
+                .await
+        });
+        wait_for_blocker(&pool, second_pid, first_pid).await;
+
+        let head = timeout(Duration::from_secs(5), reader.committed_head())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, empty);
+        gate.commit().await.unwrap();
+        timeout(Duration::from_secs(5), first_write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second_error = timeout(Duration::from_secs(5), second_write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            second_error,
+            cqrs_es::persist::PersistenceError::OptimisticLockError
+        ));
+
+        let CommittedHead::At(first_head) = reader.committed_head().await.unwrap() else {
+            panic!("expected the first writer's committed boundary");
+        };
+        reader
+            .enqueue(JobSeed::new(second, "second", json!({}), 0))
+            .await
+            .unwrap();
+        let CommittedHead::At(second_head) = reader.committed_head().await.unwrap() else {
+            panic!("expected a new boundary after the second write");
+        };
+        let prefix = reader
+            .read_committed(None, first_head, NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        let suffix = reader
+            .read_committed(Some(first_head), second_head, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(prefix[0].stream.aggregate_id, first.to_string());
+        assert_eq!(suffix[0].stream.aggregate_id, second.to_string());
+
+        // Inject loss of the live tail without touching the older boundary.
+        let (generation, position) = second_head.into_storage().unwrap();
+        let deleted = sqlx::query(
+            "DELETE FROM committed_events WHERE generation = $1::text::uuid AND position = $2",
+        )
+        .bind(generation.to_string())
+        .bind(position)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+        let error = reader
+            .read_committed(Some(first_head), first_head, NonZeroUsize::MIN)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommittedReadError::IncompleteHistory(HistoryFault::MissingAnchor)
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn cancelling_enqueue_before_commit_leaves_no_visible_feed_update(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let reader = PostgresEventRepository { pool: pool.clone() };
+        let previous_head = reader.committed_head().await.unwrap();
+
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE job_queue_projection IN SHARE MODE")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        let (writer, writer_pid) = single_connection_writer(&pool).await;
+        let job = JobId::new();
+        let write = tokio::spawn(async move {
+            writer
+                .enqueue(JobSeed::new(job, "cancelled", json!({}), 0))
+                .await
+        });
+        wait_for_blocker(&pool, writer_pid, gate_pid).await;
+        assert_eq!(reader.committed_head().await.unwrap(), previous_head);
+
+        write.abort();
+        assert!(write.await.unwrap_err().is_cancelled());
+        gate.commit().await.unwrap();
+        assert_eq!(reader.committed_head().await.unwrap(), previous_head);
+
+        // The same identity can now be written, proving the cancelled transaction
+        // did not leave an event, feed reference, or queue row behind.
+        timeout(
+            Duration::from_secs(5),
+            reader.enqueue(JobSeed::new(job, "replacement", json!({}), 0)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
+            panic!("expected a committed replacement");
+        };
+        let page = reader
+            .read_committed(None, head, NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        let [reference] = page.as_slice() else {
+            panic!("expected only the replacement reference");
+        };
+        assert_eq!(reference.stream.aggregate_id, job.to_string());
+        let event = reader.load_committed(reference).await.unwrap();
+        assert_eq!(event.payload["Enqueued"]["kind"], json!("replacement"));
+    }
+
+    async fn provision_committed_job_feed(pool: &PgPool) {
+        MIGRATOR.run(pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let job = JobId::new();
+        let result = without_commit_response(&pool, async |writer_pool| {
+            PostgresEventRepository { pool: writer_pool }
+                .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+                .await
+        })
+        .await;
+        assert_unknown_job_commit(result.unwrap_err());
+        assert_durable_job_write(pool, job, &[(1, "JobEnqueued")], (1, "pending", None)).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_encoded_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let job = JobId::new();
+        let seed = JobSeed::new(job, "ack-lost", json!({}), 0);
+        let result = without_commit_response(&pool, async |writer_pool| {
+            PostgresBackend { pool: writer_pool }
+                .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
+                .await
+        })
+        .await;
+        let PostgresBackendError::Persistence(error) = result.unwrap_err() else {
+            panic!("expected a persistence error from encoded enqueue");
+        };
+        assert_unknown_job_commit(error);
+        assert_durable_job_write(pool, job, &[(1, "JobEnqueued")], (1, "pending", None)).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_claim_without_acknowledgement_reports_unknown(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let job = JobId::new();
+        let job_key = job.to_string();
+        PostgresEventRepository { pool: pool.clone() }
+            .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+            .await
+            .unwrap();
+
+        let result = without_commit_response(&pool, async |writer_pool| {
+            PostgresBackend { pool: writer_pool }
+                .claim(&job_key, |read| {
+                    plan_test_claim(&job_key, read, 0, 1_000, 2)
+                })
+                .await
+        })
+        .await;
+        let Err(PostgresBackendError::Persistence(error)) = result else {
+            panic!("expected a persistence error from claim");
+        };
+        assert_unknown_job_commit(error);
+        assert_durable_job_write(
+            pool,
+            job,
+            &[(1, "JobEnqueued"), (2, "JobClaimed")],
+            (2, "claimed", Some(1_000)),
+        )
+        .await;
+    }
+
+    async fn without_commit_response<Output>(
+        pool: &PgPool,
+        write: impl AsyncFnOnce(PgPool) -> Output,
+    ) -> Output {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = pool.connect_options();
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username(upstream.get_username())
+            .database(upstream.get_database().unwrap())
+            .ssl_mode(PgSslMode::Disable);
+        let exchange = async {
+            let (client, _) = listener.accept().await.unwrap();
+            let upstream_port = upstream.get_port();
+            if let Some(directory) = upstream.get_socket() {
+                let socket = directory.join(format!(".s.PGSQL.{upstream_port}"));
+                lose_commit_response(client, UnixStream::connect(socket).await.unwrap()).await
+            } else {
+                let server = TcpStream::connect((upstream.get_host(), upstream_port))
+                    .await
+                    .unwrap();
+                lose_commit_response(client, server).await
+            }
+        };
+        let client = async {
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            write(pool).await
+        };
+        let (response, result) = timeout(
+            Duration::from_secs(10),
+            Box::pin(async { tokio::join!(exchange, client) }),
+        )
+        .await
+        .expect("the commit exchange must finish");
+        response.expect("PostgreSQL must send successful COMMIT before the connection closes");
+        result
+    }
+
+    fn assert_unknown_job_commit(error: cqrs_es::persist::PersistenceError) {
+        let cqrs_es::persist::PersistenceError::UnknownError(source) = error else {
+            panic!("expected an unknown commit outcome: {error:?}");
+        };
+        source
+            .downcast_ref::<crate::UnknownCommitOutcome>()
+            .unwrap();
+    }
+
+    async fn assert_durable_job_write(
+        pool: PgPool,
+        job: JobId,
+        expected_events: &[(usize, &str)],
+        expected_queue: (i64, &str, Option<i64>),
+    ) {
+        let reader = PostgresEventRepository { pool };
+        let CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
+            panic!("the committed transaction must advance the feed");
+        };
+        let limit = NonZeroUsize::new(expected_events.len() + 1).unwrap();
+        let page = reader.read_committed(None, head, limit).await.unwrap();
+        let job_key = job.to_string();
+        assert_eq!(page.len(), expected_events.len());
+        assert_eq!(page.last().unwrap().position, head);
+        for (reference, &(sequence, event_type)) in page.iter().zip(expected_events) {
+            assert_eq!(reference.stream.aggregate_type, "job");
+            assert_eq!(reference.stream.aggregate_id, job_key);
+            let event = reader.load_committed(reference).await.unwrap();
+            assert_eq!(event.sequence, sequence);
+            assert_eq!(event.event_type, event_type);
+            if event_type == "JobEnqueued" {
+                assert_eq!(event.payload["Enqueued"]["kind"], json!("ack-lost"));
+            }
+        }
+        let event_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE aggregate_type = 'job' AND aggregate_id = $1",
+        )
+        .bind(&job_key)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap();
+        assert_eq!(usize::try_from(event_count).unwrap(), expected_events.len());
+        let (version, status, lease): (i64, String, Option<i64>) = sqlx::query_as(
+            "SELECT version, status, lease_until FROM job_queue_projection WHERE view_id = $1",
+        )
+        .bind(&job_key)
+        .fetch_one(&reader.pool)
+        .await
+        .unwrap();
+        assert_eq!((version, status.as_str(), lease), expected_queue);
+    }
+
+    async fn lose_commit_response(
+        client: TcpStream,
+        server: impl AsyncRead + AsyncWrite + Unpin,
+    ) -> io::Result<()> {
+        let (mut requests, mut responses) = client.into_split();
+        let (mut incoming, mut outgoing) = io::split(server);
+        tokio::select! {
+            result = io::copy(&mut requests, &mut outgoing) => {
+                result?;
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+            result = async {
+                loop {
+                    let tag = incoming.read_u8().await?;
+                    let length = incoming.read_u32().await?;
+                    let body_length = length.checked_sub(4).filter(|size| *size <= 1_048_576)
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    let size = usize::try_from(body_length).map_err(io::Error::other)?;
+                    let mut body = vec![0; size];
+                    incoming.read_exact(&mut body).await?;
+                    if tag == b'C' && body == b"COMMIT\0" {
+                        return Ok(());
+                    }
+                    responses.write_u8(tag).await?;
+                    responses.write_u32(length).await?;
+                    responses.write_all(&body).await?;
+                }
+            } => result,
+        }
+    }
+
+    async fn single_connection_writer(pool: &PgPool) -> (PostgresEventRepository, i32) {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        (PostgresEventRepository { pool }, pid)
+    }
+
+    async fn wait_for_blocker(pool: &PgPool, waiter: i32, blocker: i32) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let blockers: Vec<i32> = sqlx::query_scalar("SELECT pg_blocking_pids($1)")
+                    .bind(waiter)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                if blockers.contains(&blocker) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the expected PostgreSQL lock contention must occur");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn migration_does_not_attest_freshness(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let rows: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM committed_feed_lifecycle),
+                    (SELECT count(*) FROM committed_feed_anchor),
+                    (SELECT count(*) FROM committed_events)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(rows, (0, 0, 0));
+    }
+}
