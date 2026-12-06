@@ -20,6 +20,22 @@ startup nor a public job-queue recovery entry point.
 | `PostgresViewBackend`     | Native view queries and retained-history projection recovery.            |
 | `MIGRATOR`                | Canonical PostgreSQL library-storage migrations.                         |
 
+## Committed feed
+
+Use the feed only on a freshly provisioned database. A trusted database owner
+calls `provision_committed_feed` with a maintenance pool, a new database name,
+and an existing non-owner runtime login. The function installs the framework
+schema and grants the runtime login read access and access to the protected
+writer routines. Running `MIGRATOR` alone does not mark a store as fresh.
+
+The owner calls `activate_committed_feed` on the provisioned database before
+starting the application. This creates the feed generation and its empty anchor
+in one transaction. On startup and reopen, use the restricted runtime pool and
+call `verify_committed_feed_writer` and `verify_committed_feed` before building
+stores. Do not run migrations from the runtime pool. A failed reopen does not
+create another generation. Applications grant any additional privileges for
+their own projection tables separately.
+
 ## Native stores
 
 Bootstrap library storage before building stores. The application owns the
