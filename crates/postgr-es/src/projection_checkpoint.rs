@@ -25,6 +25,16 @@ pub struct ProjectionConfiguration {
     pub inputs: Value,
 }
 
+/// A recoverable executable definition and its durable identity.
+pub struct VersionedDefinition<Model: Projection> {
+    /// Schema version supported by this fold and decoder.
+    pub schema_version: NonZeroU64,
+    /// Durable configuration revision supported by this definition.
+    pub revision: &'static str,
+    /// Recovers the executable definition from durable inputs.
+    pub recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
+}
+
 /// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
 pub struct PostgresProjectionAdapter<Reader, Model: Projection> {
     store: CheckpointStore,
@@ -55,8 +65,16 @@ where
         token: RegistrationToken,
         limit: NonZeroUsize,
         configuration: ProjectionConfiguration,
-        recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
+        definition: VersionedDefinition<Model>,
     ) -> Result<Self, PublishError> {
+        let VersionedDefinition {
+            schema_version,
+            revision,
+            recover,
+        } = definition;
+        if configuration.schema_version != schema_version || configuration.revision != revision {
+            return Err(PublishError::IncompatibleConfiguration);
+        }
         let reader = crate::PostgresEventRepository { pool: pool.clone() };
         Self::bind(
             pool,
@@ -1141,17 +1159,25 @@ mod tests {
         .await
         .unwrap();
 
-        let bind = || {
+        let bind = |revision| {
             super::PostgresProjectionAdapter::bind_to_store(
                 pool.clone(),
                 ID,
                 event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
                 std::num::NonZeroUsize::MIN,
                 configuration(),
-                |_| recover_without_upcasters(Totals),
+                super::VersionedDefinition {
+                    schema_version: std::num::NonZeroU64::MIN,
+                    revision,
+                    recover: |_| recover_without_upcasters(Totals),
+                },
             )
         };
-        let adapter = bind().await.unwrap();
+        assert!(matches!(
+            bind("replacement").await,
+            Err(PublishError::IncompatibleConfiguration)
+        ));
+        let adapter = bind("initial").await.unwrap();
         assert_eq!(adapter.load().await.unwrap(), None);
         let initial = adapter.catch_up().await.unwrap();
         let uuid = generation.parse().unwrap();
@@ -1175,7 +1201,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let reopened = bind().await.unwrap();
+        let reopened = bind("initial").await.unwrap();
         assert_eq!(reopened.load().await.unwrap(), Some(initial));
         let resumed = reopened.catch_up().await.unwrap();
         assert_eq!(resumed.version.0.get(), 3);
