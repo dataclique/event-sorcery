@@ -21,21 +21,12 @@ impl FeedAppend {
     pub(crate) async fn lock(
         connection: &mut PgConnection,
     ) -> Result<Option<Self>, PersistenceError> {
-        // The inactive marker also serializes activation with compatible writers.
-        let generation: Option<Option<String>> =
-            sqlx::query_scalar("SELECT generation::text FROM committed_feed_lifecycle FOR UPDATE")
-                .fetch_optional(&mut *connection)
+        // Lock lifecycle and anchor without granting the feed writer direct updates.
+        let generation: Option<String> =
+            sqlx::query_scalar("SELECT public.lock_committed_feed()::text")
+                .fetch_one(&mut *connection)
                 .await
                 .map_err(write_error)?;
-        let generation = generation.flatten();
-        if generation.is_some() {
-            // A serializable writer with a stale snapshot must fail if the
-            // anchor changed while it waited, even before allocating a position.
-            sqlx::query("SELECT singleton FROM committed_feed_anchor FOR UPDATE")
-                .fetch_optional(&mut *connection)
-                .await
-                .map_err(write_error)?;
-        }
 
         let position = match read_head(connection).await {
             Ok(CommittedHead::Empty { .. }) => None,
@@ -400,6 +391,31 @@ mod tests {
     };
 
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn ordinary_migrations_install_only_a_private_feed_lock(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let lock: (bool, String, bool) = sqlx::query_as(
+            "SELECT routine.prosecdef, routine.proconfig[1], EXISTS (
+                 SELECT 1 FROM pg_catalog.aclexplode(routine.proacl) acl
+                 WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+             )
+             FROM pg_catalog.pg_proc routine
+             WHERE routine.oid = pg_catalog.to_regprocedure('public.lock_committed_feed()')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            lock,
+            (true, "search_path=pg_catalog, pg_temp".into(), false)
+        );
+        let markers: i64 = sqlx::query_scalar("SELECT count(*) FROM committed_feed_lifecycle")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(markers, 0);
+    }
 
     #[sqlx::test(migrations = false)]
     async fn head_distinguishes_empty_generation_from_missing_anchor(pool: PgPool) {
