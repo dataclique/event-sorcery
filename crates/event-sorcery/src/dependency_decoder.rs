@@ -7,21 +7,30 @@ use std::marker::PhantomData;
 
 use crate::{Cons, EntityList, EventSourced, Nil, OneOf, StreamIdentity};
 
+/// One upcaster and the stored aggregate type to which it applies.
+pub struct ScopedUpcaster {
+    /// Stored aggregate type, not the event type inspected by the upcaster.
+    pub aggregate_type: &'static str,
+    /// Transformation applied in registration order within this aggregate.
+    pub upcaster: Box<dyn EventUpcaster>,
+}
+
 /// Decodes events for a declared dependency list using ordered CQRS upcasters.
 pub struct DependencyDecoder<Dependencies> {
-    upcasters: Vec<Box<dyn EventUpcaster>>,
+    upcasters: Vec<ScopedUpcaster>,
     dependencies: PhantomData<fn() -> Dependencies>,
 }
 
 impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
     /// Prepare a decoder with CQRS upcasters in application order.
+    /// Each upcaster runs only for its specified stored aggregate type.
     ///
     /// For deterministic replay, reconstruct an equivalent ordered upcaster chain
     /// from immutable, versioned inputs. Upcaster selection and transformation must
     /// not depend on the clock, mutable settings, current state, or external effects.
     ///
     /// Returns an error if two dependencies declare the same stored aggregate type.
-    pub fn new(upcasters: Vec<Box<dyn EventUpcaster>>) -> Result<Self, DependencyDecodeError> {
+    pub fn new(upcasters: Vec<ScopedUpcaster>) -> Result<Self, DependencyDecodeError> {
         Dependencies::validate(&mut HashSet::new())?;
         Ok(Self {
             upcasters,
@@ -97,7 +106,7 @@ pub trait DecodeDependencies: EntityList {
     /// Dispatch one stored envelope through the generated dependency list.
     fn decode(
         stored: SerializedEvent,
-        upcasters: &[Box<dyn EventUpcaster>],
+        upcasters: &[ScopedUpcaster],
     ) -> Result<Option<Self::Event>, DependencyDecodeError>;
 }
 
@@ -108,7 +117,7 @@ impl DecodeDependencies for Nil {
 
     fn decode(
         _stored: SerializedEvent,
-        _upcasters: &[Box<dyn EventUpcaster>],
+        _upcasters: &[ScopedUpcaster],
     ) -> Result<Option<Self::Event>, DependencyDecodeError> {
         Ok(None)
     }
@@ -126,7 +135,7 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
 
     fn decode(
         mut stored: SerializedEvent,
-        upcasters: &[Box<dyn EventUpcaster>],
+        upcasters: &[ScopedUpcaster],
     ) -> Result<Option<Self::Event>, DependencyDecodeError> {
         if stored.aggregate_type != Head::AGGREGATE_TYPE {
             return Ok(Tail::decode(stored, upcasters)?.map(OneOf::There));
@@ -138,8 +147,14 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
             .parse::<Head::Id>()
             .map_err(|_| DependencyDecodeError::InvalidId(stream.clone()))?;
         let sequence = stored.sequence;
-        for upcaster in upcasters {
-            if upcaster.can_upcast(&stored.event_type, &stored.event_version) {
+        for ScopedUpcaster {
+            aggregate_type,
+            upcaster,
+        } in upcasters
+        {
+            if *aggregate_type == Head::AGGREGATE_TYPE
+                && upcaster.can_upcast(&stored.event_type, &stored.event_version)
+            {
                 stored = upcaster.upcast(stored);
                 if stored.aggregate_type != stream.aggregate_type
                     || stored.aggregate_id != stream.aggregate_id
