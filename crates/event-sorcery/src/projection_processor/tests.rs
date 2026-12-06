@@ -814,6 +814,67 @@ async fn empty_feed_publishes_default_once_and_rejects_incompatible_saved_state(
     }
 }
 
+struct UnreloadableDefault;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Ratio(f64);
+
+impl Default for Ratio {
+    fn default() -> Self {
+        Self(f64::NAN)
+    }
+}
+
+impl Dependent for UnreloadableDefault {
+    type Dependencies = Nil;
+}
+
+impl Projection for UnreloadableDefault {
+    type Payload = Ratio;
+    type Error = Never;
+
+    fn apply(&self, _payload: &Ratio, event: Never) -> Result<Ratio, Never> {
+        match event {}
+    }
+}
+
+#[tokio::test]
+async fn catch_up_and_rebuild_refuse_to_publish_unreloadable_payloads() {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let reader = EmptyFeed(crate::FeedGeneration::from_storage(generation));
+    let token = RegistrationToken(Ulid::new());
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    for rebuilding in [false, true] {
+        let store = MemoryRow {
+            token,
+            row: Mutex::new(None),
+        };
+        let result = if rebuilding {
+            rebuild(
+                &reader,
+                &store,
+                token,
+                &UnreloadableDefault,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+        } else {
+            catch_up(
+                &reader,
+                &store,
+                token,
+                &UnreloadableDefault,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+        };
+        assert!(matches!(result, Err(CatchUpError::EncodePayload(source)) if source.is_data()));
+        assert_eq!(store.load(token).await.unwrap(), None);
+    }
+}
+
 struct NoDependencies;
 
 impl Dependent for NoDependencies {
