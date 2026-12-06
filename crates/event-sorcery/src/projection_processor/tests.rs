@@ -1,0 +1,899 @@
+//! Exercise replay through the shared reader and decoder contracts.
+
+use cqrs_es::persist::SerializedEvent;
+use serde_json::json;
+use std::future::{Future, ready};
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
+use ulid::Ulid;
+
+use super::{
+    Candidate, CatchUpError, CatchUpStorage, PublishedRow, RegistrationToken, ReplayError,
+    RowFence, WriteVersion, catch_up, fold_page, rebuild, replay_page,
+};
+use crate::{
+    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
+    DependencyDecoder, Dependent, HistoryFault, Never, Nil, Projection, StreamIdentity,
+};
+
+struct MissingEnvelope;
+
+impl CommittedEventReader for MissingEnvelope {
+    type Error = Never;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
+        ready(Err(CommittedReadError::Inactive))
+    }
+
+    fn read_committed(
+        &self,
+        _: Option<CommittedPosition>,
+        _: CommittedPosition,
+        _: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>> {
+        ready(Err(CommittedReadError::Inactive))
+    }
+
+    fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
+        ready(Err(HistoryFault::MissingEnvelope(reference.position).into()))
+    }
+}
+
+struct IrrelevantPage(CommittedEventRef);
+
+impl CommittedEventReader for IrrelevantPage {
+    type Error = Never;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
+        ready(Ok(CommittedHead::At(self.0.position)))
+    }
+
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>> {
+        assert_eq!(through, self.0.position);
+        assert_eq!(limit, NonZeroUsize::MIN);
+        ready(Ok(after.map_or_else(
+            || vec![self.0.clone()],
+            |checkpoint| {
+                assert_eq!(checkpoint, through);
+                vec![]
+            },
+        )))
+    }
+
+    fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
+        assert_eq!(reference, &self.0);
+        Self::load_envelope(reference)
+    }
+}
+
+impl IrrelevantPage {
+    fn load_envelope(
+        reference: &CommittedEventRef,
+    ) -> std::future::Ready<Result<SerializedEvent, CommittedReadError<Never>>> {
+        ready(Ok(SerializedEvent::new(
+            reference.stream.aggregate_id.clone(),
+            reference.sequence.get(),
+            reference.stream.aggregate_type.clone(),
+            "UnrelatedEvent".into(),
+            "1".into(),
+            json!({}),
+            json!({}),
+        )))
+    }
+}
+
+struct GrowingFeed {
+    references: [CommittedEventRef; 3],
+    head_reads: AtomicUsize,
+}
+
+impl CommittedEventReader for GrowingFeed {
+    type Error = Never;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
+        let calls = self.head_reads.fetch_add(1, Ordering::Relaxed);
+        let boundary = if calls == 0 {
+            &self.references[1]
+        } else {
+            &self.references[2]
+        };
+        ready(Ok(CommittedHead::At(boundary.position)))
+    }
+
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>> {
+        let start = after.map_or(0, |cursor| {
+            self.references
+                .iter()
+                .position(|reference| reference.position == cursor)
+                .unwrap()
+                + 1
+        });
+        let end = self
+            .references
+            .iter()
+            .position(|reference| reference.position == through)
+            .unwrap()
+            + 1;
+        assert_eq!(limit, NonZeroUsize::MIN);
+        let expected_boundary = if self.head_reads.load(Ordering::Relaxed) == 1 {
+            self.references[1].position
+        } else {
+            self.references[2].position
+        };
+        assert_eq!(through, expected_boundary);
+        ready(Ok(self.references[start..end]
+            .iter()
+            .take(limit.get())
+            .cloned()
+            .collect()))
+    }
+
+    fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
+        assert!(self.references.contains(reference));
+        IrrelevantPage::load_envelope(reference)
+    }
+}
+
+struct MemoryRow {
+    token: RegistrationToken,
+    row: Mutex<Option<PublishedRow>>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum MemoryError {
+    #[error("stale registration")]
+    Stale,
+    #[error("changed row fence")]
+    Conflict,
+    #[error("publication outcome is unknown")]
+    UnknownCommit,
+}
+
+impl CatchUpStorage for MemoryRow {
+    type Error = MemoryError;
+
+    fn load(
+        &self,
+        token: RegistrationToken,
+    ) -> impl Future<Output = Result<Option<PublishedRow>, MemoryError>> + Send {
+        ready(if token == self.token {
+            Ok(self.row.lock().unwrap().clone())
+        } else {
+            Err(MemoryError::Stale)
+        })
+    }
+
+    fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> impl Future<Output = Result<WriteVersion, MemoryError>> + Send {
+        ready((|| {
+            if token != self.token {
+                return Err(MemoryError::Stale);
+            }
+            let mut row = self.row.lock().unwrap();
+            let expected = row
+                .as_ref()
+                .map_or(RowFence::Absent, |row| RowFence::At(row.version));
+            if fence != expected {
+                return Err(MemoryError::Conflict);
+            }
+            let version = row
+                .as_ref()
+                .map_or(NonZeroU64::MIN, |row| row.version.0.checked_add(1).unwrap());
+            let version = WriteVersion(version);
+            *row = Some(PublishedRow {
+                version,
+                state: candidate,
+            });
+            drop(row);
+            Ok(version)
+        })())
+    }
+}
+
+#[tokio::test]
+async fn catch_up_publishes_irrelevant_page_once_and_resumes_without_rewriting() {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let position = CommittedPosition::from_storage(generation, 9).unwrap();
+    let reader = IrrelevantPage(CommittedEventRef {
+        position,
+        stream: StreamIdentity::new("Undeclared", "example"),
+        sequence: NonZeroUsize::MIN,
+    });
+    let token = RegistrationToken(Ulid::new());
+    let store = MemoryRow {
+        token,
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::MIN),
+        state: Candidate {
+            generation: crate::FeedGeneration::from_storage(generation),
+            checkpoint: Some(position),
+            payload: json!(null),
+        },
+    };
+
+    let first = catch_up(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert_eq!(first.unwrap(), expected);
+    assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
+    // An operation that read absence before the first publication cannot overwrite it.
+    assert_eq!(
+        store
+            .publish(token, RowFence::Absent, expected.state.clone())
+            .await,
+        Err(MemoryError::Conflict)
+    );
+    let resumed = catch_up(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert_eq!(resumed.unwrap(), expected);
+
+    let stale = RegistrationToken(Ulid::new());
+    let error = catch_up(
+        &reader,
+        &store,
+        stale,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        super::CatchUpError::Load(MemoryError::Stale)
+    ));
+    assert_eq!(store.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn catch_up_keeps_one_boundary_across_gaps_and_resumes_on_the_next_run() {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let [first, captured, later] =
+        [2, 9, 21].map(|position| CommittedPosition::from_storage(generation, position).unwrap());
+    let reader = GrowingFeed {
+        references: [first, captured, later].map(|position| CommittedEventRef {
+            position,
+            stream: StreamIdentity::new("Undeclared", "example"),
+            sequence: NonZeroUsize::MIN,
+        }),
+        head_reads: AtomicUsize::new(0),
+    };
+    let token = RegistrationToken(Ulid::new());
+    let store = MemoryRow {
+        token,
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    for (boundary, version, head_reads) in [(captured, 2, 1), (later, 3, 2)] {
+        let row = catch_up(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.state.checkpoint, Some(boundary));
+        assert_eq!(row.version.0.get(), version);
+        assert_eq!(store.load(token).await.unwrap(), Some(row));
+        assert_eq!(reader.head_reads.load(Ordering::Relaxed), head_reads);
+    }
+}
+
+struct LaterPage<BeforeEnvelope> {
+    feed: GrowingFeed,
+    before_envelope: BeforeEnvelope,
+}
+
+impl<BeforeEnvelope, Wait> CommittedEventReader for LaterPage<BeforeEnvelope>
+where
+    BeforeEnvelope: Fn(CommittedPosition) -> Wait + Sync,
+    Wait: Future<Output = Result<(), CommittedReadError<Never>>> + Send,
+{
+    type Error = Never;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
+        self.feed.committed_head()
+    }
+
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>> {
+        self.feed.read_committed(after, through, limit)
+    }
+
+    async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<SerializedEvent, CommittedReadError<Never>> {
+        if reference == &self.feed.references[1] {
+            (self.before_envelope)(reference.position).await?;
+        }
+        self.feed.load_committed(reference).await
+    }
+}
+
+fn rebuild_fixture() -> (GrowingFeed, MemoryRow, PublishedRow) {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let feed = GrowingFeed {
+        references: [2, 9, 21].map(|position| CommittedEventRef {
+            position: CommittedPosition::from_storage(generation, position).unwrap(),
+            stream: StreamIdentity::new("Undeclared", position.to_string()),
+            sequence: NonZeroUsize::MIN,
+        }),
+        head_reads: AtomicUsize::new(0),
+    };
+    let original = PublishedRow {
+        version: WriteVersion(NonZeroU64::MIN),
+        state: Candidate {
+            generation: crate::FeedGeneration::from_storage(generation),
+            checkpoint: None,
+            payload: json!(null),
+        },
+    };
+    let store = MemoryRow {
+        token: RegistrationToken(Ulid::new()),
+        row: Mutex::new(Some(original.clone())),
+    };
+    (feed, store, original)
+}
+
+#[tokio::test]
+async fn rebuild_later_page_failure_preserves_the_published_row() {
+    let (feed, store, original) = rebuild_fixture();
+    let missing = feed.references[1].position;
+    let reader = LaterPage {
+        feed,
+        before_envelope: |position| ready(Err(HistoryFault::MissingEnvelope(position).into())),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let error = rebuild(
+        &reader,
+        &store,
+        store.token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        super::CatchUpError::Replay(ReplayError::Envelope { position, .. }) if position == missing
+    ));
+    assert_eq!(store.load(store.token).await.unwrap(), Some(original));
+}
+
+#[tokio::test]
+async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
+    let (feed, store, original) = rebuild_fixture();
+    let waiting = Notify::new();
+    let resume = Notify::new();
+    let catch_up_reader = GrowingFeed {
+        references: feed.references.clone(),
+        head_reads: AtomicUsize::new(1),
+    };
+    let newer_position = catch_up_reader.references[2].position;
+    let reader = LaterPage {
+        feed,
+        before_envelope: |_| async {
+            waiting.notify_one();
+            resume.notified().await;
+            Ok(())
+        },
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let (rebuild_result, newer) = tokio::join!(
+        rebuild(
+            &reader,
+            &store,
+            store.token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        ),
+        async {
+            waiting.notified().await;
+            assert_eq!(store.load(store.token).await.unwrap(), Some(original));
+            let newer = catch_up(
+                &catch_up_reader,
+                &store,
+                store.token,
+                &NoDependencies,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            resume.notify_one();
+            newer
+        }
+    );
+
+    assert!(matches!(
+        rebuild_result.unwrap_err(),
+        super::CatchUpError::Publish(MemoryError::Conflict)
+    ));
+    assert_eq!(newer.state.checkpoint, Some(newer_position));
+    assert_eq!(store.load(store.token).await.unwrap(), Some(newer));
+}
+
+enum UnacknowledgedPublication {
+    Abort,
+    Commit,
+    InFlight,
+}
+
+struct UncertainStore {
+    durable: MemoryRow,
+    first_outcome: Mutex<Option<UnacknowledgedPublication>>,
+    pending: Mutex<Option<(RowFence, Candidate)>>,
+    attempts: Mutex<Vec<RowFence>>,
+    loads: Mutex<Vec<WriteVersion>>,
+}
+
+impl UncertainStore {
+    fn new(durable: MemoryRow, outcome: UnacknowledgedPublication) -> Self {
+        Self {
+            durable,
+            first_outcome: Mutex::new(Some(outcome)),
+            pending: Mutex::new(None),
+            attempts: Mutex::new(Vec::new()),
+            loads: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn commit_pending(&self) -> WriteVersion {
+        let (fence, candidate) = self.pending.lock().unwrap().take().unwrap();
+        self.durable
+            .publish(self.durable.token, fence, candidate)
+            .await
+            .unwrap()
+    }
+}
+
+impl CatchUpStorage for UncertainStore {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        let row = self.durable.load(token).await?;
+        if let Some(row) = &row {
+            self.loads.lock().unwrap().push(row.version);
+        }
+        Ok(row)
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        self.attempts.lock().unwrap().push(fence);
+        let outcome = self.first_outcome.lock().unwrap().take();
+        use UnacknowledgedPublication::{Abort, Commit, InFlight};
+
+        match outcome {
+            Some(Abort) => Err(MemoryError::UnknownCommit),
+            Some(Commit) => {
+                self.durable.publish(token, fence, candidate).await?;
+                Err(MemoryError::UnknownCommit)
+            }
+            Some(InFlight) => {
+                *self.pending.lock().unwrap() = Some((fence, candidate));
+                Err(MemoryError::UnknownCommit)
+            }
+            None => self.durable.publish(token, fence, candidate).await,
+        }
+    }
+}
+
+fn uncertain_fixture(
+    outcome: UnacknowledgedPublication,
+) -> (GrowingFeed, UncertainStore, PublishedRow) {
+    let (reader, durable, mut original) = rebuild_fixture();
+    original.state.checkpoint = Some(reader.references[1].position);
+    original.state.payload = json!(41);
+    *durable.row.lock().unwrap() = Some(original.clone());
+    (reader, UncertainStore::new(durable, outcome), original)
+}
+
+#[tokio::test]
+async fn rebuild_after_unconfirmed_abort_rereads_and_captures_a_fresh_head() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::Abort);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let run = || {
+        rebuild(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+    };
+    let fence = RowFence::At(original.version);
+
+    assert!(matches!(
+        run().await.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(original.clone())
+    );
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            checkpoint: Some(reader.references[2].position),
+            payload: json!(null),
+            ..original.state
+        },
+    };
+    assert_eq!(run().await.unwrap(), expected);
+    assert_eq!(reader.head_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(*store.attempts.lock().unwrap(), [fence, fence]);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, original.version]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn catch_up_after_unacknowledged_rebuild_commit_keeps_the_durable_row() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::Commit);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let fence = RowFence::At(original.version);
+    let result = rebuild(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            payload: json!(null),
+            ..original.state
+        },
+    };
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(expected.clone())
+    );
+    let reader = GrowingFeed {
+        head_reads: AtomicUsize::new(0),
+        ..reader
+    };
+    let resumed = catch_up(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert_eq!(resumed.unwrap(), expected);
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, expected.version]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn rebuild_recovery_loses_its_reread_fence_to_a_late_original_commit() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::InFlight);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let fence = RowFence::At(original.version);
+    let result = rebuild(
+        &reader,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence]);
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            payload: json!(null),
+            ..original.state.clone()
+        },
+    };
+    let recovery = LaterPage {
+        feed: GrowingFeed {
+            head_reads: AtomicUsize::new(0),
+            ..reader
+        },
+        before_envelope: |_| async {
+            assert_eq!(
+                *store.loads.lock().unwrap(),
+                [original.version, original.version]
+            );
+            assert_eq!(
+                store.durable.load(token).await.unwrap(),
+                Some(original.clone())
+            );
+            assert_eq!(store.commit_pending().await, expected.version);
+            Ok(())
+        },
+    };
+    let result = rebuild(
+        &recovery,
+        &store,
+        token,
+        &NoDependencies,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::Conflict)
+    ));
+    assert_eq!(*store.attempts.lock().unwrap(), [fence, fence]);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, original.version]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+struct EmptyFeed(crate::FeedGeneration);
+
+impl CommittedEventReader for EmptyFeed {
+    type Error = Never;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
+        ready(Ok(CommittedHead::Empty { generation: self.0 }))
+    }
+
+    fn read_committed(
+        &self,
+        _: Option<CommittedPosition>,
+        _: CommittedPosition,
+        _: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>> {
+        ready(Err(CommittedReadError::InvalidRange))
+    }
+
+    fn load_committed(
+        &self,
+        _: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
+        ready(Err(CommittedReadError::InvalidRange))
+    }
+}
+
+#[tokio::test]
+async fn empty_feed_publishes_default_once_and_rejects_incompatible_saved_state() {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let reader = EmptyFeed(crate::FeedGeneration::from_storage(generation));
+    let token = RegistrationToken(Ulid::new());
+    let store = MemoryRow {
+        token,
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::MIN),
+        state: Candidate {
+            generation: reader.0,
+            checkpoint: None,
+            payload: json!(null),
+        },
+    };
+
+    for _ in 0..2 {
+        let result = catch_up(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, expected);
+        assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
+    }
+
+    let foreign = "c5800eb4-795a-41ce-96bc-8fa5489c7a98".parse().unwrap();
+    for (saved_generation, checkpoint) in [
+        (crate::FeedGeneration::from_storage(foreign), None),
+        (
+            reader.0,
+            Some(CommittedPosition::from_storage(generation, 9).unwrap()),
+        ),
+    ] {
+        let incompatible = PublishedRow {
+            version: expected.version,
+            state: Candidate {
+                generation: saved_generation,
+                checkpoint,
+                payload: json!(null),
+            },
+        };
+        *store.row.lock().unwrap() = Some(incompatible.clone());
+        let error = catch_up(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, super::CatchUpError::IncompatibleCheckpoint));
+        assert_eq!(store.load(token).await.unwrap(), Some(incompatible));
+    }
+}
+
+struct NoDependencies;
+
+impl Dependent for NoDependencies {
+    type Dependencies = Nil;
+}
+
+impl Projection for NoDependencies {
+    type Payload = ();
+    type Error = Never;
+
+    fn apply(&self, (): &(), event: Never) -> Result<(), Never> {
+        match event {}
+    }
+}
+
+#[tokio::test]
+async fn irrelevant_only_page_advances_to_its_checkpoint() {
+    let position =
+        CommittedPosition::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(), 9)
+            .unwrap();
+    let reader = IrrelevantPage(CommittedEventRef {
+        position,
+        stream: StreamIdentity::new("Undeclared", "example"),
+        sequence: NonZeroUsize::MIN,
+    });
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let page = replay_page(
+        &reader,
+        &NoDependencies,
+        &decoder,
+        None,
+        position,
+        NonZeroUsize::MIN,
+        (),
+    )
+    .await
+    .unwrap()
+    .expect("a consumed page must provide a checkpoint even when no events fold");
+    assert_eq!(page.checkpoint, position);
+    let () = page.payload;
+
+    let exhausted = replay_page(
+        &reader,
+        &NoDependencies,
+        &decoder,
+        Some(position),
+        position,
+        NonZeroUsize::MIN,
+        (),
+    )
+    .await
+    .unwrap();
+    assert!(exhausted.is_none());
+}
+
+#[tokio::test]
+async fn missing_envelope_is_not_skipped_for_an_undeclared_type() {
+    let position =
+        CommittedPosition::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(), 9)
+            .unwrap();
+    let reference = CommittedEventRef {
+        position,
+        stream: StreamIdentity::new("Undeclared", "example"),
+        sequence: NonZeroUsize::MIN,
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let error = fold_page(
+        &MissingEnvelope,
+        &NoDependencies,
+        &decoder,
+        &[reference],
+        (),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ReplayError::Envelope {
+            position: failed_position,
+            source: CommittedReadError::IncompleteHistory(HistoryFault::MissingEnvelope(cursor)),
+        } if failed_position == position && cursor == position
+    ));
+}
