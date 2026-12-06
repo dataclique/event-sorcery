@@ -157,6 +157,17 @@ impl CommittedEventReader for GrowingFeed {
         reference: &CommittedEventRef,
     ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
         assert!(self.references.contains(reference));
+        if reference.stream.aggregate_type == "Counter" {
+            return ready(Ok(SerializedEvent::new(
+                reference.stream.aggregate_id.clone(),
+                reference.sequence.get(),
+                "Counter".into(),
+                "Counted".into(),
+                "1".into(),
+                json!(null),
+                json!({}),
+            )));
+        }
         IrrelevantPage::load_envelope(reference)
     }
 }
@@ -328,6 +339,122 @@ async fn catch_up_keeps_one_boundary_across_gaps_and_resumes_on_the_next_run() {
         assert_eq!(store.load(token).await.unwrap(), Some(row));
         assert_eq!(reader.head_reads.load(Ordering::Relaxed), head_reads);
     }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Counted;
+
+impl cqrs_es::DomainEvent for Counted {
+    fn event_type(&self) -> String {
+        "Counted".into()
+    }
+
+    fn event_version(&self) -> String {
+        "1".into()
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Counter;
+
+#[async_trait::async_trait]
+impl crate::EventSourced for Counter {
+    type Id = String;
+    type Error = Never;
+    type Command = ();
+    type Event = Counted;
+    type Materialized = Nil;
+    type Jobs = Nil;
+
+    const MATERIALIZED_VIEW: Nil = Nil;
+    const SCHEMA_VERSION: u64 = 1;
+    const SNAPSHOT_SIZE: usize = 10;
+    const AGGREGATE_TYPE: &'static str = "Counter";
+    const COMPACTION_POLICY: crate::CompactionPolicy = crate::CompactionPolicy::Retain;
+
+    fn originate(_: &Counted) -> Option<Self> {
+        Some(Self)
+    }
+
+    fn evolve(_: &Self, _: &Counted) -> Result<Option<Self>, Never> {
+        Ok(None)
+    }
+
+    async fn initialize((): ()) -> Result<crate::Effect<Self>, Never> {
+        Ok(crate::Effect::Events(vec![Counted]))
+    }
+
+    async fn transition(&self, (): ()) -> Result<crate::Effect<Self>, Never> {
+        crate::uneventful()
+    }
+}
+
+struct Total;
+
+crate::deps!(Total, [Counter]);
+
+impl Projection for Total {
+    type Payload = u64;
+    type Error = Never;
+
+    fn apply(
+        &self,
+        payload: &u64,
+        event: <Self::Dependencies as crate::EntityList>::Event,
+    ) -> Result<u64, Never> {
+        event
+            .sync()
+            .on(|_, Counted| Ok(payload.checked_add(1).unwrap()))
+            .exhaustive()
+    }
+}
+
+#[tokio::test]
+async fn catch_up_resumes_folding_from_the_last_durable_payload() {
+    let (mut feed, _, _) = rebuild_fixture();
+    for reference in &mut feed.references {
+        reference.stream.aggregate_type = "Counter".into();
+    }
+    let [first, second, last] = feed
+        .references
+        .each_ref()
+        .map(|reference| reference.position);
+    let token = RegistrationToken(Ulid::new());
+    let store = MemoryRow {
+        token,
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let blocked = LaterPage {
+        feed,
+        before_envelope: |position| async move { Err(HistoryFault::MissingEnvelope(position).into()) },
+    };
+
+    let error = catch_up(&blocked, &store, token, &Total, &decoder, NonZeroUsize::MIN)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatchUpError::Replay(ReplayError::Envelope { position, .. })
+        if position == second)
+    );
+    let saved = store.load(token).await.unwrap().unwrap();
+    assert_eq!(saved.state.checkpoint, Some(first));
+    assert_eq!(saved.state.payload, json!(1));
+
+    let resumed = catch_up(
+        &blocked.feed,
+        &store,
+        token,
+        &Total,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.state.checkpoint, Some(last));
+    assert_eq!(resumed.state.payload, json!(3));
+    assert_eq!(resumed.version.0.get(), 3);
+    assert_eq!(store.load(token).await.unwrap(), Some(resumed));
 }
 
 struct LaterPage<BeforeEnvelope> {
