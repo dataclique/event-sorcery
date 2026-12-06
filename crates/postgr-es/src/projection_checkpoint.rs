@@ -1189,6 +1189,239 @@ mod tests {
         assert_eq!(observer.load().await.unwrap(), saved);
     }
 
+    #[sqlx::test(migrations = false)]
+    async fn rebuild_with_lost_commit_outcome_rereads_before_a_new_attempt(pool: PgPool) {
+        provision(&pool).await;
+        let generation =
+            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
+        let adapter = super::PostgresProjectionAdapter::bind(
+            pool.clone(),
+            ID,
+            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
+            EmptyFeed(generation),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| recover_without_upcasters(Totals),
+        )
+        .await
+        .unwrap();
+        let original = adapter.catch_up().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE SEQUENCE rebuild_commit_attempts;
+             CREATE FUNCTION disconnect_rebuild() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM nextval('rebuild_commit_attempts');
+                     PERFORM pg_terminate_backend(pg_backend_pid());
+                     RETURN NULL;
+                 END;
+             $$;
+             CREATE CONSTRAINT TRIGGER disconnect_rebuild
+                 AFTER UPDATE ON public.totals_projection DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW EXECUTE FUNCTION disconnect_rebuild();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            adapter.rebuild().await.unwrap_err(),
+            event_sorcery::projection_processor::CatchUpError::Publish(
+                PublishError::UnknownCommit(_)
+            )
+        ));
+        let attempts: (i64, bool) =
+            sqlx::query_as("SELECT last_value, is_called FROM rebuild_commit_attempts")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, (1, true));
+        assert_eq!(adapter.load().await.unwrap(), Some(original.clone()));
+
+        sqlx::query("DROP TRIGGER disconnect_rebuild ON public.totals_projection")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let published = adapter.rebuild().await.unwrap();
+        assert_eq!(published.version.0.get(), 2);
+        assert_eq!(published.state, original.state);
+        assert_eq!(adapter.load().await.unwrap(), Some(published));
+    }
+
+    struct RejectNotes;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("note rejected by projection")]
+    struct RejectedNote;
+
+    impl event_sorcery::Dependent for RejectNotes {
+        type Dependencies = event_sorcery::deps![crate::backend::tests::Note<1>];
+    }
+
+    impl event_sorcery::Projection for RejectNotes {
+        type Payload = u64;
+        type Error = RejectedNote;
+
+        fn apply(
+            &self,
+            _payload: &u64,
+            _event: <Self::Dependencies as event_sorcery::EntityList>::Event,
+        ) -> Result<u64, Self::Error> {
+            Err(RejectedNote)
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn rebuild_decode_and_fold_errors_preserve_the_published_row(pool: PgPool) {
+        use event_sorcery::projection_processor::{CatchUpError, ReplayError};
+
+        crate::MIGRATOR.run(&pool).await.unwrap();
+        provision(&pool).await;
+        let backend = crate::PostgresBackend { pool: pool.clone() };
+        let store =
+            event_sorcery::StoreBuilder::<crate::backend::tests::Note<1>, _>::with_backend(backend)
+                .build()
+                .await
+                .unwrap();
+        store
+            .send(&"note".to_owned(), "text".to_owned())
+            .await
+            .unwrap();
+        let generation_text = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+        let uuid = generation_text.parse().unwrap();
+        let position = CommittedPosition::from_storage(uuid, 2).unwrap();
+        let generation = FeedGeneration::from_storage(uuid);
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation)
+                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
+             INSERT INTO committed_feed_anchor (generation, position)
+                 SELECT generation, 2 FROM committed_feed_lifecycle;
+             INSERT INTO committed_events
+                 (generation, position, aggregate_type, aggregate_id, sequence)
+                 SELECT lifecycle.generation, 2, events.aggregate_type, events.aggregate_id,
+                        events.sequence
+                 FROM events CROSS JOIN committed_feed_lifecycle lifecycle
+                 WHERE events.aggregate_type = 'NativeNote' AND events.aggregate_id = 'note';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        publish_first(
+            &pool,
+            ID,
+            TOKEN,
+            &FirstCheckpoint {
+                generation,
+                position: None,
+                payload: json!(41),
+            },
+        )
+        .await
+        .unwrap();
+        let adapter = super::PostgresProjectionAdapter::bind(
+            pool.clone(),
+            ID,
+            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
+            crate::PostgresEventRepository { pool: pool.clone() },
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| recover_without_upcasters(RejectNotes),
+        )
+        .await
+        .unwrap();
+        let original = adapter.load().await.unwrap();
+        assert!(matches!(adapter.rebuild().await.unwrap_err(),
+            CatchUpError::Replay(ReplayError::Fold { position: failed, source: RejectedNote })
+                if failed == position
+        ));
+        assert_eq!(adapter.load().await.unwrap(), original);
+
+        sqlx::query("UPDATE events SET event_version = 'unsupported' WHERE aggregate_type = 'NativeNote' AND aggregate_id = 'note'")
+            .execute(&pool).await.unwrap();
+        assert!(matches!(adapter.rebuild().await.unwrap_err(),
+            CatchUpError::Replay(ReplayError::Decode {
+                position: failed, source,
+            }) if failed == position && matches!(*source, event_sorcery::DependencyDecodeError::UnsupportedVersion { .. })
+        ));
+        assert_eq!(adapter.load().await.unwrap(), original);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn rebuild_rejects_invalid_durable_configuration_without_publishing(pool: PgPool) {
+        provision(&pool).await;
+        let generation =
+            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
+        let adapter = super::PostgresProjectionAdapter::bind(
+            pool.clone(),
+            ID,
+            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
+            EmptyFeed(generation),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| recover_without_upcasters(Totals),
+        )
+        .await
+        .unwrap();
+        let checkpoint = CommittedPosition::from_storage(
+            "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
+            9,
+        )
+        .unwrap();
+        super::publish_first(
+            &pool,
+            ID,
+            TOKEN,
+            &FirstCheckpoint {
+                generation,
+                position: Some(checkpoint),
+                payload: json!(41),
+            },
+            &configuration(),
+        )
+        .await
+        .unwrap();
+        let persisted = || {
+            sqlx::query_as::<_, (serde_json::Value, Option<i64>, i64)>(
+                "SELECT payload, checkpoint_position, write_version
+             FROM public.totals_projection WHERE projection_id = $1",
+            )
+            .bind(ID)
+            .fetch_one(&pool)
+        };
+        let expected = (json!(41), Some(9), 1);
+        assert_eq!(persisted().await.unwrap(), expected);
+
+        sqlx::query(
+            "UPDATE public.projection_registry SET schema_version = 2 WHERE projection_id = $1",
+        )
+        .bind(ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            adapter.rebuild().await.unwrap_err(),
+            event_sorcery::projection_processor::CatchUpError::Load(
+                PublishError::IncompatibleConfiguration
+            )
+        ));
+        assert_eq!(persisted().await.unwrap(), expected);
+
+        // Simulate an incomplete restore in the isolated database, not a supported mutation.
+        sqlx::raw_sql(
+            "UPDATE public.projection_registry SET schema_version = 1;
+             DROP TRIGGER projection_configuration_immutable ON public.projection_configuration;
+             DELETE FROM public.projection_configuration WHERE revision = 'initial';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            adapter.rebuild().await.unwrap_err(),
+            event_sorcery::projection_processor::CatchUpError::Load(
+                PublishError::MissingConfiguration
+            )
+        ));
+        assert_eq!(persisted().await.unwrap(), expected);
+    }
+
     struct EmptyFeed(FeedGeneration);
 
     impl event_sorcery::CommittedEventReader for EmptyFeed {
