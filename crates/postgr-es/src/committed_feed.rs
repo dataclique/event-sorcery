@@ -12,6 +12,49 @@ use event_sorcery::{
 use crate::PostgresEventRepository;
 use crate::event_repository::write_error;
 
+/// Failure to verify the schema or history of an active PostgreSQL feed.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenFeedError {
+    /// A required migration is absent, unsuccessful, or has a different checksum.
+    #[error("committed feed migration {version} is missing or incompatible")]
+    MigrationMismatch {
+        /// Required migration whose installed state is not verified.
+        version: i64,
+    },
+    /// PostgreSQL could not read the installed schema metadata.
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+    /// The active feed metadata could not be read or validated.
+    #[error(transparent)]
+    Feed(#[from] CommittedReadError<sqlx::Error>),
+}
+
+pub(crate) async fn verify_open_feed(pool: &sqlx::PgPool) -> Result<CommittedHead, OpenFeedError> {
+    let repository = PostgresEventRepository { pool: pool.clone() };
+    let mut transaction = repository.read_snapshot().await?;
+    let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, success, checksum FROM public._sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    for migration in crate::MIGRATOR.iter() {
+        let matching = applied
+            .binary_search_by_key(&migration.version, |(version, _, _)| *version)
+            .ok()
+            .and_then(|index| applied.get(index));
+        if !matching.is_some_and(|(_, success, checksum)| {
+            *success && checksum.as_slice() == migration.checksum.as_ref()
+        }) {
+            return Err(OpenFeedError::MigrationMismatch {
+                version: migration.version,
+            });
+        }
+    }
+    let head = read_head(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(head)
+}
+
 pub(crate) struct FeedAppend {
     position: Option<i64>,
 }
@@ -375,6 +418,31 @@ mod tests {
     };
 
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn feed_reopen_checks_migrations_without_repairing_them(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let initial = repository.committed_head().await.unwrap();
+        assert_eq!(super::verify_open_feed(&pool).await.unwrap(), initial);
+
+        let version = MIGRATOR.iter().last().unwrap().version;
+        sqlx::query("UPDATE public._sqlx_migrations SET success = false WHERE version = $1")
+            .bind(version)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(super::verify_open_feed(&pool).await.unwrap_err(),
+            super::OpenFeedError::MigrationMismatch { version: failed } if failed == version));
+        let success: bool =
+            sqlx::query_scalar("SELECT success FROM public._sqlx_migrations WHERE version = $1")
+                .bind(version)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!success);
+        assert_eq!(repository.committed_head().await.unwrap(), initial);
+    }
 
     #[sqlx::test(migrations = false)]
     async fn fenced_snapshot_clear_requires_complete_retained_history(pool: PgPool) {

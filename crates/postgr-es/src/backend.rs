@@ -25,6 +25,21 @@ pub struct PostgresBackend {
     pub pool: PgPool,
 }
 
+impl PostgresBackend {
+    /// Read the active feed head after verifying installed migration checksums.
+    ///
+    /// This does not migrate storage, grant permissions, or activate a feed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for incompatible migrations or invalid feed metadata.
+    pub async fn verify_committed_feed(
+        &self,
+    ) -> Result<event_sorcery::CommittedHead, crate::OpenFeedError> {
+        crate::committed_feed::verify_open_feed(&self.pool).await
+    }
+}
+
 /// Policy-aware repository constructed by [`PostgresBackend`].
 pub struct PostgresStoreRepository {
     repository: PostgresEventRepository,
