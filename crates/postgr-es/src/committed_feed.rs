@@ -50,7 +50,12 @@ pub(crate) async fn verify_open_feed(pool: &sqlx::PgPool) -> Result<CommittedHea
             });
         }
     }
-    let head = read_head(&mut *transaction).await?;
+    let head = match read_head(&mut *transaction).await {
+        Err(CommittedReadError::Inactive) => {
+            return Err(CommittedReadError::from(HistoryFault::InvalidMetadata).into());
+        }
+        result => result?,
+    };
     transaction.commit().await?;
     Ok(head)
 }
@@ -442,6 +447,23 @@ mod tests {
                 .unwrap();
         assert!(!success);
         assert_eq!(repository.committed_head().await.unwrap(), initial);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn feed_reopen_refuses_missing_metadata_without_creating_a_generation(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let backend = PostgresBackend { pool: pool.clone() };
+        assert!(matches!(
+            backend.verify_committed_feed().await.unwrap_err(),
+            crate::OpenFeedError::Feed(CommittedReadError::IncompleteHistory(
+                HistoryFault::InvalidMetadata
+            ))
+        ));
+        let markers: i64 = sqlx::query_scalar("SELECT count(*) FROM committed_feed_lifecycle")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(markers, 0);
     }
 
     #[sqlx::test(migrations = false)]
