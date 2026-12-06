@@ -138,7 +138,7 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     IncompatibleCheckpoint,
     #[error("cannot decode projection payload")]
     DecodePayload(#[source] serde_json::Error),
-    #[error("cannot encode projection payload")]
+    #[error("cannot serialize or reload candidate projection payload")]
     EncodePayload(#[source] serde_json::Error),
     #[error("projection payload changed after a JSON round trip")]
     LossyPayload,
@@ -284,7 +284,8 @@ where
     Payload: PartialEq + serde::Serialize + serde::de::DeserializeOwned,
 {
     let encoded = serde_json::to_value(payload).map_err(CatchUpError::EncodePayload)?;
-    let restored = Payload::deserialize(&encoded).map_err(CatchUpError::EncodePayload)?;
+    let restored =
+        serde_json::from_value::<Payload>(encoded.clone()).map_err(CatchUpError::EncodePayload)?;
     if &restored != payload {
         return Err(CatchUpError::LossyPayload);
     }
