@@ -704,7 +704,7 @@ async fn read_head<'connection>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::json;
     use sqlx::PgPool;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
@@ -1986,12 +1986,12 @@ mod tests {
             let upstream_port = upstream.get_port();
             if let Some(directory) = upstream.get_socket() {
                 let socket = directory.join(format!(".s.PGSQL.{upstream_port}"));
-                lose_commit_response(client, UnixStream::connect(socket).await.unwrap()).await
+                lose_commit_response(client, UnixStream::connect(socket).await.unwrap(), 0).await
             } else {
                 let server = TcpStream::connect((upstream.get_host(), upstream_port))
                     .await
                     .unwrap();
-                lose_commit_response(client, server).await
+                lose_commit_response(client, server, 0).await
             }
         };
         let client = async {
@@ -2064,9 +2064,11 @@ mod tests {
         assert_eq!((version, status.as_str(), lease), expected_queue);
     }
 
-    async fn lose_commit_response(
+    /// Drop the selected successful COMMIT response in a loopback test.
+    pub(crate) async fn lose_commit_response(
         client: TcpStream,
         server: impl AsyncRead + AsyncWrite + Unpin,
+        mut commits_to_pass: usize,
     ) -> io::Result<()> {
         let (mut requests, mut responses) = client.into_split();
         let (mut incoming, mut outgoing) = io::split(server);
@@ -2085,7 +2087,10 @@ mod tests {
                     let mut body = vec![0; size];
                     incoming.read_exact(&mut body).await?;
                     if tag == b'C' && body == b"COMMIT\0" {
-                        return Ok(());
+                        if commits_to_pass == 0 {
+                            return Ok(());
+                        }
+                        commits_to_pass -= 1;
                     }
                     responses.write_u8(tag).await?;
                     responses.write_u32(length).await?;
