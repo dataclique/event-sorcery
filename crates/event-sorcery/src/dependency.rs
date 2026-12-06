@@ -602,9 +602,16 @@ mod tests {
             if aggregate_type == "Beta" {
                 let mut bad_id = stored.clone();
                 bad_id.aggregate_id = "not-a-number".into();
+                let Err(error) = decoder.decode(bad_id.clone()) else {
+                    panic!("expected an invalid dependency ID");
+                };
+                let cause = std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<std::num::ParseIntError>())
+                    .expect("invalid IDs preserve the original numeric parser error");
+                assert_eq!(cause.kind(), &std::num::IntErrorKind::InvalidDigit);
                 assert!(matches!(
-                    decoder.decode(bad_id.clone()),
-                    Err(crate::DependencyDecodeError::InvalidId { stream, sequence: 17 })
+                    error,
+                    crate::DependencyDecodeError::InvalidId { stream, sequence: 17, .. }
                         if stream == crate::StreamIdentity::new("Beta", "not-a-number")
                 ));
                 bad_id.aggregate_type = "Ignored".into();

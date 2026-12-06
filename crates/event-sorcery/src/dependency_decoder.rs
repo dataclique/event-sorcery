@@ -3,7 +3,9 @@
 use cqrs_es::DomainEvent;
 use cqrs_es::persist::{EventUpcaster, SerializedEvent};
 use std::collections::HashSet;
+use std::error::Error;
 use std::marker::PhantomData;
+use std::str::FromStr;
 
 use crate::{Cons, EntityList, EventSourced, Nil, OneOf, StreamIdentity};
 
@@ -30,6 +32,8 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
     /// not depend on the clock, mutable settings, current state, or external effects.
     ///
     /// Returns an error if two dependencies declare the same stored aggregate type.
+    /// Dependency ID parsers must return a thread-safe error with a static lifetime
+    /// so failed decoding can preserve its source. This bound is specific to replay.
     pub fn new(upcasters: Vec<ScopedUpcaster>) -> Result<Self, DependencyDecodeError> {
         Dependencies::validate(&mut HashSet::new())?;
         Ok(Self {
@@ -60,6 +64,9 @@ pub enum DependencyDecodeError {
         stream: StreamIdentity,
         /// Original sequence within the stream.
         sequence: usize,
+        /// Parser failure from the declared dependency's ID type.
+        #[source]
+        source: Box<dyn Error + Send + Sync>,
     },
     /// An upcaster modified aggregate identity or sequence.
     #[error("upcaster changed the identity or sequence of {stream:?} at sequence {sequence}")]
@@ -133,7 +140,12 @@ impl DecodeDependencies for Nil {
     }
 }
 
-impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<Head, Tail> {
+impl<Head, Tail> DecodeDependencies for Cons<Head, Tail>
+where
+    Head: EventSourced,
+    Tail: DecodeDependencies,
+    <Head::Id as FromStr>::Err: Error + Send + Sync + 'static,
+{
     fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError> {
         if !types.insert(Head::AGGREGATE_TYPE) {
             return Err(DependencyDecodeError::DuplicateAggregateType(
@@ -153,12 +165,14 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
 
         let stream = StreamIdentity::new(&stored.aggregate_type, &stored.aggregate_id);
         let sequence = stored.sequence;
-        let id = stored.aggregate_id.parse::<Head::Id>().map_err(|_| {
+        let id = stored.aggregate_id.parse::<Head::Id>().map_err(|source| {
             DependencyDecodeError::InvalidId {
                 stream: stream.clone(),
                 sequence,
+                source: Box::new(source),
             }
         })?;
+
         for ScopedUpcaster {
             aggregate_type,
             upcaster,
