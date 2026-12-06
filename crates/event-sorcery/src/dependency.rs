@@ -427,6 +427,7 @@ macro_rules! register_entities {
 mod tests {
     use async_trait::async_trait;
     use cqrs_es::DomainEvent;
+    use cqrs_es::persist::{EventUpcaster, SerializedEvent};
     use serde::{Deserialize, Serialize};
     use std::cell::Cell;
 
@@ -517,7 +518,7 @@ mod tests {
 
     #[async_trait]
     impl EventSourced for Beta {
-        type Id = String;
+        type Id = u64;
         type Error = BetaError;
         type Command = ();
         type Event = BetaEvent;
@@ -554,6 +555,184 @@ mod tests {
     type TwoEntityList = deps![Alpha, Beta];
 
     #[test]
+    fn stored_decoder_selects_only_declared_dependencies() {
+        let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![]).unwrap();
+        for (aggregate_type, id, event_type, payload) in [
+            ("Alpha", "a1", "AlphaBorn", serde_json::json!("Born")),
+            ("Beta", "42", "BetaSpawned", serde_json::json!("Spawned")),
+        ] {
+            let stored = cqrs_es::persist::SerializedEvent::new(
+                id.into(),
+                17,
+                aggregate_type.into(),
+                event_type.into(),
+                "1".into(),
+                payload,
+                serde_json::json!({}),
+            );
+            let event = decoder.decode(stored.clone()).unwrap().unwrap();
+            match event {
+                OneOf::Here((parsed, event)) => assert_eq!(
+                    (aggregate_type, parsed.as_str(), event),
+                    ("Alpha", "a1", AlphaEvent::Born)
+                ),
+                OneOf::There(OneOf::Here((parsed, event))) => assert_eq!(
+                    (aggregate_type, parsed, event),
+                    ("Beta", 42, BetaEvent::Spawned)
+                ),
+                OneOf::There(OneOf::There(never)) => match never {},
+            }
+            let mut unsupported = stored.clone();
+            unsupported.event_version = "9".into();
+            let original = crate::StreamIdentity::new(aggregate_type, id);
+            assert!(matches!(
+                decoder.decode(unsupported),
+                Err(crate::DependencyDecodeError::UnsupportedVersion {
+                    stream, sequence: 17, event_type: actual, version,
+                }) if stream == original && actual == event_type && version == "9"
+            ));
+            let mut wrong_type = stored.clone();
+            wrong_type.event_type = "Unknown".into();
+            assert!(matches!(
+                decoder.decode(wrong_type),
+                Err(crate::DependencyDecodeError::UnsupportedType {
+                    stream, sequence: 17, event_type,
+                }) if stream == original && event_type == "Unknown"
+            ));
+            if aggregate_type == "Beta" {
+                let mut bad_id = stored.clone();
+                bad_id.aggregate_id = "not-a-number".into();
+                assert!(matches!(
+                    decoder.decode(bad_id.clone()),
+                    Err(crate::DependencyDecodeError::InvalidId(_))
+                ));
+                bad_id.aggregate_type = "Ignored".into();
+                bad_id.payload = serde_json::Value::Null;
+                assert!(decoder.decode(bad_id).unwrap().is_none());
+            }
+            let mut malformed = stored;
+            malformed.payload = serde_json::Value::Null;
+            assert!(matches!(
+                decoder.decode(malformed.clone()),
+                Err(crate::DependencyDecodeError::Payload { stream, sequence: 17, source })
+                    if stream == original && source.is_data()
+            ));
+            malformed.aggregate_type = "Ignored".into();
+            assert!(decoder.decode(malformed).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn stored_decoder_applies_cqrs_upcasters_in_order() {
+        struct UpgradeBorn;
+        struct RenameBorn;
+
+        impl EventUpcaster for RenameBorn {
+            fn can_upcast(&self, event_type: &str, version: &str) -> bool {
+                (event_type, version) == ("LegacyBorn", "0")
+            }
+
+            fn upcast(
+                &self,
+                mut event: cqrs_es::persist::SerializedEvent,
+            ) -> cqrs_es::persist::SerializedEvent {
+                event.event_type = "AlphaBorn".into();
+                event
+            }
+        }
+
+        impl EventUpcaster for UpgradeBorn {
+            fn can_upcast(&self, event_type: &str, version: &str) -> bool {
+                (event_type, version) == ("AlphaBorn", "0")
+            }
+
+            fn upcast(
+                &self,
+                mut event: cqrs_es::persist::SerializedEvent,
+            ) -> cqrs_es::persist::SerializedEvent {
+                event.event_version = "1".into();
+                event.payload = serde_json::json!("Born");
+                event
+            }
+        }
+
+        let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![
+            Box::new(RenameBorn),
+            Box::new(UpgradeBorn),
+        ])
+        .unwrap();
+        let stored = cqrs_es::persist::SerializedEvent::new(
+            "a1".into(),
+            1,
+            "Alpha".into(),
+            "LegacyBorn".into(),
+            "0".into(),
+            serde_json::json!({"legacy": true}),
+            serde_json::json!({}),
+        );
+        let event = decoder.decode(stored).unwrap();
+        assert!(matches!(event, Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1"));
+    }
+
+    #[test]
+    fn stored_decoder_rejects_each_upcaster_identity_change() {
+        struct Redirect(fn(&mut SerializedEvent));
+
+        impl EventUpcaster for Redirect {
+            fn can_upcast(&self, _event_type: &str, _version: &str) -> bool {
+                true
+            }
+
+            fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
+                (self.0)(&mut event);
+                event
+            }
+        }
+
+        let stored = SerializedEvent::new(
+            "a1".into(),
+            1,
+            "Alpha".into(),
+            "AlphaBorn".into(),
+            "1".into(),
+            serde_json::json!("Born"),
+            serde_json::json!({}),
+        );
+        let changes = [
+            (
+                "aggregate ID",
+                Redirect(|event| event.aggregate_id = "other".into()),
+            ),
+            (
+                "aggregate type",
+                Redirect(|event| event.aggregate_type = "Beta".into()),
+            ),
+            ("sequence", Redirect(|event| event.sequence = 2)),
+        ];
+        let original_stream = crate::StreamIdentity::new("Alpha", "a1");
+        for (field, change) in changes {
+            let decoder =
+                crate::DependencyDecoder::<TwoEntityList>::new(vec![Box::new(change)]).unwrap();
+            let outcome = decoder.decode(stored.clone());
+            assert!(
+                matches!(&outcome, Err(crate::DependencyDecodeError::UpcastIdentity(stream))
+                    if stream == &original_stream),
+                "expected an identity error after changing {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_decoder_rejects_ambiguous_dependency_types() {
+        assert!(matches!(
+            crate::DependencyDecoder::<deps![Alpha, Alpha]>::new(vec![]),
+            Err(crate::DependencyDecodeError::DuplicateAggregateType(
+                "Alpha"
+            ))
+        ));
+    }
+
+    #[test]
     fn has_entity_inject_alpha() {
         let event = <TwoEntityList as HasEntity<Alpha>>::inject("a1".to_string(), AlphaEvent::Born);
         assert!(matches!(event, OneOf::Here(_)));
@@ -561,17 +740,16 @@ mod tests {
 
     #[test]
     fn has_entity_inject_beta() {
-        let event =
-            <TwoEntityList as HasEntity<Beta>>::inject("b1".to_string(), BetaEvent::Spawned);
+        let event = <TwoEntityList as HasEntity<Beta>>::inject(42, BetaEvent::Spawned);
         assert!(matches!(event, OneOf::There(OneOf::Here(_))));
     }
 
     #[test]
     fn one_of_clone_preserves_variant_and_payload() {
-        let here: OneOf<(String, AlphaEvent), OneOf<(String, BetaEvent), Never>> =
+        let here: OneOf<(String, AlphaEvent), OneOf<(u64, BetaEvent), Never>> =
             OneOf::Here(("a1".to_string(), AlphaEvent::Born));
-        let there: OneOf<(String, AlphaEvent), OneOf<(String, BetaEvent), Never>> =
-            OneOf::There(OneOf::Here(("b1".to_string(), BetaEvent::Spawned)));
+        let there: OneOf<(String, AlphaEvent), OneOf<(u64, BetaEvent), Never>> =
+            OneOf::There(OneOf::Here((42, BetaEvent::Spawned)));
 
         let here_clone = here.clone();
         let there_clone = there.clone();
@@ -592,7 +770,7 @@ mod tests {
     #[test]
     fn sync_dispatches_only_the_selected_dependency_and_returns_its_result() {
         let alpha = <TwoEntityList as HasEntity<Alpha>>::inject("a1".to_owned(), AlphaEvent::Born);
-        let beta = <TwoEntityList as HasEntity<Beta>>::inject("b1".to_owned(), BetaEvent::Spawned);
+        let beta = <TwoEntityList as HasEntity<Beta>>::inject(42, BetaEvent::Spawned);
 
         for (event, expected, calls) in [(alpha, Ok(7), (1, 0)), (beta, Err("beta failed"), (0, 1))]
         {
@@ -606,7 +784,7 @@ mod tests {
                     Ok(7)
                 })
                 .on(|id, event| {
-                    assert_eq!((id.as_str(), event), ("b1", BetaEvent::Spawned));
+                    assert_eq!((id, event), (42, BetaEvent::Spawned));
                     beta_calls.set(beta_calls.get() + 1);
                     Err("beta failed")
                 })
@@ -631,8 +809,7 @@ mod tests {
 
     #[tokio::test]
     async fn on_chain_handles_beta_event() {
-        let event =
-            <TwoEntityList as HasEntity<Beta>>::inject("b1".to_string(), BetaEvent::Spawned);
+        let event = <TwoEntityList as HasEntity<Beta>>::inject(42, BetaEvent::Spawned);
 
         let result = event
             .on(|id, event| async move { format!("alpha:{id}:{event:?}") })
@@ -640,7 +817,7 @@ mod tests {
             .exhaustive()
             .await;
 
-        assert_eq!(result, "beta:b1:Spawned");
+        assert_eq!(result, "beta:42:Spawned");
     }
 
     #[tokio::test]
@@ -677,8 +854,7 @@ mod tests {
 
     #[tokio::test]
     async fn on_with_fallback_on_fold_runs_fallback_with_event_and_error() {
-        let event =
-            <TwoEntityList as HasEntity<Beta>>::inject("b1".to_string(), BetaEvent::Spawned);
+        let event = <TwoEntityList as HasEntity<Beta>>::inject(42, BetaEvent::Spawned);
 
         let result: Result<String, String> = event
             .on(|_id, _event| async { Ok("alpha".to_string()) })
@@ -689,6 +865,6 @@ mod tests {
             .exhaustive()
             .await;
 
-        assert_eq!(result.unwrap(), "recovered:b1:beta failed");
+        assert_eq!(result.unwrap(), "recovered:42:beta failed");
     }
 }
