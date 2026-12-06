@@ -377,6 +377,33 @@ mod tests {
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
 
     #[sqlx::test(migrations = false)]
+    async fn fenced_snapshot_insert_and_update_preserve_version_checks(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let write = |sequence: i64, version: i64| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT public.write_committed_snapshot($1, $2, $3, $4, $5)",
+            )
+            .bind("Counter")
+            .bind("fixture")
+            .bind(sequence)
+            .bind(version)
+            .bind(json!({"sequence": sequence}))
+            .fetch_one(&pool)
+        };
+
+        assert_eq!(write(3, 1).await.unwrap(), 1);
+        assert_eq!(write(4, 3).await.unwrap(), 0);
+        assert_eq!(write(2, 2).await.unwrap(), 0);
+        assert_eq!(write(5, 2).await.unwrap(), 1);
+        let saved: (i64, i64, serde_json::Value) =
+            sqlx::query_as("SELECT last_sequence, snapshot_version, payload FROM snapshots")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(saved, (5, 2, json!({"sequence": 5})));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn ordinary_migrations_keep_active_append_private(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let is_private: Option<bool> = sqlx::query_scalar(

@@ -341,27 +341,15 @@ impl PostgresEventRepository {
                 current_sequence: snapshot.last_sequence,
                 current_snapshot: snapshot.snapshot_version,
             };
-            let rows = match repository
-                .persist_snapshot_in(&mut transaction, &aggregate_type, &snapshot)
-                .await
-            {
-                Ok(rows) => rows,
-                Err(error) => return Err(write_context.adapter_error(error.into())),
-            };
-            if rows != 1 {
-                return Err(EngineError::OptimisticLock.into());
-            }
-            if let Err(error) = sqlx::query(
-                "UPDATE snapshots SET timestamp = CURRENT_TIMESTAMP \
-                WHERE aggregate_type = $1 AND aggregate_id = $2",
+            persist_snapshot(
+                &repository,
+                &mut transaction,
+                feed.as_ref(),
+                &aggregate_type,
+                &snapshot,
             )
-            .bind(&aggregate_type)
-            .bind(&aggregate_id)
-            .execute(&mut *transaction)
             .await
-            {
-                return Err(write_context.persistence_error(error));
-            }
+            .map_err(|error| write_context.adapter_error(error))?;
         }
 
         if let Some(payload) = settlement_payload {
@@ -383,6 +371,49 @@ impl PostgresEventRepository {
             }
         }
     }
+}
+
+async fn persist_snapshot(
+    repository: &postgres_es::PostgresEventRepository,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    feed: Option<&FeedAppend>,
+    aggregate_type: &str,
+    snapshot: &SerializedSnapshot,
+) -> Result<(), PersistenceError> {
+    if feed.is_some() {
+        let sequence = i64::try_from(snapshot.current_sequence).map_err(EngineError::from)?;
+        let version = i64::try_from(snapshot.current_snapshot).map_err(EngineError::from)?;
+        let rows: i64 =
+            sqlx::query_scalar("SELECT public.write_committed_snapshot($1, $2, $3, $4, $5)")
+                .bind(aggregate_type)
+                .bind(&snapshot.aggregate_id)
+                .bind(sequence)
+                .bind(version)
+                .bind(&snapshot.aggregate)
+                .fetch_one(&mut **transaction)
+                .await
+                .map_err(|error| PersistenceError::UnknownError(Box::new(error)))?;
+        if rows != 1 {
+            return Err(EngineError::OptimisticLock.into());
+        }
+    } else {
+        let rows = repository
+            .persist_snapshot_in(transaction, aggregate_type, snapshot)
+            .await?;
+        if rows != 1 {
+            return Err(EngineError::OptimisticLock.into());
+        }
+        sqlx::query(
+            "UPDATE snapshots SET timestamp = CURRENT_TIMESTAMP \
+                WHERE aggregate_type = $1 AND aggregate_id = $2",
+        )
+        .bind(aggregate_type)
+        .bind(&snapshot.aggregate_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|error| PersistenceError::UnknownError(Box::new(error)))?;
+    }
+    Ok(())
 }
 
 async fn lock_settlement_checkpoint(
