@@ -576,7 +576,9 @@ async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
             NonZeroUsize::MIN,
         ),
         async {
-            waiting.notified().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+                .await
+                .expect("rebuild did not reach the second envelope");
             assert_eq!(store.load(store.token).await.unwrap(), Some(original));
             let newer = catch_up(
                 &catch_up_reader,
