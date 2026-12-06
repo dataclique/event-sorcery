@@ -1279,8 +1279,8 @@ mod tests {
         assert!(matches!(
             observer.rebuild().await.unwrap_err(),
             event_sorcery::projection_processor::CatchUpError::Publish(PublishError::Storage(
-                sqlx::Error::Database(_)
-            ))
+                sqlx::Error::Database(source)
+            )) if source.message() == "rebuild rejected at commit"
         ));
         assert_eq!(observer.load().await.unwrap(), saved);
         sqlx::query("DROP TRIGGER reject_rebuilt_projection ON public.totals_projection")
@@ -1320,7 +1320,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn rebuild_with_lost_commit_outcome_rereads_before_a_new_attempt(pool: PgPool) {
+    async fn rebuild_reports_unknown_commit_and_allows_explicit_reread(pool: PgPool) {
         provision(&pool).await;
         let generation =
             FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
@@ -1919,6 +1919,31 @@ mod tests {
         let rebuilt = adapter.rebuild().await.unwrap();
         assert_eq!(rebuilt.version.0.get(), 2);
         assert_eq!(rebuilt.state, row.state);
+        assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn rebuild_publishes_the_first_checkpoint(pool: PgPool) {
+        provision(&pool).await;
+        let generation =
+            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
+        let adapter = super::PostgresProjectionAdapter::bind(
+            pool,
+            ID,
+            super::RegistrationToken(TOKEN.parse().unwrap()),
+            EmptyFeed(generation),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| recover_without_upcasters(Totals),
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter.load().await.unwrap(), None);
+        let rebuilt = adapter.rebuild().await.unwrap();
+        assert_eq!(rebuilt.version.0.get(), 1);
+        assert_eq!(rebuilt.state.generation, generation);
+        assert_eq!(rebuilt.state.checkpoint, None);
+        assert_eq!(rebuilt.state.payload, json!(0));
         assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
     }
 
