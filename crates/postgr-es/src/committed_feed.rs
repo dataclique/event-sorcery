@@ -98,6 +98,106 @@ pub(crate) async fn activate_fresh_feed(
     Ok(FeedGeneration::from_storage(generation))
 }
 
+/// Failure to provision a new database for the committed feed.
+#[derive(Debug, thiserror::Error)]
+pub enum ProvisionFeedError {
+    /// The requested names cannot identify exactly one PostgreSQL database and role.
+    #[error("invalid PostgreSQL database or runtime role name")]
+    InvalidName,
+    /// Required runtime access could not be granted without exposing history.
+    #[error("PostgreSQL role does not have restricted committed-feed access")]
+    IncompatibleWriter,
+    /// The new database could not be created or initialized.
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+    /// The framework schema could not be installed.
+    #[error(transparent)]
+    Migration(#[from] sqlx::migrate::MigrateError),
+}
+
+async fn create_fresh_feed_database(
+    owner: &sqlx::PgPool,
+    database: &str,
+) -> Result<(), sqlx::Error> {
+    let quoted = indexed_query::quote_identifier(database);
+    // TEMPLATE template0 ensures the catalog is not copied from an application database.
+    let create = format!("CREATE DATABASE {quoted} TEMPLATE template0 ALLOW_CONNECTIONS false");
+    sqlx::query(sqlx::AssertSqlSafe(create))
+        .execute(owner)
+        .await?;
+    Ok(())
+}
+
+/// Create a fresh database, install the framework schema and grant restricted runtime access.
+///
+/// Run as a trusted provisioner on a private PostgreSQL cluster/database creation boundary.
+/// The supplied runtime login must already exist. Do not give legacy writers the owner role.
+/// The returned pool is the owner pool; runtime code connects separately under its own login.
+/// PostgreSQL cannot transact `CREATE DATABASE` with schema setup: a failure after creation
+/// may leave an unmarked database that this operation will not reuse.
+///
+/// # Errors
+///
+/// Refuses existing databases, invalid identifiers or a runtime role that can bypass the fence.
+pub async fn provision_committed_feed(
+    maintenance: &sqlx::PgPool,
+    database: &str,
+    runtime_role: &str,
+) -> Result<sqlx::PgPool, ProvisionFeedError> {
+    if [database, runtime_role]
+        .into_iter()
+        .any(|name| name.is_empty() || name.len() > 63 || name.contains('\0'))
+    {
+        return Err(ProvisionFeedError::InvalidName);
+    }
+    create_fresh_feed_database(maintenance, database).await?;
+    let database_identifier = indexed_query::quote_identifier(database);
+    let isolation = format!(
+        "REVOKE CONNECT, TEMPORARY ON DATABASE {database_identifier} FROM PUBLIC;
+         ALTER DATABASE {database_identifier} ALLOW_CONNECTIONS true;"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(isolation))
+        .execute(maintenance)
+        .await?;
+    let options = maintenance
+        .connect_options()
+        .as_ref()
+        .clone()
+        .database(database);
+    let owner = sqlx::PgPool::connect_with(options).await?;
+    crate::MIGRATOR.run(&owner).await?;
+
+    let mut transaction = owner.begin().await?;
+    let role_identifier = indexed_query::quote_identifier(runtime_role);
+    let grants = format!(
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+         GRANT USAGE ON SCHEMA public TO {role_identifier};
+         GRANT SELECT ON public.events, public.snapshots, public.committed_events,
+             public.committed_feed_anchor, public.committed_feed_lifecycle,
+             public._sqlx_migrations TO {role_identifier};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON public.job_queue_projection TO {role_identifier};
+         GRANT EXECUTE ON FUNCTION public.lock_committed_feed(),
+             public.append_committed_event(text,text,bigint,text,text,jsonb,jsonb),
+             public.write_committed_snapshot(text,text,bigint,bigint,jsonb),
+             public.clear_committed_snapshots(text) TO {role_identifier};"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
+        .execute(&mut *transaction)
+        .await?;
+    if !has_restricted_feed_access(&mut transaction, runtime_role).await? {
+        return Err(ProvisionFeedError::IncompatibleWriter);
+    }
+    sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+        .execute(&mut *transaction)
+        .await?;
+    let connect = format!("GRANT CONNECT ON DATABASE {database_identifier} TO {role_identifier}");
+    sqlx::query(sqlx::AssertSqlSafe(connect))
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(owner)
+}
+
 /// Activate a store marked fresh by trusted provisioning, using its owner pool.
 ///
 /// The supplied role must already have restricted access in this database.
@@ -588,6 +688,28 @@ mod tests {
     };
 
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn provisioner_cannot_attest_an_existing_database(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let error = super::create_fresh_feed_database(&pool, &database)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("42P04")
+        );
+        let markers: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM public.committed_feed_lifecycle")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(markers, 0);
+    }
 
     #[sqlx::test(migrations = false)]
     async fn activation_requires_a_marker_and_publishes_its_anchor_atomically(pool: PgPool) {
