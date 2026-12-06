@@ -802,6 +802,48 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn activation_waits_for_in_flight_legacy_queue_write(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut legacy = pool.begin().await.unwrap();
+        let legacy_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&mut *legacy)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO public.job_queue_projection (view_id, version, payload)
+             VALUES ($1, 1, '{}'::jsonb)",
+        )
+        .bind(JobId::new().to_string())
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+
+        let mut activation = pool.begin().await.unwrap();
+        let activation_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&mut *activation)
+            .await
+            .unwrap();
+        let (result, ()) = tokio::join!(super::activate_fresh_feed(&mut activation), async {
+            wait_for_blocker(&pool, activation_pid, legacy_pid).await;
+            legacy.commit().await.unwrap();
+        });
+        assert!(matches!(
+            result.unwrap_err(),
+            super::ActivateFeedError::ExistingHistory
+        ));
+        activation.rollback().await.unwrap();
+        let repository = PostgresEventRepository { pool };
+        assert!(matches!(
+            repository.committed_head().await.unwrap_err(),
+            CommittedReadError::Inactive
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn activation_refuses_a_marked_store_with_existing_job_history(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
