@@ -377,6 +377,44 @@ mod tests {
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
 
     #[sqlx::test(migrations = false)]
+    async fn fenced_snapshot_clear_requires_complete_retained_history(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        sqlx::query(
+            "INSERT INTO public.snapshots (aggregate_type, aggregate_id, last_sequence, payload)
+             VALUES ('job', 'missing', 1, '{}'::jsonb), ('job', 'empty', 0, '{}'::jsonb)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let clear = || {
+            sqlx::query_scalar::<_, i64>("SELECT public.clear_committed_snapshots($1)")
+                .bind("job")
+                .fetch_one(&pool)
+        };
+        let error = clear().await.unwrap_err();
+        let source = error.as_database_error().unwrap();
+        assert_eq!(source.code().as_deref(), Some("55000"));
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM public.snapshots")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 2);
+
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let job = JobId::new();
+        repository
+            .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE public.snapshots SET aggregate_id = $1 WHERE aggregate_id = 'missing'")
+            .bind(job.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(clear().await.unwrap(), 2);
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn fenced_snapshot_insert_and_update_preserve_version_checks(pool: PgPool) {
         provision_committed_job_feed(&pool).await;
         let write = |sequence: i64, version: i64| {

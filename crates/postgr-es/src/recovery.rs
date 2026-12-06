@@ -68,7 +68,12 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                     history.retained_events,
                 )?;
             }
-            sqlx::query("DELETE FROM snapshots WHERE aggregate_type = $1")
+            let clear = if feed.is_some() {
+                "SELECT public.clear_committed_snapshots($1)"
+            } else {
+                "DELETE FROM snapshots WHERE aggregate_type = $1"
+            };
+            sqlx::query(clear)
                 .bind(Entity::AGGREGATE_TYPE)
                 .execute(&mut *transaction)
                 .await?;
