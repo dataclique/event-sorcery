@@ -1072,6 +1072,106 @@ async fn catch_up_and_rebuild_refuse_to_publish_unreloadable_payloads() {
     }
 }
 
+struct OwnedStringDefault;
+
+#[derive(PartialEq, serde::Serialize)]
+struct OwnedString(String);
+
+impl Default for OwnedString {
+    fn default() -> Self {
+        Self("ready".to_owned())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OwnedString {
+    fn deserialize<Decoder: serde::Deserializer<'de>>(
+        decoder: Decoder,
+    ) -> Result<Self, Decoder::Error> {
+        struct OwnedVisitor;
+
+        impl serde::de::Visitor<'_> for OwnedVisitor {
+            type Value = OwnedString;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an owned checkpoint string")
+            }
+
+            fn visit_str<Failure: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> Result<Self::Value, Failure> {
+                Ok(OwnedString(value.to_owned()))
+            }
+
+            fn visit_string<Failure: serde::de::Error>(
+                self,
+                value: String,
+            ) -> Result<Self::Value, Failure> {
+                Ok(OwnedString(value))
+            }
+
+            fn visit_borrowed_str<Failure: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> Result<Self::Value, Failure> {
+                Err(Failure::invalid_type(
+                    serde::de::Unexpected::Str(value),
+                    &self,
+                ))
+            }
+        }
+
+        decoder.deserialize_string(OwnedVisitor)
+    }
+}
+
+impl Dependent for OwnedStringDefault {
+    type Dependencies = Nil;
+}
+
+impl Projection for OwnedStringDefault {
+    type Payload = OwnedString;
+    type Error = Never;
+
+    fn apply(&self, _payload: &OwnedString, event: Never) -> Result<OwnedString, Never> {
+        match event {}
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_guard_accepts_the_same_owned_string_as_resume() {
+    let reader = EmptyFeed(crate::FeedGeneration::from_storage(
+        "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
+    ));
+    let store = MemoryRow {
+        token: RegistrationToken(Ulid::new()),
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let published = rebuild(
+        &reader,
+        &store,
+        store.token,
+        &OwnedStringDefault,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(published.state.payload, json!("ready"));
+    let resumed = catch_up(
+        &reader,
+        &store,
+        store.token,
+        &OwnedStringDefault,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed, published);
+}
+
 struct LossyDefault;
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
