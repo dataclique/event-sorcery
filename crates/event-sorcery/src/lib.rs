@@ -131,7 +131,9 @@ pub use committed_event::{
 pub use dependency::Cons;
 pub use dependency::Nil;
 pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
-pub use dependency_decoder::{DecodeDependencies, DependencyDecodeError, DependencyDecoder};
+pub use dependency_decoder::{
+    DecodeDependencies, DependencyDecodeError, DependencyDecoder, ScopedUpcaster,
+};
 pub use deterministic_projection::Projection;
 #[doc(hidden)]
 pub use dispatch::fx_marker;

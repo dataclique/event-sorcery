@@ -2,15 +2,15 @@
 
 use async_trait::async_trait;
 use cqrs_es::DomainEvent;
-use cqrs_es::persist::{EventUpcaster, SerializedEvent};
+use cqrs_es::persist::SerializedEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::vec::IntoIter;
 
 use event_sorcery::{
-    CompactionPolicy, DecodeDependencies, DependencyDecodeError, DependencyDecoder, Dependent,
-    Effect, EntityList, HasEntity, Never, Nil, Projection, StreamIdentity, deps, uneventful,
+    CompactionPolicy, DependencyDecodeError, DependencyDecoder, Dependent, Effect, EntityList,
+    HasEntity, Never, Nil, Projection, StreamIdentity, deps, uneventful,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -245,17 +245,11 @@ fn irrelevant_stored_events_do_not_reach_the_fold() {
     assert_eq!(calls, 0);
 }
 
-fn decoder<Dependencies: DecodeDependencies>(
-    upcasters: Vec<Box<dyn EventUpcaster>>,
-) -> Result<DependencyDecoder<Dependencies>, DependencyDecodeError> {
-    DependencyDecoder::new(upcasters)
-}
-
 #[test]
 fn stored_replay_applies_both_dependencies_and_stops_on_decode_failure() {
     let projection: DirectoryConfig =
         serde_json::from_str(r#"{"version":"1","badge_label":"mentor"}"#).unwrap();
-    let decoder = decoder::<deps![Member, Badge]>(vec![]).unwrap();
+    let decoder = DependencyDecoder::<deps![Member, Badge]>::new(vec![]).unwrap();
     let member = SerializedEvent::new(
         "riley".into(),
         1,
