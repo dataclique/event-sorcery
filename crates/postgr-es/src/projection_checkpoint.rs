@@ -1,4 +1,45 @@
 //! Load and catch up a registered projection using PostgreSQL checkpoints.
+//!
+//! # Provisioning
+//!
+//! As the provisioner, apply [`crate::MIGRATOR`], insert the immutable input record
+//! into `public.projection_configuration`, and create the application table:
+//!
+//! ```sql
+//! CREATE TABLE public.totals_projection (
+//!     projection_id TEXT PRIMARY KEY,
+//!     schema_version BIGINT NOT NULL,
+//!     configuration_revision TEXT NOT NULL,
+//!     write_version BIGINT NOT NULL,
+//!     feed_generation UUID NOT NULL,
+//!     checkpoint_position BIGINT,
+//!     payload JSONB NOT NULL
+//! );
+//! ```
+//!
+//! A null checkpoint position means genesis. Register the table's schema and name,
+//! projection ID, fresh token (in canonical ULID text form), schema version, and
+//! configuration revision in `public.projection_registry`.
+//!
+//! In addition to database connection and committed-feed access, grant the runtime role:
+//!
+//! ```sql
+//! GRANT USAGE ON SCHEMA public TO projection_runtime;
+//! GRANT SELECT ON public.projection_registry, public.projection_configuration
+//!     TO projection_runtime;
+//! GRANT UPDATE (projection_id) ON public.projection_registry TO projection_runtime;
+//! GRANT UPDATE (revision) ON public.projection_configuration TO projection_runtime;
+//! GRANT SELECT, INSERT, UPDATE ON public.totals_projection TO projection_runtime;
+//! ```
+//!
+//! PostgreSQL requires column-level `UPDATE` privilege for `SELECT ... FOR SHARE`.
+//! That grant does not permit changing immutable configuration inputs; the configuration
+//! trigger rejects updates. Do not grant runtime access to change registration tokens or
+//! table routing. A table outside `public` also needs `USAGE` on its own schema.
+//!
+//! For a reset or replacement, lock the registry row first and commit the new token,
+//! binding, and checkpoint reset or replacement in the same transaction. Rebind with
+//! the fresh token after commit. Never reuse a token or reset its write-version sequence.
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -31,7 +72,8 @@ pub struct VersionedDefinition<Model: Projection> {
     pub schema_version: NonZeroU64,
     /// Durable configuration revision supported by this definition.
     pub revision: &'static str,
-    /// Recovers the executable definition from durable inputs.
+    /// Recovers the fold and ordered decoder from verified durable inputs alone.
+    /// Do not consult ambient settings, time, or external state.
     pub recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
 }
 
@@ -66,9 +108,9 @@ where
 {
     /// Bind a registered projection to the feed and checkpoints in the same database.
     ///
-    /// Apply [`crate::MIGRATOR`], record immutable inputs, and register the application
-    /// table before binding. Rotate the registration token when replacing persisted state.
-    /// The constructor must recover the versioned definition from the durable inputs.
+    /// See the [provisioning contract](crate::projection_checkpoint#provisioning) for the checkpoint table,
+    /// runtime grants, and atomic replacement procedure. Expected inputs are matched
+    /// using PostgreSQL JSONB equality; recovery receives the stored inputs.
     ///
     /// # Errors
     ///
@@ -207,6 +249,10 @@ where
     }
 
     /// Catch up through the committed feed boundary captured by the processor.
+    ///
+    /// Earlier confirmed pages remain durable if a later publication fails. If commit
+    /// is unacknowledged or the future is dropped during commit, reread durable state
+    /// before retrying. A matching row does not identify the attempt that wrote it.
     pub async fn catch_up(
         &self,
     ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>> {
@@ -795,6 +841,65 @@ mod tests {
             different.load_verified(token).await,
             Err(PublishError::IncompatibleConfiguration)
         ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn documented_runtime_grants_allow_checkpoint_publication(pool: PgPool) {
+        provision(&pool).await;
+        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+        for statement in [
+            "INSERT INTO public.committed_feed_lifecycle (generation) VALUES ($1::text::uuid)",
+            "INSERT INTO public.committed_feed_anchor (generation) VALUES ($1::text::uuid)",
+        ] {
+            sqlx::query(statement)
+                .bind(generation)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            "GRANT USAGE ON SCHEMA public TO event_sorcery_feed_test;
+             GRANT SELECT ON public.committed_feed_lifecycle, public.committed_feed_anchor,
+                 public.committed_events TO event_sorcery_feed_test;
+             GRANT SELECT ON public.projection_registry, public.projection_configuration
+                 TO event_sorcery_feed_test;
+             GRANT UPDATE (projection_id) ON public.projection_registry TO event_sorcery_feed_test;
+             GRANT UPDATE (revision) ON public.projection_configuration TO event_sorcery_feed_test;
+             GRANT SELECT, INSERT, UPDATE ON public.totals_projection TO event_sorcery_feed_test;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let runtime_options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .username("event_sorcery_feed_test");
+        let runtime_pool = PgPool::connect_with(runtime_options).await.unwrap();
+        let adapter = super::PostgresProjectionAdapter::bind_to_store(
+            runtime_pool,
+            ID,
+            super::RegistrationToken(TOKEN.parse().unwrap()),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            super::VersionedDefinition {
+                schema_version: std::num::NonZeroU64::MIN,
+                revision: "initial",
+                recover: |_| recover_without_upcasters(Totals),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter.load().await.unwrap(), None);
+        let published = adapter.catch_up().await.unwrap();
+        assert_eq!(published.version.0.get(), 1);
+        assert_eq!(
+            published.state.generation,
+            FeedGeneration::from_storage(generation.parse().unwrap())
+        );
+        assert_eq!(published.state.checkpoint, None);
+        assert_eq!(published.state.payload, json!(0));
+        assert_eq!(adapter.load().await.unwrap(), Some(published));
     }
 
     async fn provision(pool: &PgPool) {
