@@ -844,6 +844,22 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(event_types, ["SchemaRegistry", "NativeNote", "NativeNote"]);
         drop(store);
+
+        sqlx::query("DELETE FROM public.committed_feed_anchor")
+            .execute(&owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            PostgresBackend::open_committed_feed(reopened.clone()).await,
+            Err(crate::OpenFeedError::Feed(
+                CommittedReadError::IncompleteHistory(HistoryFault::MissingAnchor)
+            ))
+        ));
+        let anchors: i64 = sqlx::query_scalar("SELECT count(*) FROM public.committed_feed_anchor")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+        assert_eq!(anchors, 0);
         reopened.close().await;
         owner.close().await;
         let quoted = indexed_query::quote_identifier(&db);
