@@ -13,7 +13,6 @@ use crate::PostgresEventRepository;
 use crate::event_repository::write_error;
 
 pub(crate) struct FeedAppend {
-    generation: String,
     position: Option<i64>,
 }
 
@@ -41,15 +40,11 @@ impl FeedAppend {
             }
             Err(source) => return Err(PersistenceError::UnknownError(Box::new(source))),
         };
-        let generation =
-            generation.ok_or_else(|| history_write_error(HistoryFault::InvalidMetadata))?;
-        Ok(Some(Self {
-            generation,
-            position,
-        }))
+        generation.ok_or_else(|| history_write_error(HistoryFault::InvalidMetadata))?;
+        Ok(Some(Self { position }))
     }
 
-    pub(crate) async fn record(
+    pub(crate) async fn append(
         &mut self,
         connection: &mut PgConnection,
         event: &SerializedEvent,
@@ -59,28 +54,17 @@ impl FeedAppend {
             .map_or(Some(1), |position| position.checked_add(1))
             .ok_or_else(|| PersistenceError::UnknownError(Box::new(FeedPositionExhausted)))?;
         let sequence = i64::try_from(event.sequence).map_err(event_sorcery::EngineError::from)?;
-        sqlx::query(
-            "INSERT INTO committed_events
-                (generation, position, predecessor, aggregate_type, aggregate_id, sequence)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6)",
-        )
-        .bind(&self.generation)
-        .bind(position)
-        .bind(self.position)
-        .bind(&event.aggregate_type)
-        .bind(&event.aggregate_id)
-        .bind(sequence)
-        .execute(&mut *connection)
-        .await
-        .map_err(write_error)?;
-        sqlx::query(
-            "UPDATE committed_feed_anchor SET position = $1 WHERE generation = $2::text::uuid",
-        )
-        .bind(position)
-        .bind(&self.generation)
-        .execute(connection)
-        .await
-        .map_err(write_error)?;
+        sqlx::query("SELECT public.append_committed_event($1, $2, $3, $4, $5, $6, $7)")
+            .bind(&event.aggregate_type)
+            .bind(&event.aggregate_id)
+            .bind(sequence)
+            .bind(&event.event_type)
+            .bind(&event.event_version)
+            .bind(&event.payload)
+            .bind(&event.metadata)
+            .execute(connection)
+            .await
+            .map_err(|error| PersistenceError::UnknownError(Box::new(error)))?;
         self.position = Some(position);
         Ok(())
     }
@@ -391,6 +375,25 @@ mod tests {
     };
 
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn ordinary_migrations_keep_active_append_private(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let is_private: Option<bool> = sqlx::query_scalar(
+            "SELECT routine.prosecdef AND NOT EXISTS (
+                 SELECT 1 FROM pg_catalog.aclexplode(routine.proacl) acl
+                 WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+             )
+             FROM pg_catalog.pg_proc routine
+             WHERE routine.oid = pg_catalog.to_regprocedure(
+                 'public.append_committed_event(text,text,bigint,text,text,jsonb,jsonb)'
+             )",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(is_private, Some(true));
+    }
 
     #[sqlx::test(migrations = false)]
     async fn ordinary_migrations_install_only_a_private_feed_lock(pool: PgPool) {

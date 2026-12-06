@@ -211,16 +211,14 @@ impl PersistedEventRepository for RegistryRepository<'_> {
             expected,
             usize::try_from(current).map_err(EngineError::from)?,
         )?;
-        self.repository
-            .official()
-            .append_serialized_events_in(transaction, AggregateType::TYPE, events)
-            .await
-            .map_err(PersistenceError::from)?;
-        if let Some(feed) = feed {
-            for event in events {
-                feed.record(transaction, event).await?;
-            }
-        }
+        crate::event_repository::append_events(
+            &self.repository.official(),
+            transaction,
+            feed.as_mut(),
+            AggregateType::TYPE,
+            events,
+        )
+        .await?;
         drop(guard);
         Ok(())
     }

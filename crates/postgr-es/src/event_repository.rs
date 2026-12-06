@@ -149,22 +149,23 @@ impl PostgresEventRepository {
             return Err(PostgresBackendError::InvalidEvent);
         }
 
-        let append = self
-            .official()
-            .append_serialized_events_in(&mut transaction, "job", std::slice::from_ref(&event))
-            .await;
+        let append = append_events(
+            &self.official(),
+            &mut transaction,
+            feed.as_mut(),
+            "job",
+            std::slice::from_ref(&event),
+        )
+        .await;
         match append {
             Ok(_) => {}
-            Err(error) => match adapter_error(error.into()) {
+            Err(error) => match adapter_error(error) {
                 PersistenceError::OptimisticLockError => {
                     transaction.rollback().await?;
                     return Ok(ClaimOutcome::Contended);
                 }
                 other => return Err(other.into()),
             },
-        }
-        if let Some(feed) = &mut feed {
-            feed.record(&mut transaction, &event).await?;
         }
         let updated = sqlx::query(
             "UPDATE job_queue_projection SET version = $2, payload = $3::jsonb, lease_until = $4
@@ -231,10 +232,14 @@ impl PostgresEventRepository {
     ) -> Result<(), PersistenceError> {
         let mut transaction = self.pool.begin().await.map_err(write_error)?;
         let mut feed = FeedAppend::lock(&mut transaction).await?;
-        append_and_seed_job(&self.official(), &mut transaction, &event, || Ok(payload)).await?;
-        if let Some(feed) = &mut feed {
-            feed.record(&mut transaction, &event).await?;
-        }
+        append_and_seed_job(
+            &self.official(),
+            &mut transaction,
+            feed.as_mut(),
+            &event,
+            || Ok(payload),
+        )
+        .await?;
         if let Err(error) = transaction.commit().await {
             return Err(write_error(UnknownCommitOutcome::classify(error)?).into());
         }
@@ -312,17 +317,15 @@ impl PostgresEventRepository {
         };
 
         let repository = self.official();
-        if let Err(error) = repository
-            .append_serialized_events_in(&mut transaction, &aggregate_type, events)
-            .await
-        {
-            return Err(write_context.adapter_error(error.into()));
-        }
-        if let Some(feed) = &mut feed {
-            for event in events {
-                feed.record(&mut transaction, event).await?;
-            }
-        }
+        append_events(
+            &repository,
+            &mut transaction,
+            feed.as_mut(),
+            &aggregate_type,
+            events,
+        )
+        .await
+        .map_err(|error| write_context.adapter_error(error))?;
         if let Some(snapshot) = snapshot {
             let snapshot = snapshot.prepare(events)?;
             let previous = repository
@@ -367,13 +370,10 @@ impl PostgresEventRepository {
 
         for job in jobs {
             let event = job.event().map_err(EngineError::from)?;
-            append_and_seed_job(&repository, &mut transaction, &event, || {
+            append_and_seed_job(&repository, &mut transaction, feed.as_mut(), &event, || {
                 Ok(job.queue_payload().map_err(EngineError::from)?)
             })
             .await?;
-            if let Some(feed) = &mut feed {
-                feed.record(&mut transaction, &event).await?;
-            }
         }
 
         match transaction.commit().await {
@@ -468,22 +468,41 @@ impl From<SettlementCheckpointError> for PersistenceError {
 #[error("job queue seed must insert one row, inserted {0}")]
 struct QueueSeedRowCount(u64);
 
+pub(crate) async fn append_events(
+    repository: &postgres_es::PostgresEventRepository,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    feed: Option<&mut FeedAppend>,
+    aggregate_type: &str,
+    events: &[SerializedEvent],
+) -> Result<(), PersistenceError> {
+    if let Some(feed) = feed {
+        for event in events {
+            feed.append(transaction, event).await?;
+        }
+    } else {
+        repository
+            .append_serialized_events_in(transaction, aggregate_type, events)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn append_and_seed_job(
     repository: &postgres_es::PostgresEventRepository,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    feed: Option<&mut FeedAppend>,
     event: &SerializedEvent,
     encode_queue_payload: impl FnOnce() -> Result<String, PersistenceError> + Send,
 ) -> Result<(), PersistenceError> {
-    if let Err(error) = repository
-        .append_serialized_events_in(
-            transaction,
-            &event.aggregate_type,
-            std::slice::from_ref(event),
-        )
-        .await
-    {
-        return Err(adapter_error(error.into()));
-    }
+    append_events(
+        repository,
+        transaction,
+        feed,
+        &event.aggregate_type,
+        std::slice::from_ref(event),
+    )
+    .await
+    .map_err(adapter_error)?;
     let inserted = sqlx::query(
         "INSERT INTO job_queue_projection (view_id, version, payload, lease_until)
          VALUES ($1, 1, $2::JSONB, NULL)",
