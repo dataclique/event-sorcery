@@ -35,6 +35,42 @@ pub struct PostgresProjectionAdapter<Reader, Model: Projection> {
     limit: NonZeroUsize,
 }
 
+impl<Model> PostgresProjectionAdapter<crate::PostgresEventRepository, Model>
+where
+    Model: Projection,
+    Model::Dependencies: DecodeDependencies,
+{
+    /// Bind a registered projection to the feed and checkpoints in the same database.
+    ///
+    /// Apply [`crate::MIGRATOR`], record immutable inputs, and register the application
+    /// table before binding. Rotate the registration token when replacing persisted state.
+    /// The constructor must recover the versioned definition from the durable inputs.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid registrations, incompatible configuration and unreadable state.
+    pub async fn bind_to_store(
+        pool: PgPool,
+        projection_id: &str,
+        token: RegistrationToken,
+        limit: NonZeroUsize,
+        configuration: ProjectionConfiguration,
+        recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
+    ) -> Result<Self, PublishError> {
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
+        Self::bind(
+            pool,
+            projection_id,
+            token,
+            reader,
+            limit,
+            configuration,
+            recover,
+        )
+        .await
+    }
+}
+
 impl<Reader, Model> PostgresProjectionAdapter<Reader, Model>
 where
     Reader: CommittedEventReader + Sync,
@@ -57,7 +93,7 @@ where
     ///
     /// Rejects invalid registration, incompatible or missing inputs, invalid
     /// saved state, and construction failures before replay or publication.
-    pub async fn bind(
+    async fn bind(
         pool: PgPool,
         projection_id: &str,
         token: RegistrationToken,
@@ -1106,11 +1142,10 @@ mod tests {
         .unwrap();
 
         let bind = || {
-            super::PostgresProjectionAdapter::bind(
+            super::PostgresProjectionAdapter::bind_to_store(
                 pool.clone(),
                 ID,
                 event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
-                crate::PostgresEventRepository { pool: pool.clone() },
                 std::num::NonZeroUsize::MIN,
                 configuration(),
                 |_| recover_without_upcasters(Totals),
