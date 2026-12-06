@@ -21,6 +21,9 @@ pub enum OpenFeedError {
         /// Required migration whose installed state is not verified.
         version: i64,
     },
+    /// The connection role cannot safely use the protected feed writer.
+    #[error("PostgreSQL role does not have restricted committed-feed access")]
+    IncompatibleWriter,
     /// PostgreSQL could not read the installed schema metadata.
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
@@ -58,6 +61,67 @@ pub(crate) async fn verify_open_feed(pool: &sqlx::PgPool) -> Result<CommittedHea
     };
     transaction.commit().await?;
     Ok(head)
+}
+
+pub(crate) async fn verify_runtime_feed_access(pool: &sqlx::PgPool) -> Result<(), OpenFeedError> {
+    let mut connection = pool.acquire().await?;
+    if !has_restricted_feed_access(&mut connection).await? {
+        return Err(OpenFeedError::IncompatibleWriter);
+    }
+    Ok(())
+}
+
+async fn has_restricted_feed_access(connection: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r"
+        WITH reachable AS (
+            SELECT oid, rolsuper, rolcreaterole FROM pg_catalog.pg_roles
+            WHERE pg_catalog.pg_has_role(session_user, oid, 'MEMBER')
+        ), protected AS (
+            SELECT pg_catalog.to_regclass('public.' || name) AS oid
+            FROM unnest(ARRAY[
+                'events', 'snapshots', 'committed_events', 'committed_feed_anchor',
+                'committed_feed_lifecycle', '_sqlx_migrations'
+            ]) AS names(name)
+        ), routines AS (
+            SELECT pg_catalog.to_regprocedure(signature) AS oid
+            FROM unnest(ARRAY[
+                'public.lock_committed_feed()',
+                'public.append_committed_event(text,text,bigint,text,text,jsonb,jsonb)',
+                'public.write_committed_snapshot(text,text,bigint,bigint,jsonb)',
+                'public.clear_committed_snapshots(text)'
+            ]) AS signatures(signature)
+        )
+        SELECT NOT EXISTS (
+            SELECT FROM reachable role
+            WHERE role.rolsuper OR role.rolcreaterole
+               OR pg_catalog.has_schema_privilege(role.oid, 'public', 'CREATE')
+        ) AND NOT EXISTS (
+            SELECT FROM protected relation
+            LEFT JOIN pg_catalog.pg_class stored ON stored.oid = relation.oid
+            WHERE relation.oid IS NULL
+               OR stored.relowner IN (SELECT oid FROM reachable)
+               OR NOT pg_catalog.has_table_privilege(current_user, relation.oid, 'SELECT')
+               OR EXISTS (
+                    SELECT FROM reachable role
+                    WHERE pg_catalog.has_table_privilege(
+                        role.oid, relation.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER'
+                    ) OR pg_catalog.has_any_column_privilege(
+                        role.oid, relation.oid, 'INSERT,UPDATE'
+                    )
+               )
+        ) AND NOT EXISTS (
+            SELECT FROM routines required
+            LEFT JOIN pg_catalog.pg_proc routine ON routine.oid = required.oid
+            WHERE routine.oid IS NULL OR NOT routine.prosecdef
+               OR NOT coalesce('search_path=pg_catalog, pg_temp' = ANY(routine.proconfig), false)
+               OR NOT pg_catalog.has_function_privilege(current_user, routine.oid, 'EXECUTE')
+               OR routine.proowner IN (SELECT oid FROM reachable)
+        )
+        ",
+    )
+    .fetch_one(connection)
+    .await
 }
 
 pub(crate) struct FeedAppend {
@@ -423,6 +487,18 @@ mod tests {
     };
 
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn feed_runtime_refuses_the_storage_owner(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let backend = PostgresBackend { pool: pool.clone() };
+        let head = backend.verify_committed_feed().await.unwrap();
+        assert!(matches!(
+            super::verify_runtime_feed_access(&pool).await.unwrap_err(),
+            crate::OpenFeedError::IncompatibleWriter
+        ));
+        assert_eq!(backend.verify_committed_feed().await.unwrap(), head);
+    }
 
     #[sqlx::test(migrations = false)]
     async fn feed_reopen_checks_migrations_without_repairing_them(pool: PgPool) {

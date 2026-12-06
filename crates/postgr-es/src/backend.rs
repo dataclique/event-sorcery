@@ -40,6 +40,18 @@ impl PostgresBackend {
     }
 }
 
+impl PostgresBackend {
+    /// Verify that the connection role has restricted access to feed storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the connection role can mutate protected relations
+    /// directly or lacks access to the protected writer routines.
+    pub async fn verify_committed_feed_writer(&self) -> Result<(), crate::OpenFeedError> {
+        crate::committed_feed::verify_runtime_feed_access(&self.pool).await
+    }
+}
+
 /// Policy-aware repository constructed by [`PostgresBackend`].
 pub struct PostgresStoreRepository {
     repository: PostgresEventRepository,
