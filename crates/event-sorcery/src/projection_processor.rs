@@ -98,8 +98,10 @@ pub struct PublishedRow {
 
 /// Storage bound to one registered instance.
 ///
-/// Reads validate the registration before the row. Publication checks the token,
-/// row fence, feed generation and checkpoint non-regression atomically before writing.
+/// Reads validate the registration before the row. The adapter must bind the
+/// executable definition to the registered schema version and configuration revision.
+/// Publication atomically checks the token, row fence, feed generation and
+/// checkpoint non-regression before writing.
 pub trait CatchUpStorage: Sync {
     /// Adapter-specific registration, storage, or publication failure.
     type Error: std::error::Error + Send + Sync;
@@ -115,6 +117,8 @@ pub trait CatchUpStorage: Sync {
     /// Every confirmed publication must persist and return a fresh write version,
     /// invalidating the previous fence even when the checkpoint is unchanged.
     /// Report an unknown commit outcome separately from a rejection or conflict.
+    /// Dropping this future before commit must leave the row unchanged. Dropping
+    /// it during commit may leave the full publication durable; reread before retrying.
     fn publish(
         &self,
         token: RegistrationToken,
