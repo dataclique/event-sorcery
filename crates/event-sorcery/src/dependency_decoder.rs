@@ -54,11 +54,21 @@ pub enum DependencyDecodeError {
     #[error("duplicate dependency aggregate type '{0}'")]
     DuplicateAggregateType(&'static str),
     /// The stored ID did not parse as the declared dependency's ID type.
-    #[error("invalid dependency ID for {0:?}")]
-    InvalidId(StreamIdentity),
+    #[error("invalid dependency ID for {stream:?} at sequence {sequence}")]
+    InvalidId {
+        /// Original stored stream with the invalid ID.
+        stream: StreamIdentity,
+        /// Original sequence within the stream.
+        sequence: usize,
+    },
     /// An upcaster modified aggregate identity or sequence.
-    #[error("upcaster changed the identity or sequence of {0:?}")]
-    UpcastIdentity(StreamIdentity),
+    #[error("upcaster changed the identity or sequence of {stream:?} at sequence {sequence}")]
+    UpcastIdentity {
+        /// Original stored stream, before applying the upcaster.
+        stream: StreamIdentity,
+        /// Original sequence within the stream.
+        sequence: usize,
+    },
     /// The event payload could not be decoded.
     #[error("invalid dependency event payload for {stream:?} at sequence {sequence}")]
     Payload {
@@ -142,11 +152,13 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
         }
 
         let stream = StreamIdentity::new(&stored.aggregate_type, &stored.aggregate_id);
-        let id = stored
-            .aggregate_id
-            .parse::<Head::Id>()
-            .map_err(|_| DependencyDecodeError::InvalidId(stream.clone()))?;
         let sequence = stored.sequence;
+        let id = stored.aggregate_id.parse::<Head::Id>().map_err(|_| {
+            DependencyDecodeError::InvalidId {
+                stream: stream.clone(),
+                sequence,
+            }
+        })?;
         for ScopedUpcaster {
             aggregate_type,
             upcaster,
@@ -160,7 +172,7 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
                     || stored.aggregate_id != stream.aggregate_id
                     || stored.sequence != sequence
                 {
-                    return Err(DependencyDecodeError::UpcastIdentity(stream));
+                    return Err(DependencyDecodeError::UpcastIdentity { stream, sequence });
                 }
             }
         }

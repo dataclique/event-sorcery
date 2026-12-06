@@ -245,8 +245,16 @@ fn irrelevant_stored_events_do_not_reach_the_fold() {
     assert_eq!(calls, 0);
 }
 
+#[derive(Debug, thiserror::Error)]
+enum StoredReplayError {
+    #[error(transparent)]
+    Decode(#[from] DependencyDecodeError),
+    #[error(transparent)]
+    Fold(#[from] UnregisteredMember),
+}
+
 #[test]
-fn stored_replay_applies_both_dependencies_and_stops_on_decode_failure() {
+fn stored_replay_applies_both_dependencies_and_preserves_failures() {
     let projection: DirectoryConfig =
         serde_json::from_str(r#"{"version":"1","badge_label":"mentor"}"#).unwrap();
     let decoder = DependencyDecoder::<deps![Member, Badge]>::new(vec![]).unwrap();
@@ -271,17 +279,23 @@ fn stored_replay_applies_both_dependencies_and_stops_on_decode_failure() {
     let replay = |stored: &mut IntoIter<SerializedEvent>| {
         stored.try_fold(BadgeDirectory::default(), |mut current, envelope| {
             if let Some(event) = decoder.decode(envelope)? {
-                current = projection.apply(&current, event).unwrap();
+                current = projection.apply(&current, event)?;
             }
-            Ok::<_, DependencyDecodeError>(current)
+            Ok::<_, StoredReplayError>(current)
         })
     };
     assert_eq!(
-        replay(&mut vec![member, badge.clone()].into_iter()).unwrap(),
+        replay(&mut vec![member.clone(), badge.clone()].into_iter()).unwrap(),
         BadgeDirectory {
             members: BTreeMap::from([("riley".into(), BTreeMap::from([(7, "mentor".into())]))]),
         },
     );
+
+    let mut reversed = vec![badge.clone(), member].into_iter();
+    assert!(matches!(replay(&mut reversed),
+        Err(StoredReplayError::Fold(UnregisteredMember { badge_id: 7, member_id }))
+            if member_id == "riley"));
+    assert_eq!(reversed.len(), 1);
 
     let mut unsupported = badge.clone();
     unsupported.event_version = "9".into();
@@ -289,7 +303,7 @@ fn stored_replay_applies_both_dependencies_and_stops_on_decode_failure() {
     let mut stored = vec![unsupported, badge].into_iter();
     assert!(matches!(
         replay(&mut stored),
-        Err(DependencyDecodeError::UnsupportedVersion { stream, sequence: 2, .. })
+        Err(StoredReplayError::Decode(DependencyDecodeError::UnsupportedVersion { stream, sequence: 2, .. }))
             if stream == StreamIdentity::new("Badge", "7")
     ));
     assert_eq!(stored.len(), 1);
