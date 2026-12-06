@@ -335,14 +335,16 @@ impl Registration {
         {
             return Err(PublishError::IncompatibleConfiguration);
         }
-        let inputs: Value = sqlx::query_scalar(
-            "SELECT inputs FROM public.projection_configuration WHERE revision = $1 FOR SHARE",
+        let (inputs, matches): (Value, bool) = sqlx::query_as(
+            "SELECT inputs, inputs = $2::jsonb
+             FROM public.projection_configuration WHERE revision = $1 FOR SHARE",
         )
         .bind(&self.configuration_revision)
+        .bind(&expected.inputs)
         .fetch_optional(connection)
         .await?
         .ok_or(PublishError::MissingConfiguration)?;
-        if inputs != expected.inputs {
+        if !matches {
             return Err(PublishError::IncompatibleConfiguration);
         }
         Ok(inputs)
@@ -575,6 +577,34 @@ mod tests {
             revision: "initial".to_owned(),
             inputs: json!({"multiplier": 2}),
         }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn configuration_uses_jsonb_numeric_equality(pool: PgPool) {
+        provision(&pool).await;
+        let expected = super::ProjectionConfiguration {
+            inputs: json!({"multiplier": 2.0}),
+            ..configuration()
+        };
+        let store = super::CheckpointStore {
+            pool,
+            projection_id: ID.to_owned(),
+            configuration: expected,
+        };
+        let token = event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap());
+        let (inputs, _) = store.load_verified(token).await.unwrap();
+        assert_eq!(inputs, json!({"multiplier": 2}));
+        let different = super::CheckpointStore {
+            configuration: super::ProjectionConfiguration {
+                inputs: json!({"multiplier": 3.0}),
+                ..store.configuration
+            },
+            ..store
+        };
+        assert!(matches!(
+            different.load_verified(token).await,
+            Err(PublishError::IncompatibleConfiguration)
+        ));
     }
 
     async fn provision(pool: &PgPool) {
