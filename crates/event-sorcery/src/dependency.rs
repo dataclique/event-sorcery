@@ -604,7 +604,8 @@ mod tests {
                 bad_id.aggregate_id = "not-a-number".into();
                 assert!(matches!(
                     decoder.decode(bad_id.clone()),
-                    Err(crate::DependencyDecodeError::InvalidId(_))
+                    Err(crate::DependencyDecodeError::InvalidId { stream, sequence: 17 })
+                        if stream == crate::StreamIdentity::new("Beta", "not-a-number")
                 ));
                 bad_id.aggregate_type = "Ignored".into();
                 bad_id.payload = serde_json::Value::Null;
@@ -738,7 +739,7 @@ mod tests {
             ));
             let outcome = decoder.decode(stored.clone());
             assert!(
-                matches!(&outcome, Err(crate::DependencyDecodeError::UpcastIdentity(stream))
+                matches!(&outcome, Err(crate::DependencyDecodeError::UpcastIdentity { stream, sequence: 1 })
                     if stream == &original_stream),
                 "expected an identity error after changing {field}"
             );
