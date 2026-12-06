@@ -136,6 +136,8 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     DecodePayload(#[source] serde_json::Error),
     #[error("cannot encode projection payload")]
     EncodePayload(#[source] serde_json::Error),
+    #[error("projection payload changed after a JSON round trip")]
+    LossyPayload,
     #[error("projection page replay failed")]
     Replay(#[from] ReplayError<ReaderError, FoldError>),
     #[error("cannot publish projection state")]
@@ -191,7 +193,7 @@ where
         let state = Candidate {
             generation,
             checkpoint,
-            payload: encode_reloadable_payload(&payload).map_err(CatchUpError::EncodePayload)?,
+            payload: encode_reloadable_payload(&payload)?,
         };
         let fence = row
             .as_ref()
@@ -262,7 +264,7 @@ where
     let state = Candidate {
         generation,
         checkpoint: through,
-        payload: encode_reloadable_payload(&payload).map_err(CatchUpError::EncodePayload)?,
+        payload: encode_reloadable_payload(&payload)?,
     };
     let version = storage
         .publish(token, fence, state.clone())
@@ -271,12 +273,17 @@ where
     Ok(PublishedRow { version, state })
 }
 
-fn encode_reloadable_payload<Payload>(payload: &Payload) -> Result<Value, serde_json::Error>
+fn encode_reloadable_payload<Payload, ReaderError, StorageError, FoldError>(
+    payload: &Payload,
+) -> Result<Value, CatchUpError<ReaderError, StorageError, FoldError>>
 where
-    Payload: serde::Serialize + serde::de::DeserializeOwned,
+    Payload: PartialEq + serde::Serialize + serde::de::DeserializeOwned,
 {
-    let encoded = serde_json::to_value(payload)?;
-    Payload::deserialize(&encoded)?;
+    let encoded = serde_json::to_value(payload).map_err(CatchUpError::EncodePayload)?;
+    let restored = Payload::deserialize(&encoded).map_err(CatchUpError::EncodePayload)?;
+    if &restored != payload {
+        return Err(CatchUpError::LossyPayload);
+    }
     Ok(encoded)
 }
 

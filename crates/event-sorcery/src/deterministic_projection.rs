@@ -13,7 +13,9 @@ use crate::{Dependent, EntityList};
 /// or current aggregate state, and must not dispatch commands or invoke reactors.
 pub trait Projection: Dependent {
     /// Read model payload; `Default` represents its empty state.
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
+    /// Equality must include all state observable by future folds, and JSON round trips
+    /// must preserve that state so replay can resume from any published checkpoint.
+    type Payload: Default + PartialEq + Serialize + DeserializeOwned + Send + Sync;
     /// Domain failure when a dependency event cannot be folded.
     type Error: Error + Send + Sync;
 

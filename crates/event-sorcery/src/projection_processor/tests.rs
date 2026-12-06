@@ -943,7 +943,7 @@ async fn empty_feed_publishes_default_once_and_rejects_incompatible_saved_state(
 
 struct UnreloadableDefault;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Ratio(f64);
 
 impl Default for Ratio {
@@ -998,6 +998,71 @@ async fn catch_up_and_rebuild_refuse_to_publish_unreloadable_payloads() {
             .await
         };
         assert!(matches!(result, Err(CatchUpError::EncodePayload(source)) if source.is_data()));
+        assert_eq!(store.load(token).await.unwrap(), None);
+    }
+}
+
+struct LossyDefault;
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct LossyPayload {
+    #[serde(skip)]
+    pending: bool,
+}
+
+impl Default for LossyPayload {
+    fn default() -> Self {
+        Self { pending: true }
+    }
+}
+
+impl Dependent for LossyDefault {
+    type Dependencies = Nil;
+}
+
+impl Projection for LossyDefault {
+    type Payload = LossyPayload;
+    type Error = Never;
+
+    fn apply(&self, _payload: &LossyPayload, event: Never) -> Result<LossyPayload, Never> {
+        match event {}
+    }
+}
+
+#[tokio::test]
+async fn catch_up_and_rebuild_reject_lossy_checkpoints() {
+    let reader = EmptyFeed(crate::FeedGeneration::from_storage(
+        "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
+    ));
+    let token = RegistrationToken(Ulid::new());
+    let store = MemoryRow {
+        token,
+        row: Mutex::new(None),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    for rebuilding in [false, true] {
+        let result = if rebuilding {
+            rebuild(
+                &reader,
+                &store,
+                token,
+                &LossyDefault,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+        } else {
+            catch_up(
+                &reader,
+                &store,
+                token,
+                &LossyDefault,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+        };
+        assert!(matches!(result, Err(CatchUpError::LossyPayload)));
         assert_eq!(store.load(token).await.unwrap(), None);
     }
 }
