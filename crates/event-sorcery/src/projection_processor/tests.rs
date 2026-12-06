@@ -138,7 +138,6 @@ impl CommittedEventReader for GrowingFeed {
             .position(|reference| reference.position == through)
             .unwrap()
             + 1;
-        assert_eq!(limit, NonZeroUsize::MIN);
         let expected_boundary = if self.head_reads.load(Ordering::Relaxed) == 1 {
             self.references[1].position
         } else {
@@ -386,6 +385,75 @@ impl crate::EventSourced for Counter {
 
     async fn transition(&self, (): ()) -> Result<crate::Effect<Self>, Never> {
         crate::uneventful()
+    }
+}
+
+struct OrderedCounters;
+
+crate::deps!(OrderedCounters, [Counter]);
+
+impl Projection for OrderedCounters {
+    type Payload = Vec<String>;
+    type Error = Never;
+
+    fn apply(
+        &self,
+        payload: &Self::Payload,
+        event: <Self::Dependencies as crate::EntityList>::Event,
+    ) -> Result<Self::Payload, Never> {
+        event
+            .sync()
+            .on(|id, Counted| {
+                let mut ordered = payload.clone();
+                ordered.push(id);
+                Ok(ordered)
+            })
+            .exhaustive()
+    }
+}
+
+#[tokio::test]
+async fn replay_folds_multiple_events_in_one_page_in_feed_order() {
+    let (mut feed, _, _) = rebuild_fixture();
+    for (reference, id) in feed.references.iter_mut().zip(["third", "first", "last"]) {
+        reference.stream = StreamIdentity::new("Counter", id);
+    }
+    let head = feed.references[1].position;
+    let limit = NonZeroUsize::new(2).unwrap();
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    for rebuilding in [false, true] {
+        feed.head_reads.store(0, Ordering::Relaxed);
+        let store = MemoryRow {
+            token: RegistrationToken(Ulid::new()),
+            row: Mutex::new(None),
+        };
+        let published = if rebuilding {
+            rebuild(
+                &feed,
+                &store,
+                store.token,
+                &OrderedCounters,
+                &decoder,
+                limit,
+            )
+            .await
+        } else {
+            catch_up(
+                &feed,
+                &store,
+                store.token,
+                &OrderedCounters,
+                &decoder,
+                limit,
+            )
+            .await
+        }
+        .unwrap();
+        assert_eq!(published.version, WriteVersion(NonZeroU64::MIN));
+        assert_eq!(published.state.checkpoint, Some(head));
+        assert_eq!(published.state.payload, json!(["third", "first"]));
+        assert_eq!(store.load(store.token).await.unwrap(), Some(published));
     }
 }
 
