@@ -802,6 +802,43 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn activation_refuses_a_marked_store_with_existing_job_history(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let job = JobId::new();
+        repository
+            .enqueue(JobSeed::new(job, "legacy", json!({}), 0))
+            .await
+            .unwrap();
+
+        let mut transaction = pool.begin().await.unwrap();
+        assert!(matches!(
+            super::activate_fresh_feed(&mut transaction)
+                .await
+                .unwrap_err(),
+            super::ActivateFeedError::ExistingHistory
+        ));
+        transaction.rollback().await.unwrap();
+        assert!(matches!(
+            repository.committed_head().await.unwrap_err(),
+            CommittedReadError::Inactive
+        ));
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM public.events),
+                    (SELECT count(*) FROM public.job_queue_projection),
+                    (SELECT count(*) FROM public.committed_feed_anchor)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1, 0));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn provisioner_cannot_attest_an_existing_database(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let database: String = sqlx::query_scalar("SELECT current_database()::text")
