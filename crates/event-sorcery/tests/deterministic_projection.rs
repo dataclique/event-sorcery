@@ -2,14 +2,15 @@
 
 use async_trait::async_trait;
 use cqrs_es::DomainEvent;
-use cqrs_es::persist::SerializedEvent;
+use cqrs_es::persist::{EventUpcaster, SerializedEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::vec::IntoIter;
 
 use event_sorcery::{
-    CompactionPolicy, DependencyDecoder, Dependent, Effect, EntityList, HasEntity, Never, Nil,
-    Projection, deps, uneventful,
+    CompactionPolicy, DecodeDependencies, DependencyDecodeError, DependencyDecoder, Dependent,
+    Effect, EntityList, HasEntity, Never, Nil, Projection, StreamIdentity, deps, uneventful,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,4 +243,60 @@ fn irrelevant_stored_events_do_not_reach_the_fold() {
 
     assert_eq!(result.unwrap(), BadgeDirectory::default());
     assert_eq!(calls, 0);
+}
+
+fn decoder<Dependencies: DecodeDependencies>(
+    upcasters: Vec<Box<dyn EventUpcaster>>,
+) -> Result<DependencyDecoder<Dependencies>, DependencyDecodeError> {
+    DependencyDecoder::new(upcasters)
+}
+
+#[test]
+fn stored_replay_applies_both_dependencies_and_stops_on_decode_failure() {
+    let projection: DirectoryConfig =
+        serde_json::from_str(r#"{"version":"1","badge_label":"mentor"}"#).unwrap();
+    let decoder = decoder::<deps![Member, Badge]>(vec![]).unwrap();
+    let member = SerializedEvent::new(
+        "riley".into(),
+        1,
+        "Member".into(),
+        "MemberRegistered".into(),
+        "1".into(),
+        json!(null),
+        json!({}),
+    );
+    let badge = SerializedEvent::new(
+        "7".into(),
+        2,
+        "Badge".into(),
+        "BadgeAwarded".into(),
+        "1".into(),
+        json!({"member_id":"riley"}),
+        json!({}),
+    );
+    let replay = |stored: &mut IntoIter<SerializedEvent>| {
+        stored.try_fold(BadgeDirectory::default(), |mut current, envelope| {
+            if let Some(event) = decoder.decode(envelope)? {
+                current = projection.apply(&current, event).unwrap();
+            }
+            Ok::<_, DependencyDecodeError>(current)
+        })
+    };
+    assert_eq!(
+        replay(&mut vec![member, badge.clone()].into_iter()).unwrap(),
+        BadgeDirectory {
+            members: BTreeMap::from([("riley".into(), BTreeMap::from([(7, "mentor".into())]))]),
+        },
+    );
+
+    let mut unsupported = badge.clone();
+    unsupported.event_version = "9".into();
+    // Without the registration, the trailing badge would fail the fold.
+    let mut stored = vec![unsupported, badge].into_iter();
+    assert!(matches!(
+        replay(&mut stored),
+        Err(DependencyDecodeError::UnsupportedVersion { stream, sequence: 2, .. })
+            if stream == StreamIdentity::new("Badge", "7")
+    ));
+    assert_eq!(stored.len(), 1);
 }

@@ -563,7 +563,7 @@ mod tests {
         ] {
             let stored = cqrs_es::persist::SerializedEvent::new(
                 id.into(),
-                1,
+                17,
                 aggregate_type.into(),
                 event_type.into(),
                 "1".into(),
@@ -584,15 +584,20 @@ mod tests {
             }
             let mut unsupported = stored.clone();
             unsupported.event_version = "9".into();
+            let original = crate::StreamIdentity::new(aggregate_type, id);
             assert!(matches!(
                 decoder.decode(unsupported),
-                Err(crate::DependencyDecodeError::UnsupportedVersion { .. })
+                Err(crate::DependencyDecodeError::UnsupportedVersion {
+                    stream, sequence: 17, event_type: actual, version,
+                }) if stream == original && actual == event_type && version == "9"
             ));
             let mut wrong_type = stored.clone();
             wrong_type.event_type = "Unknown".into();
             assert!(matches!(
                 decoder.decode(wrong_type),
-                Err(crate::DependencyDecodeError::UnsupportedType(_))
+                Err(crate::DependencyDecodeError::UnsupportedType {
+                    stream, sequence: 17, event_type,
+                }) if stream == original && event_type == "Unknown"
             ));
             if aggregate_type == "Beta" {
                 let mut bad_id = stored.clone();
@@ -609,7 +614,8 @@ mod tests {
             malformed.payload = serde_json::Value::Null;
             assert!(matches!(
                 decoder.decode(malformed.clone()),
-                Err(crate::DependencyDecodeError::Payload { .. })
+                Err(crate::DependencyDecodeError::Payload { stream, sequence: 17, source })
+                    if stream == original && source.is_data()
             ));
             malformed.aggregate_type = "Ignored".into();
             assert!(decoder.decode(malformed).unwrap().is_none());

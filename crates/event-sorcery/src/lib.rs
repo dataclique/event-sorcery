@@ -125,7 +125,7 @@ pub use event_sorcery_core::{
 pub use dependency::Cons;
 pub use dependency::Nil;
 pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
-pub use dependency_decoder::{DependencyDecodeError, DependencyDecoder};
+pub use dependency_decoder::{DecodeDependencies, DependencyDecodeError, DependencyDecoder};
 pub use deterministic_projection::Projection;
 #[doc(hidden)]
 pub use dispatch::fx_marker;

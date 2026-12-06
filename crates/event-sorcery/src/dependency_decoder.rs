@@ -16,6 +16,10 @@ pub struct DependencyDecoder<Dependencies> {
 impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
     /// Prepare a decoder with CQRS upcasters in application order.
     ///
+    /// For deterministic replay, reconstruct an equivalent ordered upcaster chain
+    /// from immutable, versioned inputs. Upcaster selection and transformation must
+    /// not depend on the clock, mutable settings, current state, or external effects.
+    ///
     /// Returns an error if two dependencies declare the same stored aggregate type.
     pub fn new(upcasters: Vec<Box<dyn EventUpcaster>>) -> Result<Self, DependencyDecodeError> {
         Dependencies::validate(&mut HashSet::new())?;
@@ -47,20 +51,37 @@ pub enum DependencyDecodeError {
     #[error("upcaster changed the identity or sequence of {0:?}")]
     UpcastIdentity(StreamIdentity),
     /// The event payload could not be decoded.
-    #[error("invalid dependency event payload for {stream:?}")]
+    #[error("invalid dependency event payload for {stream:?} at sequence {sequence}")]
     Payload {
-        /// Stream of the event that failed to decode.
+        /// Original stored stream, before applying upcasters.
         stream: StreamIdentity,
+        /// Original sequence within the stream.
+        sequence: usize,
         /// JSON decoding failure.
         #[source]
         source: serde_json::Error,
     },
     /// The envelope's event type does not match the decoded event.
-    #[error("unsupported dependency event type '{0}'")]
-    UnsupportedType(String),
+    #[error(
+        "unsupported dependency event type '{event_type}' for {stream:?} at sequence {sequence}"
+    )]
+    UnsupportedType {
+        /// Original stored stream, before applying upcasters.
+        stream: StreamIdentity,
+        /// Original sequence within the stream.
+        sequence: usize,
+        /// Event type after applying the ordered upcasters.
+        event_type: String,
+    },
     /// The envelope version remains unsupported after upcasting.
-    #[error("unsupported version '{version}' for dependency event '{event_type}'")]
+    #[error(
+        "unsupported version '{version}' for '{event_type}' in {stream:?} at sequence {sequence}"
+    )]
     UnsupportedVersion {
+        /// Original stored stream, before applying upcasters.
+        stream: StreamIdentity,
+        /// Original sequence within the stream.
+        sequence: usize,
         /// Event type after applying the ordered upcasters.
         event_type: String,
         /// Version after applying the ordered upcasters.
@@ -69,7 +90,6 @@ pub enum DependencyDecodeError {
 }
 
 /// Type-level dispatch used by [`DependencyDecoder`]; implemented for `deps!` lists.
-#[doc(hidden)]
 pub trait DecodeDependencies: EntityList {
     /// Reject ambiguous stored aggregate types before decoding.
     fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError>;
@@ -130,13 +150,27 @@ impl<Head: EventSourced, Tail: DecodeDependencies> DecodeDependencies for Cons<H
             }
         }
 
-        let event: Head::Event = serde_json::from_value(stored.payload)
-            .map_err(|source| DependencyDecodeError::Payload { stream, source })?;
+        let event: Head::Event = match serde_json::from_value(stored.payload) {
+            Ok(event) => event,
+            Err(source) => {
+                return Err(DependencyDecodeError::Payload {
+                    stream,
+                    sequence,
+                    source,
+                });
+            }
+        };
         if event.event_type() != stored.event_type {
-            return Err(DependencyDecodeError::UnsupportedType(stored.event_type));
+            return Err(DependencyDecodeError::UnsupportedType {
+                stream,
+                sequence,
+                event_type: stored.event_type,
+            });
         }
         if event.event_version() != stored.event_version {
             return Err(DependencyDecodeError::UnsupportedVersion {
+                stream,
+                sequence,
                 event_type: stored.event_type,
                 version: stored.event_version,
             });
