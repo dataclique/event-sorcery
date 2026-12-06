@@ -227,10 +227,25 @@ pub async fn activate_committed_feed(
 pub(crate) async fn verify_open_feed(pool: &sqlx::PgPool) -> Result<CommittedHead, OpenFeedError> {
     let repository = PostgresEventRepository { pool: pool.clone() };
     let mut transaction = repository.read_snapshot().await?;
+    let head = verify_active_feed(&mut transaction).await?;
+    transaction.commit().await?;
+    Ok(head)
+}
+
+pub(crate) async fn verify_runtime_feed(pool: &sqlx::PgPool) -> Result<(), OpenFeedError> {
+    let repository = PostgresEventRepository { pool: pool.clone() };
+    let mut transaction = repository.read_snapshot().await?;
+    validate_runtime_feed_access(&mut transaction).await?;
+    verify_active_feed(&mut transaction).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn verify_active_feed(connection: &mut PgConnection) -> Result<CommittedHead, OpenFeedError> {
     let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
         "SELECT version, success, checksum FROM public._sqlx_migrations ORDER BY version",
     )
-    .fetch_all(&mut *transaction)
+    .fetch_all(&mut *connection)
     .await?;
     for migration in crate::MIGRATOR.iter() {
         let matching = applied
@@ -245,22 +260,24 @@ pub(crate) async fn verify_open_feed(pool: &sqlx::PgPool) -> Result<CommittedHea
             });
         }
     }
-    let head = match read_head(&mut *transaction).await {
+    match read_head(connection).await {
         Err(CommittedReadError::Inactive) => {
-            return Err(CommittedReadError::from(HistoryFault::InvalidMetadata).into());
+            Err(CommittedReadError::from(HistoryFault::InvalidMetadata).into())
         }
-        result => result?,
-    };
-    transaction.commit().await?;
-    Ok(head)
+        result => Ok(result?),
+    }
 }
 
 pub(crate) async fn verify_runtime_feed_access(pool: &sqlx::PgPool) -> Result<(), OpenFeedError> {
     let mut connection = pool.acquire().await?;
+    validate_runtime_feed_access(&mut connection).await
+}
+
+async fn validate_runtime_feed_access(connection: &mut PgConnection) -> Result<(), OpenFeedError> {
     let role: String = sqlx::query_scalar("SELECT session_user::text")
         .fetch_one(&mut *connection)
         .await?;
-    if !has_restricted_feed_access(&mut connection, &role).await? {
+    if !has_restricted_feed_access(connection, &role).await? {
         return Err(OpenFeedError::IncompatibleWriter);
     }
     Ok(())
@@ -756,10 +773,9 @@ mod tests {
             panic!("expected exactly one committed event")
         };
         assert_eq!(reference.stream.aggregate_id, job.to_string());
-        let restarted = PostgresBackend {
-            pool: reopened.clone(),
-        };
-        restarted.verify_committed_feed_writer().await.unwrap();
+        let restarted = PostgresBackend::open_committed_feed(reopened.clone())
+            .await
+            .unwrap();
         assert_eq!(restarted.verify_committed_feed().await.unwrap(), head);
         let protected: bool = sqlx::query_scalar(
             "SELECT NOT has_table_privilege(current_user, 'public.snapshots', 'INSERT,UPDATE,DELETE,TRUNCATE')
@@ -946,6 +962,15 @@ mod tests {
             repository.committed_head().await.unwrap(),
             CommittedHead::Empty { generation: retry }
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn opening_runtime_feed_rejects_owner_even_with_valid_head(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        assert!(matches!(
+            PostgresBackend::open_committed_feed(pool).await,
+            Err(crate::OpenFeedError::IncompatibleWriter)
+        ));
     }
 
     #[sqlx::test(migrations = false)]

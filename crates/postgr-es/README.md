@@ -30,10 +30,11 @@ writer routines. Running `MIGRATOR` alone does not mark a store as fresh.
 
 The owner calls `activate_committed_feed` on the provisioned database before
 starting the application. This creates the feed generation and its empty anchor
-in one transaction. On startup and reopen, use the restricted runtime pool and
-call `verify_committed_feed_writer` and `verify_committed_feed` before building
-stores. Do not run migrations from the runtime pool. A failed reopen does not
-create another generation. Applications grant any additional privileges for
+in one transaction. On startup and reopen, construct the backend with
+`PostgresBackend::open_committed_feed` before building stores. Use a dedicated
+runtime pool that connects to the same database under the same restricted login
+on every connection. Do not run migrations from that pool. A failed reopen does
+not create another generation. Applications grant additional privileges for
 their own projection tables separately.
 
 ## Native stores

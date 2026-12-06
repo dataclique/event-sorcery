@@ -26,6 +26,19 @@ pub struct PostgresBackend {
 }
 
 impl PostgresBackend {
+    /// Open an active feed using a pool configured with one restricted runtime login.
+    ///
+    /// This verifies the feed before constructing stores. It never runs migrations.
+    /// The caller must dedicate the pool to the same database and login on every connection.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an incompatible role, missing migrations or invalid feed metadata.
+    pub async fn open_committed_feed(pool: PgPool) -> Result<Self, crate::OpenFeedError> {
+        crate::committed_feed::verify_runtime_feed(&pool).await?;
+        Ok(Self { pool })
+    }
+
     /// Read the active feed head after verifying installed migration checksums.
     ///
     /// This does not migrate storage, grant permissions, or activate a feed.
