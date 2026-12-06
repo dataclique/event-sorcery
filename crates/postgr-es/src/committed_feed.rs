@@ -300,6 +300,19 @@ async fn has_restricted_feed_access(
                 'events', 'snapshots', 'committed_events', 'committed_feed_anchor',
                 'committed_feed_lifecycle', '_sqlx_migrations'
             ]) AS names(name)
+        ), unexpected_writers AS (
+            SELECT FROM protected relation
+            JOIN pg_catalog.pg_class stored ON stored.oid = relation.oid
+            CROSS JOIN LATERAL pg_catalog.aclexplode(stored.relacl) AS grant_entry
+            WHERE grant_entry.grantee <> stored.relowner
+              AND grant_entry.privilege_type IN ('INSERT','UPDATE','DELETE','TRUNCATE','TRIGGER')
+            UNION ALL
+            SELECT FROM protected relation
+            JOIN pg_catalog.pg_class stored ON stored.oid = relation.oid
+            JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = stored.oid
+            CROSS JOIN LATERAL pg_catalog.aclexplode(attribute.attacl) AS grant_entry
+            WHERE grant_entry.grantee <> stored.relowner
+              AND grant_entry.privilege_type IN ('INSERT','UPDATE')
         ), routines AS (
             SELECT pg_catalog.to_regprocedure(signature) AS oid
             FROM unnest(ARRAY[
@@ -309,7 +322,9 @@ async fn has_restricted_feed_access(
                 'public.clear_committed_snapshots(text)'
             ]) AS signatures(signature)
         )
-        SELECT EXISTS (SELECT FROM runtime) AND NOT EXISTS (
+        SELECT EXISTS (SELECT FROM runtime)
+        AND NOT EXISTS (SELECT FROM unexpected_writers)
+        AND NOT EXISTS (
             SELECT FROM reachable role
             WHERE role.rolsuper OR role.rolcreaterole
                OR pg_catalog.has_schema_privilege(role.oid, 'public', 'CREATE')
@@ -746,6 +761,18 @@ mod tests {
             "reopen must find the framework's qualified relations: {inactive:?}"
         );
         let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
+        sqlx::query("GRANT UPDATE ON public.events TO pg_read_all_data")
+            .execute(&owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            PostgresBackend::open_committed_feed(runtime.clone()).await,
+            Err(crate::OpenFeedError::IncompatibleWriter)
+        ));
+        sqlx::query("REVOKE UPDATE ON public.events FROM pg_read_all_data")
+            .execute(&owner)
+            .await
+            .unwrap();
         assert_eq!(
             backend.verify_committed_feed().await.unwrap(),
             CommittedHead::Empty { generation }
