@@ -10,7 +10,7 @@ mod view_repository;
 
 pub use backend::{PostgresBackend, PostgresStoreRepository};
 pub use commit_outcome::UnknownCommitOutcome;
-pub use committed_feed::OpenFeedError;
+pub use committed_feed::{ActivateFeedError, OpenFeedError, activate_committed_feed};
 pub use event_repository::{MIGRATOR, PostgresBackendError, PostgresEventRepository};
 pub use indexed_query::ProjectionQueryError;
 pub use view_repository::{PostgresViewBackend, PostgresViewRepository, ProjectionVersionError};

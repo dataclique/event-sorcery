@@ -32,6 +32,98 @@ pub enum OpenFeedError {
     Feed(#[from] CommittedReadError<sqlx::Error>),
 }
 
+/// Failure to activate a provisioned fresh feed.
+#[derive(Debug, thiserror::Error)]
+pub enum ActivateFeedError {
+    /// No trusted provisioning marker exists.
+    #[error("committed feed has no fresh-store provenance")]
+    UnknownProvenance,
+    /// Durable history or an already activated generation exists.
+    #[error("committed feed cannot be activated over existing history")]
+    ExistingHistory,
+    /// The runtime role can bypass the writer fence or lacks routine access.
+    #[error("PostgreSQL role does not have restricted committed-feed access")]
+    IncompatibleWriter,
+    /// A database operation failed before or during activation.
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+    /// The activation transaction did not acknowledge its outcome.
+    #[error(transparent)]
+    UnknownCommit(#[from] crate::UnknownCommitOutcome),
+}
+
+pub(crate) async fn activate_fresh_feed(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<FeedGeneration, ActivateFeedError> {
+    let marker: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT generation::text FROM public.committed_feed_lifecycle WHERE singleton FOR UPDATE",
+    )
+    .fetch_optional(&mut **transaction)
+    .await?;
+    match marker {
+        None => return Err(ActivateFeedError::UnknownProvenance),
+        Some(Some(_)) => return Err(ActivateFeedError::ExistingHistory),
+        Some(None) => {}
+    }
+
+    sqlx::query(
+        "LOCK TABLE public.events, public.snapshots, public.job_queue_projection IN SHARE MODE",
+    )
+    .execute(&mut **transaction)
+    .await?;
+    let existing: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM public.events)
+             OR EXISTS (SELECT FROM public.snapshots)
+             OR EXISTS (SELECT FROM public.job_queue_projection)
+             OR EXISTS (SELECT FROM public.committed_events)
+             OR EXISTS (SELECT FROM public.committed_feed_anchor)",
+    )
+    .fetch_one(&mut **transaction)
+    .await?;
+    if existing {
+        return Err(ActivateFeedError::ExistingHistory);
+    }
+
+    let generation: String = sqlx::query_scalar(
+        "UPDATE public.committed_feed_lifecycle
+         SET generation = pg_catalog.gen_random_uuid() WHERE singleton RETURNING generation::text",
+    )
+    .fetch_one(&mut **transaction)
+    .await?;
+    sqlx::query("INSERT INTO public.committed_feed_anchor (generation) VALUES ($1::text::uuid)")
+        .bind(&generation)
+        .execute(&mut **transaction)
+        .await?;
+    let generation = generation.parse().map_err(sqlx::Error::decode)?;
+    Ok(FeedGeneration::from_storage(generation))
+}
+
+/// Activate a store marked fresh by trusted provisioning, using its owner pool.
+///
+/// The supplied role must already have restricted access in this database.
+/// This operation does not grant access or create a provisioning marker.
+///
+/// # Errors
+///
+/// Refuses an incompatible writer, unknown provenance or existing history.
+pub async fn activate_committed_feed(
+    owner: &sqlx::PgPool,
+    runtime_role: &str,
+) -> Result<FeedGeneration, ActivateFeedError> {
+    let mut transaction = owner.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *transaction)
+        .await?;
+    if !has_restricted_feed_access(&mut transaction, runtime_role).await? {
+        return Err(ActivateFeedError::IncompatibleWriter);
+    }
+    let generation = activate_fresh_feed(&mut transaction).await?;
+    if let Err(error) = transaction.commit().await {
+        return Err(crate::UnknownCommitOutcome::classify(error)?.into());
+    }
+    Ok(generation)
+}
+
 pub(crate) async fn verify_open_feed(pool: &sqlx::PgPool) -> Result<CommittedHead, OpenFeedError> {
     let repository = PostgresEventRepository { pool: pool.clone() };
     let mut transaction = repository.read_snapshot().await?;
@@ -65,18 +157,26 @@ pub(crate) async fn verify_open_feed(pool: &sqlx::PgPool) -> Result<CommittedHea
 
 pub(crate) async fn verify_runtime_feed_access(pool: &sqlx::PgPool) -> Result<(), OpenFeedError> {
     let mut connection = pool.acquire().await?;
-    if !has_restricted_feed_access(&mut connection).await? {
+    let role: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&mut *connection)
+        .await?;
+    if !has_restricted_feed_access(&mut connection, &role).await? {
         return Err(OpenFeedError::IncompatibleWriter);
     }
     Ok(())
 }
 
-async fn has_restricted_feed_access(connection: &mut PgConnection) -> Result<bool, sqlx::Error> {
+async fn has_restricted_feed_access(
+    connection: &mut PgConnection,
+    role: &str,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         r"
-        WITH reachable AS (
-            SELECT oid, rolsuper, rolcreaterole FROM pg_catalog.pg_roles
-            WHERE pg_catalog.pg_has_role(session_user, oid, 'MEMBER')
+        WITH runtime AS (
+            SELECT oid FROM pg_catalog.pg_roles WHERE rolname::text = $1 AND rolcanlogin
+        ), reachable AS (
+            SELECT role.oid, rolsuper, rolcreaterole FROM pg_catalog.pg_roles role
+            WHERE pg_catalog.pg_has_role((SELECT oid FROM runtime), role.oid, 'MEMBER')
         ), protected AS (
             SELECT pg_catalog.to_regclass('public.' || name) AS oid
             FROM unnest(ARRAY[
@@ -92,7 +192,7 @@ async fn has_restricted_feed_access(connection: &mut PgConnection) -> Result<boo
                 'public.clear_committed_snapshots(text)'
             ]) AS signatures(signature)
         )
-        SELECT NOT EXISTS (
+        SELECT EXISTS (SELECT FROM runtime) AND NOT EXISTS (
             SELECT FROM reachable role
             WHERE role.rolsuper OR role.rolcreaterole
                OR pg_catalog.has_schema_privilege(role.oid, 'public', 'CREATE')
@@ -101,7 +201,7 @@ async fn has_restricted_feed_access(connection: &mut PgConnection) -> Result<boo
             LEFT JOIN pg_catalog.pg_class stored ON stored.oid = relation.oid
             WHERE relation.oid IS NULL
                OR stored.relowner IN (SELECT oid FROM reachable)
-               OR NOT pg_catalog.has_table_privilege(current_user, relation.oid, 'SELECT')
+               OR NOT pg_catalog.has_table_privilege((SELECT oid FROM runtime), relation.oid, 'SELECT')
                OR EXISTS (
                     SELECT FROM reachable role
                     WHERE pg_catalog.has_table_privilege(
@@ -115,11 +215,12 @@ async fn has_restricted_feed_access(connection: &mut PgConnection) -> Result<boo
             LEFT JOIN pg_catalog.pg_proc routine ON routine.oid = required.oid
             WHERE routine.oid IS NULL OR NOT routine.prosecdef
                OR NOT coalesce('search_path=pg_catalog, pg_temp' = ANY(routine.proconfig), false)
-               OR NOT pg_catalog.has_function_privilege(current_user, routine.oid, 'EXECUTE')
+               OR NOT pg_catalog.has_function_privilege((SELECT oid FROM runtime), routine.oid, 'EXECUTE')
                OR routine.proowner IN (SELECT oid FROM reachable)
         )
         ",
     )
+    .bind(role)
     .fetch_one(connection)
     .await
 }
@@ -487,6 +588,43 @@ mod tests {
     };
 
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn activation_requires_a_marker_and_publishes_its_anchor_atomically(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let mut unmarked = pool.begin().await.unwrap();
+        assert!(matches!(
+            super::activate_fresh_feed(&mut unmarked).await.unwrap_err(),
+            super::ActivateFeedError::UnknownProvenance
+        ));
+        unmarked.rollback().await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut activation = pool.begin().await.unwrap();
+        let generation = super::activate_fresh_feed(&mut activation).await.unwrap();
+        assert!(matches!(
+            repository.committed_head().await.unwrap_err(),
+            CommittedReadError::Inactive
+        ));
+        activation.rollback().await.unwrap();
+        assert!(matches!(
+            repository.committed_head().await.unwrap_err(),
+            CommittedReadError::Inactive
+        ));
+
+        let mut activation = pool.begin().await.unwrap();
+        let retry = super::activate_fresh_feed(&mut activation).await.unwrap();
+        activation.commit().await.unwrap();
+        assert_ne!(retry, generation);
+        assert_eq!(
+            repository.committed_head().await.unwrap(),
+            CommittedHead::Empty { generation: retry }
+        );
+    }
 
     #[sqlx::test(migrations = false)]
     async fn feed_runtime_refuses_the_storage_owner(pool: PgPool) {
