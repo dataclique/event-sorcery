@@ -656,9 +656,13 @@ mod tests {
             multiplier,
             legacy_prefix,
         } = serde_json::from_value(inputs).map_err(PublishError::ConfigurationInputs)?;
-        let decoder = event_sorcery::DependencyDecoder::new(vec![Box::new(LegacyNoteUpcaster {
-            prefix: legacy_prefix,
-        })])
+        let decoder = event_sorcery::DependencyDecoder::new(vec![event_sorcery::ScopedUpcaster {
+            aggregate_type:
+                <crate::backend::tests::Note<1> as event_sorcery::EventSourced>::AGGREGATE_TYPE,
+            upcaster: Box::new(LegacyNoteUpcaster {
+                prefix: legacy_prefix,
+            }),
+        }])
         .map_err(PublishError::ConfigurationDecoder)?;
         Ok(super::RecoveredDefinition {
             model: WeightedNotes { multiplier },
