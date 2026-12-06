@@ -43,6 +43,12 @@ where
 {
     /// Bind an existing registration and recover its executable definition.
     ///
+    /// Apply [`crate::MIGRATOR`], record immutable inputs in `projection_configuration`,
+    /// and register the qualified application table in `projection_registry` before binding.
+    /// Use a fresh token when replacing an instance or its persisted state. Do not
+    /// reuse a token or write version after a reset. Grant runtime access to the registry,
+    /// configuration, and application checkpoint table separately from feed provisioning.
+    ///
     /// The noncapturing constructor must derive the model and ordered decoder
     /// from the verified durable inputs, not ambient settings. The reader must
     /// refer to the same event store as `pool`.
@@ -611,15 +617,6 @@ mod tests {
         crate::MIGRATOR.run(pool).await.unwrap();
         sqlx::raw_sql(
             "INSERT INTO public.projection_configuration VALUES ('initial', '{\"multiplier\": 2}');
-            CREATE TABLE public.projection_registry (
-                projection_id TEXT PRIMARY KEY,
-                token TEXT NOT NULL,
-                retired BOOLEAN NOT NULL,
-                table_schema TEXT NOT NULL,
-                table_name TEXT NOT NULL,
-                schema_version BIGINT NOT NULL CHECK (schema_version > 0),
-                configuration_revision TEXT NOT NULL
-            );
             CREATE TABLE public.totals_projection (
                 projection_id TEXT PRIMARY KEY,
                 schema_version BIGINT NOT NULL,
