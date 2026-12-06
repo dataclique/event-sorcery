@@ -10,7 +10,7 @@ use event_sorcery::{
 };
 
 use crate::PostgresEventRepository;
-use crate::event_repository::write_error;
+use crate::event_repository::WriteContext;
 
 /// Failure to verify the schema or history of an active PostgreSQL feed.
 #[derive(Debug, thiserror::Error)]
@@ -364,13 +364,14 @@ pub(crate) struct FeedAppend {
 impl FeedAppend {
     pub(crate) async fn lock(
         connection: &mut PgConnection,
+        write_context: WriteContext,
     ) -> Result<Option<Self>, PersistenceError> {
         // Lock lifecycle and anchor without granting the feed writer direct updates.
         let generation: Option<String> =
             sqlx::query_scalar("SELECT public.lock_committed_feed()::text")
                 .fetch_one(&mut *connection)
                 .await
-                .map_err(write_error)?;
+                .map_err(|error| write_context.persistence_error(error))?;
 
         let position = match read_head(connection).await {
             Ok(CommittedHead::Empty { .. }) => None,
@@ -379,7 +380,9 @@ impl FeedAppend {
             }
             Ok(_) => return Err(history_write_error(HistoryFault::InvalidMetadata)),
             Err(CommittedReadError::Inactive) => return Ok(None),
-            Err(CommittedReadError::Storage(source)) => return Err(write_error(source).into()),
+            Err(CommittedReadError::Storage(source)) => {
+                return Err(write_context.persistence_error(source));
+            }
             Err(CommittedReadError::IncompleteHistory(fault)) => {
                 return Err(history_write_error(fault));
             }

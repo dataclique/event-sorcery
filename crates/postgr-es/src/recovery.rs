@@ -17,6 +17,7 @@ use event_sorcery::{
 };
 
 use crate::committed_feed::FeedAppend;
+use crate::event_repository::WriteContext;
 use crate::projection_recovery::snapshot_histories;
 use crate::{PostgresEventRepository, UnknownCommitOutcome};
 
@@ -35,7 +36,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *transaction)
             .await?;
-        let feed = FeedAppend::lock(&mut transaction).await?;
+        let feed = FeedAppend::lock(&mut transaction, WriteContext::Ordinary).await?;
         // All entity registrations append to one registry stream. Transaction
         // locks release on rollback, including cancellation, without pool leakage.
         sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")

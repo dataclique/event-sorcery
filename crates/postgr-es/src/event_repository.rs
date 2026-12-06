@@ -111,7 +111,7 @@ impl PostgresEventRepository {
     {
         let mut transaction = self.pool.begin().await?;
         // Match settlement and recovery: feed fence, then queue table, then queue row.
-        let mut feed = FeedAppend::lock(&mut transaction).await?;
+        let mut feed = FeedAppend::lock(&mut transaction, WriteContext::Ordinary).await?;
         // Rebuild takes its table lock before touching rows. Avoid a lock upgrade
         // after acquiring a row that rebuild may need to delete.
         sqlx::query("LOCK TABLE public.job_queue_projection IN ROW EXCLUSIVE MODE")
@@ -235,7 +235,7 @@ impl PostgresEventRepository {
         payload: String,
     ) -> Result<(), PersistenceError> {
         let mut transaction = self.pool.begin().await.map_err(write_error)?;
-        let mut feed = FeedAppend::lock(&mut transaction).await?;
+        let mut feed = FeedAppend::lock(&mut transaction, WriteContext::Ordinary).await?;
         append_and_seed_job(
             &self.official(),
             &mut transaction,
@@ -275,17 +275,17 @@ impl PostgresEventRepository {
             .await
             .map_err(EngineError::from)?;
 
-        let mut feed = FeedAppend::lock(&mut transaction).await?;
+        let write_context = if settlement.is_some() {
+            WriteContext::Settlement
+        } else {
+            WriteContext::Ordinary
+        };
+        let mut feed = FeedAppend::lock(&mut transaction, write_context).await?;
         let locked_settlement = if let Some(settlement) = settlement {
             let row = lock_settlement_checkpoint(&mut transaction, &aggregate_id).await?;
             Some((settlement, row))
         } else {
             None
-        };
-        let write_context = if locked_settlement.is_some() {
-            WriteContext::Settlement
-        } else {
-            WriteContext::Ordinary
         };
 
         if let Some(expected_version) = expected_version {
@@ -587,13 +587,14 @@ pub(crate) fn write_error(error: sqlx::Error) -> EngineError {
     WriteContext::Ordinary.sql_error(error)
 }
 
-enum WriteContext {
+#[derive(Clone, Copy)]
+pub(crate) enum WriteContext {
     Ordinary,
     Settlement,
 }
 
 impl WriteContext {
-    fn adapter_error(&self, error: PersistenceError) -> PersistenceError {
+    fn adapter_error(self, error: PersistenceError) -> PersistenceError {
         match error {
             PersistenceError::UnknownError(source) => match source.downcast::<sqlx::Error>() {
                 Ok(source) => self.persistence_error(*source),
@@ -603,7 +604,7 @@ impl WriteContext {
         }
     }
 
-    fn persistence_error(&self, error: sqlx::Error) -> PersistenceError {
+    pub(crate) fn persistence_error(self, error: sqlx::Error) -> PersistenceError {
         use WriteContext::{Ordinary, Settlement};
 
         match (self, self.sql_error(error)) {
@@ -619,7 +620,7 @@ impl WriteContext {
         }
     }
 
-    fn sql_error(&self, error: sqlx::Error) -> EngineError {
+    fn sql_error(self, error: sqlx::Error) -> EngineError {
         use EngineError::{OptimisticLock, Sql};
 
         match error.as_database_error() {
