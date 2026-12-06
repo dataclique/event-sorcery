@@ -690,6 +690,66 @@ mod tests {
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
 
     #[sqlx::test(migrations = false)]
+    async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
+        let role = "event_sorcery_feed_test";
+        let db = format!("feed_{}", JobId::new());
+        let owner = crate::provision_committed_feed(&pool, &db, role)
+            .await
+            .unwrap();
+        let options = owner.connect_options().as_ref().clone().username(role);
+        let runtime = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let backend = PostgresBackend {
+            pool: runtime.clone(),
+        };
+        backend.verify_committed_feed_writer().await.unwrap();
+        assert!(matches!(
+            backend.verify_committed_feed().await.unwrap_err(),
+            crate::OpenFeedError::Feed(CommittedReadError::IncompleteHistory(
+                HistoryFault::InvalidMetadata
+            ))
+        ));
+        let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
+        assert_eq!(
+            backend.verify_committed_feed().await.unwrap(),
+            CommittedHead::Empty { generation }
+        );
+        let job = JobId::new();
+        let seed = JobSeed::new(job, "fixture", json!({}), 0);
+        backend
+            .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
+            .await
+            .unwrap();
+        let head = backend.verify_committed_feed().await.unwrap();
+        let CommittedHead::At(position) = head else {
+            panic!("enqueue must publish a position")
+        };
+        runtime.close().await;
+        let reopened = PgPoolOptions::new().connect_with(options).await.unwrap();
+        let reader = PostgresEventRepository {
+            pool: reopened.clone(),
+        };
+        let references = reader
+            .read_committed(None, position, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let [reference] = references.as_slice() else {
+            panic!("expected exactly one committed event")
+        };
+        assert_eq!(reference.stream.aggregate_id, job.to_string());
+        reopened.close().await;
+        owner.close().await;
+        let quoted = indexed_query::quote_identifier(&db);
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {quoted}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn provisioner_cannot_attest_an_existing_database(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let database: String = sqlx::query_scalar("SELECT current_database()::text")
