@@ -657,8 +657,14 @@ mod tests {
         }
 
         let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![
-            Box::new(RenameBorn),
-            Box::new(UpgradeBorn),
+            crate::ScopedUpcaster {
+                aggregate_type: Alpha::AGGREGATE_TYPE,
+                upcaster: Box::new(RenameBorn),
+            },
+            crate::ScopedUpcaster {
+                aggregate_type: Alpha::AGGREGATE_TYPE,
+                upcaster: Box::new(UpgradeBorn),
+            },
         ])
         .unwrap();
         let stored = cqrs_es::persist::SerializedEvent::new(
@@ -712,7 +718,24 @@ mod tests {
         let original_stream = crate::StreamIdentity::new("Alpha", "a1");
         for (field, change) in changes {
             let decoder =
-                crate::DependencyDecoder::<TwoEntityList>::new(vec![Box::new(change)]).unwrap();
+                crate::DependencyDecoder::<TwoEntityList>::new(vec![crate::ScopedUpcaster {
+                    aggregate_type: Alpha::AGGREGATE_TYPE,
+                    upcaster: Box::new(change),
+                }])
+                .unwrap();
+            let beta = SerializedEvent::new(
+                "7".into(),
+                17,
+                "Beta".into(),
+                "BetaSpawned".into(),
+                "1".into(),
+                serde_json::json!("Spawned"),
+                serde_json::json!({}),
+            );
+            assert!(matches!(
+                decoder.decode(beta).unwrap(),
+                Some(OneOf::There(OneOf::Here((7, BetaEvent::Spawned))))
+            ));
             let outcome = decoder.decode(stored.clone());
             assert!(
                 matches!(&outcome, Err(crate::DependencyDecodeError::UpcastIdentity(stream))
