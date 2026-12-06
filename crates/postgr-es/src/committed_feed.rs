@@ -706,6 +706,13 @@ mod tests {
             pool: runtime.clone(),
         };
         backend.verify_committed_feed_writer().await.unwrap();
+        let direct_write: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege(current_user, 'public.events', 'INSERT,UPDATE,DELETE,TRUNCATE')",
+        )
+        .fetch_one(&runtime)
+        .await
+        .unwrap();
+        assert!(!direct_write);
         assert!(matches!(
             backend.verify_committed_feed().await.unwrap_err(),
             crate::OpenFeedError::Feed(CommittedReadError::IncompleteHistory(
@@ -745,6 +752,14 @@ mod tests {
         };
         restarted.verify_committed_feed_writer().await.unwrap();
         assert_eq!(restarted.verify_committed_feed().await.unwrap(), head);
+        let protected: bool = sqlx::query_scalar(
+            "SELECT NOT has_table_privilege(current_user, 'public.snapshots', 'INSERT,UPDATE,DELETE,TRUNCATE')
+                AND NOT has_table_privilege(current_user, 'public.committed_events', 'INSERT,UPDATE,DELETE,TRUNCATE')",
+        )
+        .fetch_one(&reopened)
+        .await
+        .unwrap();
+        assert!(protected);
 
         let store = event_sorcery::StoreBuilder::<crate::backend::tests::Note<1>, _>::with_backend(
             restarted,
