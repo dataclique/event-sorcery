@@ -86,6 +86,21 @@ where
         self.store.load(self.token).await
     }
 
+    /// Rebuild from retained history and publish once, without exposing partial replay.
+    pub async fn rebuild(
+        &self,
+    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>> {
+        projection_processor::rebuild(
+            &self.reader,
+            &self.store,
+            self.token,
+            &self.model,
+            &self.decoder,
+            self.limit,
+        )
+        .await
+    }
+
     /// Catch up through the committed feed boundary captured by the processor.
     pub async fn catch_up(
         &self,
@@ -1017,6 +1032,10 @@ mod tests {
         assert_eq!(row.state.payload, json!(0));
         assert_eq!(adapter.load().await.unwrap(), Some(row.clone()));
         assert_eq!(adapter.catch_up().await.unwrap(), row);
+        let rebuilt = adapter.rebuild().await.unwrap();
+        assert_eq!(rebuilt.version.0.get(), 2);
+        assert_eq!(rebuilt.state, row.state);
+        assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
     }
 
     #[sqlx::test(migrations = false)]
