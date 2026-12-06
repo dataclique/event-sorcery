@@ -158,7 +158,7 @@ impl PostgresEventRepository {
         )
         .await;
         match append {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(error) => match adapter_error(error) {
                 PersistenceError::OptimisticLockError => {
                     transaction.rollback().await?;
