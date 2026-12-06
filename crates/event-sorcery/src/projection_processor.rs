@@ -112,8 +112,9 @@ pub trait CatchUpStorage: Sync {
 
     /// Publish one complete catch-up page or rebuild candidate atomically.
     ///
-    /// Return a write version only on confirmed commit. Report an unknown
-    /// commit outcome as an error distinct from a rejection or conflict.
+    /// Every confirmed publication must persist and return a fresh write version,
+    /// invalidating the previous fence even when the checkpoint is unchanged.
+    /// Report an unknown commit outcome separately from a rejection or conflict.
     fn publish(
         &self,
         token: RegistrationToken,
