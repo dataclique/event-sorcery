@@ -675,8 +675,8 @@ mod tests {
     }
 
     #[test]
-    fn stored_decoder_rejects_an_upcaster_that_changes_the_stream() {
-        struct Redirect;
+    fn stored_decoder_rejects_each_upcaster_identity_change() {
+        struct Redirect(fn(&mut SerializedEvent));
 
         impl EventUpcaster for Redirect {
             fn can_upcast(&self, _event_type: &str, _version: &str) -> bool {
@@ -684,13 +684,11 @@ mod tests {
             }
 
             fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
-                event.aggregate_id = "other".into();
+                (self.0)(&mut event);
                 event
             }
         }
 
-        let decoder =
-            crate::DependencyDecoder::<TwoEntityList>::new(vec![Box::new(Redirect)]).unwrap();
         let stored = SerializedEvent::new(
             "a1".into(),
             1,
@@ -700,11 +698,28 @@ mod tests {
             serde_json::json!("Born"),
             serde_json::json!({}),
         );
-        assert!(matches!(
-            decoder.decode(stored),
-            Err(crate::DependencyDecodeError::UpcastIdentity(stream))
-                if stream == crate::StreamIdentity::new("Alpha", "a1")
-        ));
+        let changes = [
+            (
+                "aggregate ID",
+                Redirect(|event| event.aggregate_id = "other".into()),
+            ),
+            (
+                "aggregate type",
+                Redirect(|event| event.aggregate_type = "Beta".into()),
+            ),
+            ("sequence", Redirect(|event| event.sequence = 2)),
+        ];
+        let original_stream = crate::StreamIdentity::new("Alpha", "a1");
+        for (field, change) in changes {
+            let decoder =
+                crate::DependencyDecoder::<TwoEntityList>::new(vec![Box::new(change)]).unwrap();
+            let outcome = decoder.decode(stored.clone());
+            assert!(
+                matches!(&outcome, Err(crate::DependencyDecodeError::UpcastIdentity(stream))
+                    if stream == &original_stream),
+                "expected an identity error after changing {field}"
+            );
+        }
     }
 
     #[test]
