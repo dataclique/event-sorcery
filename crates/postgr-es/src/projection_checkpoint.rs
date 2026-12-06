@@ -1901,6 +1901,14 @@ mod tests {
         )
         .await
         .unwrap();
+        let original = adapter.load().await.unwrap().unwrap();
+        assert_eq!(original.state.checkpoint, Some(checkpoint));
+        assert!(matches!(
+            adapter.rebuild().await.unwrap_err(),
+            super::CatchUpError::IncompatibleCheckpoint
+        ));
+        assert_eq!(adapter.load().await.unwrap(), Some(original));
+
         let persisted = || {
             sqlx::query_as::<_, (serde_json::Value, Option<i64>, i64)>(
                 "SELECT payload, checkpoint_position, write_version
