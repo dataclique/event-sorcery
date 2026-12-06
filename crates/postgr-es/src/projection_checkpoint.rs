@@ -15,6 +15,16 @@ use event_sorcery::{
     Projection,
 };
 
+/// Durable configuration expected by the caller's model and decoder.
+pub struct ProjectionConfiguration {
+    /// Registered schema version of the payload and its interpretation.
+    pub schema_version: std::num::NonZeroU64,
+    /// Immutable revision key resolved by the caller.
+    pub revision: String,
+    /// Exact durable JSON inputs used to construct the model and decoder.
+    pub inputs: Value,
+}
+
 /// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
 pub struct PostgresProjectionAdapter<Reader, Model: Projection> {
     store: CheckpointStore,
@@ -43,10 +53,12 @@ where
         model: Model,
         decoder: DependencyDecoder<Model::Dependencies>,
         limit: NonZeroUsize,
+        configuration: ProjectionConfiguration,
     ) -> Result<Self, PublishError> {
         let store = CheckpointStore {
             pool,
             projection_id: projection_id.to_owned(),
+            configuration,
         };
         store.load(token).await?;
         Ok(Self {
@@ -83,25 +95,32 @@ where
 struct CheckpointStore {
     pool: PgPool,
     projection_id: String,
+    configuration: ProjectionConfiguration,
 }
 
 impl CatchUpStorage for CheckpointStore {
     type Error = PublishError;
 
     async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, PublishError> {
-        load_checkpoint(&self.pool, &self.projection_id, &token.0.to_string())
-            .await?
-            .map(|row| {
-                Ok(PublishedRow {
-                    version: write_version(row.version)?,
-                    state: Candidate {
-                        generation: row.generation,
-                        checkpoint: row.position,
-                        payload: row.payload,
-                    },
-                })
+        let mut transaction = self.pool.begin().await?;
+        let binding = lock_registration(&mut transaction, &self.projection_id).await?;
+        let table = binding.qualified_table(&token.0.to_string())?;
+        binding
+            .check_configuration(&mut transaction, &self.configuration)
+            .await?;
+        let row = read_row(&mut transaction, &self.projection_id, &table, &binding).await?;
+        transaction.commit().await?;
+        row.map(|row| {
+            Ok(PublishedRow {
+                version: write_version(row.version)?,
+                state: Candidate {
+                    generation: row.generation,
+                    checkpoint: row.position,
+                    payload: row.payload,
+                },
             })
-            .transpose()
+        })
+        .transpose()
     }
 
     async fn publish(
@@ -118,7 +137,14 @@ impl CatchUpStorage for CheckpointStore {
         };
         let version = match fence {
             RowFence::Absent => {
-                publish_first(&self.pool, &self.projection_id, &token, &candidate).await?
+                publish_first(
+                    &self.pool,
+                    &self.projection_id,
+                    &token,
+                    &candidate,
+                    &self.configuration,
+                )
+                .await?
             }
             RowFence::At(WriteVersion(observed)) => {
                 let observed =
@@ -129,6 +155,7 @@ impl CatchUpStorage for CheckpointStore {
                     &token,
                     observed,
                     &candidate,
+                    &self.configuration,
                 )
                 .await?
             }
@@ -168,6 +195,12 @@ pub enum PublishError {
     /// The registration does not name a supported table or schema version.
     #[error("invalid projection table name or schema version in registration")]
     InvalidRegistration,
+    /// No durable inputs exist for the registered configuration revision.
+    #[error("registered projection configuration inputs are missing")]
+    MissingConfiguration,
+    /// The registered definition or its inputs differ from the caller's definition.
+    #[error("registered projection configuration is incompatible with the supplied definition")]
+    IncompatibleConfiguration,
     /// The candidate has a different generation from its cursor or the saved row.
     #[error("checkpoint belongs to a different feed generation")]
     ForeignCheckpoint,
@@ -202,10 +235,14 @@ async fn publish_first(
     projection_id: &str,
     token: &str,
     candidate: &FirstCheckpoint,
+    configuration: &ProjectionConfiguration,
 ) -> Result<i64, PublishError> {
     let mut transaction = pool.begin().await?;
     let binding = lock_registration(&mut transaction, projection_id).await?;
     let table = binding.qualified_table(token)?;
+    binding
+        .check_configuration(&mut transaction, configuration)
+        .await?;
     let position = storage_position(candidate)?;
     let generation = serde_json::to_value(candidate.generation)?;
 
@@ -249,6 +286,29 @@ struct Registration {
 }
 
 impl Registration {
+    async fn check_configuration(
+        &self,
+        connection: &mut PgConnection,
+        expected: &ProjectionConfiguration,
+    ) -> Result<(), PublishError> {
+        if u64::try_from(self.schema_version) != Ok(expected.schema_version.get())
+            || self.configuration_revision != expected.revision
+        {
+            return Err(PublishError::IncompatibleConfiguration);
+        }
+        let inputs: Value = sqlx::query_scalar(
+            "SELECT inputs FROM public.projection_configuration WHERE revision = $1 FOR SHARE",
+        )
+        .bind(&self.configuration_revision)
+        .fetch_optional(connection)
+        .await?
+        .ok_or(PublishError::MissingConfiguration)?;
+        if inputs != expected.inputs {
+            return Err(PublishError::IncompatibleConfiguration);
+        }
+        Ok(())
+    }
+
     fn qualified_table(&self, expected_token: &str) -> Result<String, PublishError> {
         if self.retired {
             return Err(PublishError::Retired);
@@ -283,6 +343,7 @@ struct SavedCheckpoint {
     payload: Value,
 }
 
+#[cfg(test)]
 async fn load_checkpoint(
     pool: &PgPool,
     projection_id: &str,
@@ -302,10 +363,14 @@ async fn advance_checkpoint(
     token: &str,
     observed_version: i64,
     candidate: &FirstCheckpoint,
+    configuration: &ProjectionConfiguration,
 ) -> Result<i64, PublishError> {
     let mut transaction = pool.begin().await?;
     let binding = lock_registration(&mut transaction, projection_id).await?;
     let table = binding.qualified_table(token)?;
+    binding
+        .check_configuration(&mut transaction, configuration)
+        .await?;
     let row = read_row(&mut transaction, projection_id, &table, &binding)
         .await?
         .filter(|row| row.version == observed_version)
@@ -433,17 +498,43 @@ mod tests {
 
     use event_sorcery::{CommittedPosition, FeedGeneration};
 
-    use super::{
-        FirstCheckpoint, PublishError, SavedCheckpoint, advance_checkpoint, load_checkpoint,
-        publish_first,
-    };
+    use super::{FirstCheckpoint, PublishError, SavedCheckpoint, load_checkpoint};
+
+    async fn publish_first(
+        pool: &PgPool,
+        id: &str,
+        token: &str,
+        candidate: &FirstCheckpoint,
+    ) -> Result<i64, PublishError> {
+        super::publish_first(pool, id, token, candidate, &configuration()).await
+    }
+
+    async fn advance_checkpoint(
+        pool: &PgPool,
+        id: &str,
+        token: &str,
+        version: i64,
+        candidate: &FirstCheckpoint,
+    ) -> Result<i64, PublishError> {
+        super::advance_checkpoint(pool, id, token, version, candidate, &configuration()).await
+    }
 
     const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const TOKEN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
+    fn configuration() -> super::ProjectionConfiguration {
+        super::ProjectionConfiguration {
+            schema_version: std::num::NonZeroU64::MIN,
+            revision: "initial".to_owned(),
+            inputs: json!({"multiplier": 2}),
+        }
+    }
+
     async fn provision(pool: &PgPool) {
+        crate::MIGRATOR.run(pool).await.unwrap();
         sqlx::raw_sql(
-            "CREATE TABLE public.projection_registry (
+            "INSERT INTO public.projection_configuration VALUES ('initial', '{\"multiplier\": 2}');
+            CREATE TABLE public.projection_registry (
                 projection_id TEXT PRIMARY KEY,
                 token TEXT NOT NULL,
                 retired BOOLEAN NOT NULL,
@@ -474,6 +565,94 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn invalid_durable_configuration_keeps_the_published_row(pool: PgPool) {
+        provision(&pool).await;
+        let generation =
+            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
+        let bind = |definition| {
+            super::PostgresProjectionAdapter::bind(
+                pool.clone(),
+                ID,
+                event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
+                EmptyFeed(generation),
+                Totals,
+                event_sorcery::DependencyDecoder::new(vec![]).unwrap(),
+                std::num::NonZeroUsize::MIN,
+                definition,
+            )
+        };
+        let adapter = bind(configuration()).await.unwrap();
+        let saved = adapter.catch_up().await.unwrap();
+
+        for incompatible in [
+            super::ProjectionConfiguration {
+                inputs: json!({"multiplier": 3}),
+                ..configuration()
+            },
+            super::ProjectionConfiguration {
+                revision: "other".to_owned(),
+                ..configuration()
+            },
+            super::ProjectionConfiguration {
+                schema_version: std::num::NonZeroU64::new(2).unwrap(),
+                ..configuration()
+            },
+        ] {
+            assert!(matches!(
+                bind(incompatible).await,
+                Err(PublishError::IncompatibleConfiguration)
+            ));
+        }
+        let mutation = sqlx::query(
+            "UPDATE public.projection_configuration SET inputs = '{}' WHERE revision = 'initial'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            mutation.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        let stored = load_checkpoint(&pool, ID, TOKEN).await.unwrap().unwrap();
+        sqlx::query("UPDATE public.projection_registry SET configuration_revision = 'unrecorded'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let missing = super::ProjectionConfiguration {
+            revision: "unrecorded".to_owned(),
+            ..configuration()
+        };
+        assert!(matches!(
+            bind(missing).await,
+            Err(PublishError::MissingConfiguration)
+        ));
+        assert!(matches!(
+            adapter.catch_up().await.unwrap_err(),
+            event_sorcery::projection_processor::CatchUpError::Load(
+                PublishError::IncompatibleConfiguration
+            )
+        ));
+        sqlx::query("UPDATE public.projection_registry SET configuration_revision = 'initial'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_checkpoint(&pool, ID, TOKEN).await.unwrap().as_ref(),
+            Some(&stored)
+        );
+        let stored = load_checkpoint(&pool, ID, TOKEN).await.unwrap().unwrap();
+        assert_eq!(
+            stored,
+            SavedCheckpoint {
+                version: i64::try_from(saved.version.0.get()).unwrap(),
+                generation: saved.state.generation,
+                position: saved.state.checkpoint,
+                payload: saved.state.payload,
+            }
+        );
     }
 
     struct EmptyFeed(FeedGeneration);
@@ -549,6 +728,7 @@ mod tests {
             Totals,
             event_sorcery::DependencyDecoder::new(vec![]).unwrap(),
             std::num::NonZeroUsize::MIN,
+            configuration(),
         )
         .await
         .unwrap();
