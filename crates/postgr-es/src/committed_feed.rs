@@ -740,6 +740,43 @@ mod tests {
             panic!("expected exactly one committed event")
         };
         assert_eq!(reference.stream.aggregate_id, job.to_string());
+        let restarted = PostgresBackend {
+            pool: reopened.clone(),
+        };
+        restarted.verify_committed_feed_writer().await.unwrap();
+        assert_eq!(restarted.verify_committed_feed().await.unwrap(), head);
+
+        let store = event_sorcery::StoreBuilder::<crate::backend::tests::Note<1>, _>::with_backend(
+            restarted,
+        )
+        .build()
+        .await
+        .unwrap();
+        let stream = "fixture-note".to_owned();
+        store.send(&stream, "first".to_owned()).await.unwrap();
+        store.send(&stream, "second".to_owned()).await.unwrap();
+        let snapshot: (i64, i64) = sqlx::query_as(
+            "SELECT last_sequence, snapshot_version FROM public.snapshots
+             WHERE aggregate_type = 'NativeNote' AND aggregate_id = $1",
+        )
+        .bind(&stream)
+        .fetch_one(&reopened)
+        .await
+        .unwrap();
+        assert_eq!(snapshot, (2, 1));
+        let CommittedHead::At(through) = reader.committed_head().await.unwrap() else {
+            panic!("expected committed command history");
+        };
+        let entries = reader
+            .read_committed(Some(position), through, NonZeroUsize::new(4).unwrap())
+            .await
+            .unwrap();
+        let event_types = entries
+            .iter()
+            .map(|entry| entry.stream.aggregate_type.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(event_types, ["SchemaRegistry", "NativeNote", "NativeNote"]);
+        drop(store);
         reopened.close().await;
         owner.close().await;
         let quoted = indexed_query::quote_identifier(&db);
