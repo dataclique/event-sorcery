@@ -321,7 +321,10 @@ pub enum PublishError {
     /// A publication affected more than one row.
     #[error("projection publication affected {0} rows instead of one")]
     UnexpectedRowCount(u64),
-    /// PostgreSQL rejected a read or write before commit.
+    /// The stored JSON would reload differently from the submitted candidate.
+    #[error("projection checkpoint storage changed the candidate payload")]
+    StoredPayloadMismatch,
+    /// A storage failure other than an uncertain publication commit.
     #[error("cannot access projection checkpoint")]
     Storage(#[from] sqlx::Error),
     /// Commit acknowledgement was not confirmed; start over from a durable read.
@@ -367,6 +370,7 @@ async fn publish_first(
         1 => (),
         count => return Err(PublishError::UnexpectedRowCount(count)),
     }
+    verify_stored_payload(&mut transaction, projection_id, &table, &candidate.payload).await?;
     transaction
         .commit()
         .await
@@ -508,11 +512,29 @@ async fn advance_checkpoint(
         1 => (),
         count => return Err(PublishError::UnexpectedRowCount(count)),
     }
+    verify_stored_payload(&mut transaction, projection_id, &table, &candidate.payload).await?;
     transaction
         .commit()
         .await
         .map_err(classify_publication_commit)?;
     Ok(version)
+}
+
+async fn verify_stored_payload(
+    transaction: &mut PgConnection,
+    projection_id: &str,
+    table: &str,
+    submitted: &Value,
+) -> Result<(), PublishError> {
+    let statement = format!("SELECT payload FROM {table} WHERE projection_id = $1");
+    let stored: Value = sqlx::query_scalar(AssertSqlSafe(statement))
+        .bind(projection_id)
+        .fetch_one(transaction)
+        .await?;
+    if &stored != submitted {
+        return Err(PublishError::StoredPayloadMismatch);
+    }
+    Ok(())
 }
 
 fn classify_publication_commit(error: sqlx::Error) -> PublishError {
@@ -637,6 +659,52 @@ mod tests {
             revision: "initial".to_owned(),
             inputs: json!({"multiplier": 2}),
         }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn publication_refuses_payloads_that_jsonb_would_change(pool: PgPool) {
+        provision(&pool).await;
+        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let generation = FeedGeneration::from_storage(uuid);
+        let normalized = FirstCheckpoint {
+            generation,
+            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            payload: json!({"amount": 1e17_f64}),
+        };
+        let first_failure = publish_first(&pool, ID, TOKEN, &normalized).await;
+        assert!(
+            matches!(&first_failure, Err(PublishError::StoredPayloadMismatch)),
+            "unexpected first publication: {first_failure:?}"
+        );
+        assert_eq!(
+            load_checkpoint(&pool, ID, TOKEN)
+                .await
+                .unwrap()
+                .map(|row| row.version),
+            None
+        );
+
+        let initial = FirstCheckpoint {
+            generation,
+            position: None,
+            payload: json!({"amount": 7}),
+        };
+        assert_eq!(publish_first(&pool, ID, TOKEN, &initial).await.unwrap(), 1);
+        let advance_failure = advance_checkpoint(&pool, ID, TOKEN, 1, &normalized).await;
+        assert!(
+            matches!(&advance_failure, Err(PublishError::StoredPayloadMismatch)),
+            "unexpected advance: {advance_failure:?}"
+        );
+        let durable = load_checkpoint(&pool, ID, TOKEN).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                durable.version,
+                durable.generation,
+                durable.position,
+                durable.payload
+            ),
+            (1, generation, None, json!({"amount": 7}))
+        );
     }
 
     #[sqlx::test(migrations = false)]
