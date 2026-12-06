@@ -190,7 +190,7 @@ where
         let state = Candidate {
             generation,
             checkpoint,
-            payload: serde_json::to_value(&payload).map_err(CatchUpError::EncodePayload)?,
+            payload: encode_reloadable_payload(&payload).map_err(CatchUpError::EncodePayload)?,
         };
         let fence = row
             .as_ref()
@@ -261,13 +261,22 @@ where
     let state = Candidate {
         generation,
         checkpoint: through,
-        payload: serde_json::to_value(&payload).map_err(CatchUpError::EncodePayload)?,
+        payload: encode_reloadable_payload(&payload).map_err(CatchUpError::EncodePayload)?,
     };
     let version = storage
         .publish(token, fence, state.clone())
         .await
         .map_err(CatchUpError::Publish)?;
     Ok(PublishedRow { version, state })
+}
+
+fn encode_reloadable_payload<Payload>(payload: &Payload) -> Result<Value, serde_json::Error>
+where
+    Payload: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let encoded = serde_json::to_value(payload)?;
+    Payload::deserialize(&encoded)?;
+    Ok(encoded)
 }
 
 struct ReplayBoundary {
