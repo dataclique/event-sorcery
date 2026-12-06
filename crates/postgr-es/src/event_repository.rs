@@ -1954,7 +1954,7 @@ mod tests {
                         &pool,
                         claimant_pid,
                         holder_pid,
-                        "%committed_feed_lifecycle FOR UPDATE%",
+                        "%public.lock_committed_feed()%",
                     )
                     .await;
                     // A queue lock acquired before waiting for the feed would block this.
