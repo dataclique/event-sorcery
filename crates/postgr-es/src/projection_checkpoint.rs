@@ -65,7 +65,11 @@ where
             projection_id: projection_id.to_owned(),
             configuration,
         };
-        let (inputs, _) = store.load_verified(token).await?;
+        let (inputs, row) = store.load_verified(token).await?;
+        if let Some(row) = row {
+            serde_json::from_value::<Model::Payload>(row.state.payload)
+                .map_err(PublishError::SavedPayload)?;
+        }
         let RecoveredDefinition { model, decoder } = recover(inputs)?;
         Ok(Self {
             store,
@@ -239,6 +243,9 @@ pub enum PublishError {
     /// The cursor cannot be represented in persisted storage.
     #[error("checkpoint cannot be persisted")]
     Position(#[from] HistoryFault),
+    /// The saved payload cannot be read by the registered projection.
+    #[error("cannot decode saved projection payload")]
+    SavedPayload(#[source] serde_json::Error),
     /// The row's version or definition is incompatible with the registration.
     #[error("published checkpoint has incompatible metadata")]
     IncompatibleRow,
@@ -798,6 +805,45 @@ mod tests {
             (saved.payload, saved.position, saved.version),
             (json!(30), Some(second), 2)
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn bind_rejects_saved_payload_that_cannot_be_decoded(pool: PgPool) {
+        provision(&pool).await;
+        let generation =
+            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
+        publish_first(
+            &pool,
+            ID,
+            TOKEN,
+            &FirstCheckpoint {
+                generation,
+                position: None,
+                payload: json!("invalid"),
+            },
+        )
+        .await
+        .unwrap();
+
+        let result = super::PostgresProjectionAdapter::bind(
+            pool.clone(),
+            ID,
+            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
+            EmptyFeed(generation),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| recover_without_upcasters(Totals),
+        )
+        .await;
+        assert!(matches!(result, Err(PublishError::SavedPayload(source)) if source.is_data()));
+        let saved: (Value, i64) = sqlx::query_as(
+            "SELECT payload, write_version FROM public.totals_projection WHERE projection_id = $1",
+        )
+        .bind(ID)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(saved, (json!("invalid"), 1));
     }
 
     #[sqlx::test(migrations = false)]
