@@ -35,6 +35,20 @@ pub struct VersionedDefinition<Model: Projection> {
     pub recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
 }
 
+impl<Model: Projection> VersionedDefinition<Model> {
+    fn check_configuration(
+        &self,
+        configuration: &ProjectionConfiguration,
+    ) -> Result<(), PublishError> {
+        if configuration.schema_version != self.schema_version
+            || configuration.revision != self.revision
+        {
+            return Err(PublishError::IncompatibleConfiguration);
+        }
+        Ok(())
+    }
+}
+
 /// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
 pub struct PostgresProjectionAdapter<Reader, Model: Projection> {
     store: CheckpointStore,
@@ -67,14 +81,7 @@ where
         configuration: ProjectionConfiguration,
         definition: VersionedDefinition<Model>,
     ) -> Result<Self, PublishError> {
-        let VersionedDefinition {
-            schema_version,
-            revision,
-            recover,
-        } = definition;
-        if configuration.schema_version != schema_version || configuration.revision != revision {
-            return Err(PublishError::IncompatibleConfiguration);
-        }
+        definition.check_configuration(&configuration)?;
         let reader = crate::PostgresEventRepository { pool: pool.clone() };
         Self::bind(
             pool,
@@ -83,9 +90,44 @@ where
             reader,
             limit,
             configuration,
-            recover,
+            definition.recover,
         )
         .await
+    }
+
+    /// Rebuild the checkpoint in this store from retained committed history.
+    ///
+    /// Unlike normal binding, this operation does not decode the old derived payload.
+    /// Its checkpoint and write version still fence the replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns registration, replay, or publication failures. After an uncertain
+    /// commit, reread durable state before deciding whether to retry.
+    pub async fn rebuild_in_store(
+        pool: PgPool,
+        projection_id: &str,
+        token: RegistrationToken,
+        limit: NonZeroUsize,
+        configuration: ProjectionConfiguration,
+        definition: VersionedDefinition<Model>,
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>> {
+        definition
+            .check_configuration(&configuration)
+            .map_err(CatchUpError::Load)?;
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
+        let store = CheckpointStore {
+            pool,
+            projection_id: projection_id.to_owned(),
+            configuration,
+        };
+        let (inputs, _) = store
+            .load_verified(token)
+            .await
+            .map_err(CatchUpError::Load)?;
+        let RecoveredDefinition { model, decoder } =
+            (definition.recover)(inputs).map_err(CatchUpError::Load)?;
+        projection_processor::rebuild(&reader, &store, token, &model, &decoder, limit).await
     }
 }
 
@@ -147,6 +189,9 @@ where
     }
 
     /// Rebuild from retained history and publish once, without exposing partial replay.
+    ///
+    /// If commit is unacknowledged or the future is dropped during commit, the
+    /// replacement may already be durable. Reread with [`Self::load`] before retrying.
     pub async fn rebuild(
         &self,
     ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>> {
@@ -1781,6 +1826,70 @@ mod tests {
         fn apply(&self, _payload: &u64, event: event_sorcery::Never) -> Result<u64, Self::Error> {
             match event {}
         }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn rebuild_replaces_an_unreadable_checkpoint_after_reopening(pool: PgPool) {
+        provision(&pool).await;
+        let generation_text = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+        let generation = FeedGeneration::from_storage(generation_text.parse().unwrap());
+        sqlx::raw_sql(
+            "INSERT INTO public.committed_feed_lifecycle (generation)
+                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
+             INSERT INTO public.committed_feed_anchor (generation)
+                 SELECT generation FROM public.committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        publish_first(
+            &pool,
+            ID,
+            TOKEN,
+            &FirstCheckpoint {
+                generation,
+                position: None,
+                payload: json!("invalid"),
+            },
+        )
+        .await
+        .unwrap();
+
+        let token = super::RegistrationToken(TOKEN.parse().unwrap());
+        let limit = std::num::NonZeroUsize::MIN;
+        let definition = || super::VersionedDefinition {
+            schema_version: std::num::NonZeroU64::MIN,
+            revision: "initial",
+            recover: |_| recover_without_upcasters(Totals),
+        };
+        let bind = || {
+            super::PostgresProjectionAdapter::bind_to_store(
+                pool.clone(),
+                ID,
+                token,
+                limit,
+                configuration(),
+                definition(),
+            )
+        };
+        assert!(
+            matches!(bind().await, Err(PublishError::SavedPayload(source)) if source.is_data())
+        );
+        let rebuilt = super::PostgresProjectionAdapter::rebuild_in_store(
+            pool.clone(),
+            ID,
+            token,
+            limit,
+            configuration(),
+            definition(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuilt.version.0.get(), 2);
+        assert_eq!(rebuilt.state.generation, generation);
+        assert_eq!(rebuilt.state.checkpoint, None);
+        assert_eq!(rebuilt.state.payload, json!(0));
+        assert_eq!(bind().await.unwrap().load().await.unwrap(), Some(rebuilt));
     }
 
     #[sqlx::test(migrations = false)]
