@@ -93,7 +93,11 @@ impl PersistedEventRepository for PostgresEventRepository {
 impl PostgresEventRepository {
     pub(crate) fn official(&self) -> postgres_es::PostgresEventRepository {
         let repository = postgres_es::PostgresEventRepository::new(self.pool.clone());
-        repository.with_tables_and_snapshot_counter("events", "snapshots", "snapshot_version")
+        repository.with_tables_and_snapshot_counter(
+            "public.events",
+            "public.snapshots",
+            "snapshot_version",
+        )
     }
 
     pub(crate) async fn claim_job<Decide, Won>(
@@ -110,12 +114,12 @@ impl PostgresEventRepository {
         let mut feed = FeedAppend::lock(&mut transaction).await?;
         // Rebuild takes its table lock before touching rows. Avoid a lock upgrade
         // after acquiring a row that rebuild may need to delete.
-        sqlx::query("LOCK TABLE job_queue_projection IN ROW EXCLUSIVE MODE")
+        sqlx::query("LOCK TABLE public.job_queue_projection IN ROW EXCLUSIVE MODE")
             .execute(&mut *transaction)
             .await?;
         let row = sqlx::query_as::<_, (i64, String, Option<i64>)>(
             "SELECT version, payload::text, lease_until
-             FROM job_queue_projection WHERE view_id = $1 FOR UPDATE",
+             FROM public.job_queue_projection WHERE view_id = $1 FOR UPDATE",
         )
         .bind(job_id)
         .fetch_optional(&mut *transaction)
@@ -168,7 +172,7 @@ impl PostgresEventRepository {
             },
         }
         let updated = sqlx::query(
-            "UPDATE job_queue_projection SET version = $2, payload = $3::jsonb, lease_until = $4
+            "UPDATE public.job_queue_projection SET version = $2, payload = $3::jsonb, lease_until = $4
              WHERE view_id = $1",
         )
         .bind(job_id)
@@ -194,11 +198,11 @@ impl PostgresEventRepository {
         new_lease_until_ms: i64,
     ) -> Result<LeaseRenewal, sqlx::Error> {
         let updated = sqlx::query(
-            "UPDATE job_queue_projection SET lease_until = GREATEST(lease_until, $3)
+            "UPDATE public.job_queue_projection SET lease_until = GREATEST(lease_until, $3)
              WHERE view_id = $1 AND version = $2 AND status = 'claimed'
                AND lease_until IS NOT NULL
                AND NOT EXISTS (
-                   SELECT 1 FROM events
+                   SELECT 1 FROM public.events
                    WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence > $2
                )",
         )
@@ -288,9 +292,9 @@ impl PostgresEventRepository {
             let actual = match sqlx::query_scalar::<_, i64>(
                 r"
                 SELECT GREATEST(
-                    COALESCE((SELECT MAX(sequence) FROM events
+                    COALESCE((SELECT MAX(sequence) FROM public.events
                               WHERE aggregate_type = $1 AND aggregate_id = $2), 0),
-                    COALESCE((SELECT last_sequence FROM snapshots
+                    COALESCE((SELECT last_sequence FROM public.snapshots
                               WHERE aggregate_type = $1 AND aggregate_id = $2), 0)
                 )
                 ",
@@ -404,7 +408,7 @@ async fn persist_snapshot(
             return Err(EngineError::OptimisticLock.into());
         }
         sqlx::query(
-            "UPDATE snapshots SET timestamp = CURRENT_TIMESTAMP \
+            "UPDATE public.snapshots SET timestamp = CURRENT_TIMESTAMP \
                 WHERE aggregate_type = $1 AND aggregate_id = $2",
         )
         .bind(aggregate_type)
@@ -421,11 +425,11 @@ async fn lock_settlement_checkpoint(
     job_id: &str,
 ) -> Result<Option<(i64, String)>, SettlementCheckpointError> {
     // Follow claim and recovery's table-before-row order before appending.
-    sqlx::query("LOCK TABLE job_queue_projection IN ROW EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE public.job_queue_projection IN ROW EXCLUSIVE MODE")
         .execute(&mut *transaction)
         .await?;
     let row = sqlx::query_as(
-        "SELECT version, payload::text FROM job_queue_projection WHERE view_id = $1 FOR UPDATE",
+        "SELECT version, payload::text FROM public.job_queue_projection WHERE view_id = $1 FOR UPDATE",
     )
     .bind(job_id)
     .fetch_optional(transaction)
@@ -452,7 +456,7 @@ async fn update_settlement_checkpoint(
     payload: String,
 ) -> Result<(), SettlementCheckpointError> {
     let updated = sqlx::query(
-        "UPDATE job_queue_projection
+        "UPDATE public.job_queue_projection
          SET version = version + 1, payload = $2::jsonb, lease_until = NULL
          WHERE view_id = $1",
     )
@@ -535,7 +539,7 @@ async fn append_and_seed_job(
     .await
     .map_err(adapter_error)?;
     let inserted = sqlx::query(
-        "INSERT INTO job_queue_projection (view_id, version, payload, lease_until)
+        "INSERT INTO public.job_queue_projection (view_id, version, payload, lease_until)
          VALUES ($1, 1, $2::JSONB, NULL)",
     )
     .bind(&event.aggregate_id)
@@ -1737,7 +1741,7 @@ mod tests {
                 let waiting: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
                      WHERE pid = $1 AND wait_event_type = 'Lock' \
-                     AND query LIKE '%INSERT INTO job_queue_projection%')",
+                     AND query LIKE '%INSERT INTO public.job_queue_projection%')",
                 )
                 .bind(writer_pid)
                 .fetch_one(&pool)
@@ -2585,7 +2589,7 @@ mod tests {
                         pool,
                         first_pid,
                         blocker_pid,
-                        "%UPDATE job_queue_projection%",
+                        "%UPDATE public.job_queue_projection%",
                     )
                     .await;
                     Box::pin(second.claim_job(job_key, |read| decide(job_key, read))).await

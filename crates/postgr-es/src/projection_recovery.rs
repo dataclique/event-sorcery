@@ -21,11 +21,11 @@ pub(crate) async fn snapshot_histories(
 ) -> Result<Vec<SnapshotHistory>, sqlx::Error> {
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT s.aggregate_id, s.last_sequence,
-                (SELECT COUNT(*) FROM events e
+                (SELECT COUNT(*) FROM public.events e
                  WHERE e.aggregate_type = s.aggregate_type
                    AND e.aggregate_id = s.aggregate_id
                    AND e.sequence BETWEEN 1 AND s.last_sequence)
-         FROM snapshots s
+         FROM public.snapshots s
          WHERE s.aggregate_type = $1 AND ($2::text IS NULL OR s.aggregate_id = $2)",
     )
     .bind(aggregate_type)
@@ -98,10 +98,10 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
              FROM (
                 SELECT aggregate_id, MAX(sequence) AS max_seq, MAX(snapshot_seq) AS snapshot_seq
                 FROM (
-                    SELECT aggregate_id, sequence, NULL AS snapshot_seq FROM events
+                    SELECT aggregate_id, sequence, NULL AS snapshot_seq FROM public.events
                     WHERE aggregate_type = $1
                     UNION ALL
-                    SELECT aggregate_id, last_sequence, last_sequence FROM snapshots
+                    SELECT aggregate_id, last_sequence, last_sequence FROM public.snapshots
                     WHERE aggregate_type = $1 AND last_sequence > 0
                 ) history GROUP BY aggregate_id
              ) e LEFT JOIN {table} v ON v.view_id = e.aggregate_id
@@ -134,7 +134,7 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
         let through =
             i64::try_from(through.get()).map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
         sqlx::query_as(
-            "SELECT sequence, payload::text FROM events WHERE aggregate_type = $1 AND aggregate_id = $2
+            "SELECT sequence, payload::text FROM public.events WHERE aggregate_type = $1 AND aggregate_id = $2
              AND sequence > $3 AND sequence <= $4 ORDER BY sequence",
         )
         .bind(aggregate_type)

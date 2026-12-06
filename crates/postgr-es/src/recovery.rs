@@ -71,7 +71,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             let clear = if feed.is_some() {
                 "SELECT public.clear_committed_snapshots($1)"
             } else {
-                "DELETE FROM snapshots WHERE aggregate_type = $1"
+                "DELETE FROM public.snapshots WHERE aggregate_type = $1"
             };
             sqlx::query(clear)
                 .bind(Entity::AGGREGATE_TYPE)
@@ -204,7 +204,7 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         let mut guard = self.transaction.lock().await;
         let (transaction, feed) = &mut *guard;
         let current: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), 0) FROM events \
+            "SELECT COALESCE(MAX(sequence), 0) FROM public.events \
              WHERE aggregate_type = $1 AND aggregate_id = $2",
         )
         .bind(AggregateType::TYPE)

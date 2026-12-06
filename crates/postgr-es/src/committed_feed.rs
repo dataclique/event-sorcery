@@ -411,7 +411,7 @@ impl PostgresEventRepository {
         }
 
         let (aggregate_type, aggregate_id, sequence): (String, String, i64) = sqlx::query_as(
-            "SELECT aggregate_type, aggregate_id, sequence FROM committed_events
+            "SELECT aggregate_type, aggregate_id, sequence FROM public.committed_events
              WHERE generation = $1::text::uuid AND position = $2",
         )
         .bind(generation.to_string())
@@ -428,7 +428,7 @@ impl PostgresEventRepository {
         }
 
         let (event_type, event_version, payload, metadata) = sqlx::query_as(
-            "SELECT event_type, event_version, payload, metadata FROM events
+            "SELECT event_type, event_version, payload, metadata FROM public.events
              WHERE aggregate_type = $1 AND aggregate_id = $2 AND sequence = $3",
         )
         .bind(&aggregate_type)
@@ -498,7 +498,7 @@ impl PostgresEventRepository {
 
         let rows: Vec<(i64, Option<i64>, String, String, i64)> = sqlx::query_as(
             "SELECT position, predecessor, aggregate_type, aggregate_id, sequence
-             FROM committed_events
+             FROM public.committed_events
              WHERE generation = $1::text::uuid AND position > $2 AND position <= $3
              ORDER BY position LIMIT $4",
         )
@@ -599,7 +599,7 @@ async fn validate_endpoints(
     for endpoint in after.into_iter().chain([through]) {
         let (_, position) = endpoint.into_storage()?;
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM committed_events
+            "SELECT EXISTS (SELECT 1 FROM public.committed_events
                             WHERE generation = $1::text::uuid AND position = $2)",
         )
         .bind(generation)
@@ -626,17 +626,17 @@ async fn read_head<'connection>(
     ) = sqlx::query_as(
         r"
             SELECT lifecycle.generation::text, anchor.generation::text, anchor.position,
-                   EXISTS (SELECT 1 FROM committed_events
+                   EXISTS (SELECT 1 FROM public.committed_events
                            WHERE generation = anchor.generation AND position = anchor.position),
-                   EXISTS (SELECT 1 FROM committed_events
+                   EXISTS (SELECT 1 FROM public.committed_events
                            WHERE generation = anchor.generation
                              AND position > COALESCE(anchor.position, 0))
-                   OR EXISTS (SELECT 1 FROM committed_events
+                   OR EXISTS (SELECT 1 FROM public.committed_events
                               WHERE anchor.generation IS NULL OR generation < anchor.generation
                                  OR generation > anchor.generation)
             FROM (VALUES (TRUE)) AS singleton(present)
-            LEFT JOIN committed_feed_lifecycle lifecycle ON lifecycle.singleton = singleton.present
-            LEFT JOIN committed_feed_anchor anchor ON anchor.singleton = singleton.present
+            LEFT JOIN public.committed_feed_lifecycle lifecycle ON lifecycle.singleton = singleton.present
+            LEFT JOIN public.committed_feed_anchor anchor ON anchor.singleton = singleton.present
             ",
     )
     .fetch_one(executor)
@@ -696,7 +696,12 @@ mod tests {
         let owner = crate::provision_committed_feed(&pool, &db, role)
             .await
             .unwrap();
-        let options = owner.connect_options().as_ref().clone().username(role);
+        let options = owner
+            .connect_options()
+            .as_ref()
+            .clone()
+            .username(role)
+            .options([("search_path", "pg_catalog")]);
         let runtime = PgPoolOptions::new()
             .max_connections(2)
             .connect_with(options.clone())
@@ -713,12 +718,16 @@ mod tests {
         .await
         .unwrap();
         assert!(!direct_write);
-        assert!(matches!(
-            backend.verify_committed_feed().await.unwrap_err(),
-            crate::OpenFeedError::Feed(CommittedReadError::IncompleteHistory(
-                HistoryFault::InvalidMetadata
-            ))
-        ));
+        let inactive = backend.verify_committed_feed().await.unwrap_err();
+        assert!(
+            matches!(
+                inactive,
+                crate::OpenFeedError::Feed(CommittedReadError::IncompleteHistory(
+                    HistoryFault::InvalidMetadata
+                ))
+            ),
+            "reopen must find the framework's qualified relations: {inactive:?}"
+        );
         let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
         assert_eq!(
             backend.verify_committed_feed().await.unwrap(),
