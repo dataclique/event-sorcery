@@ -1381,6 +1381,7 @@ mod tests {
         .await
         .unwrap();
 
+        let saved = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let before_cancellation = observer.load().await.unwrap();
         {
             let mut pending = std::pin::pin!(rebuild.rebuild());
@@ -1435,8 +1436,11 @@ mod tests {
             pending.await.unwrap_err(),
             event_sorcery::projection_processor::CatchUpError::Publish(PublishError::Conflict)
         ));
-        let saved = Some(winner);
-        assert_eq!(observer.load().await.unwrap(), saved);
+        assert_eq!(observer.load().await.unwrap(), Some(winner.clone()));
+        Some(winner)
+        })
+        .await
+        .expect("paused rebuild races did not complete");
 
         sqlx::raw_sql(
             "CREATE FUNCTION reject_rebuilt_projection() RETURNS trigger LANGUAGE plpgsql AS $$
