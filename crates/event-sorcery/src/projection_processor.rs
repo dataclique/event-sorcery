@@ -40,7 +40,7 @@ pub enum ReplayError<ReaderError, FoldError> {
         position: CommittedPosition,
         /// Dependency decoder failure.
         #[source]
-        source: DependencyDecodeError,
+        source: Box<DependencyDecodeError>,
     },
     /// The projection rejected a decoded event.
     #[error("cannot fold projection input at {position:?}")]
@@ -366,7 +366,10 @@ where
             .map_err(|source| ReplayError::Envelope { position, source })?;
         let event = decoder
             .decode(stored)
-            .map_err(|source| ReplayError::Decode { position, source })?;
+            .map_err(|source| ReplayError::Decode {
+                position,
+                source: Box::new(source),
+            })?;
         if let Some(event) = event {
             payload = model
                 .apply(&payload, event)
