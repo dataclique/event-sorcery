@@ -322,8 +322,18 @@ async fn has_restricted_feed_access(
                 'public.clear_committed_snapshots(text)'
             ]) AS signatures(signature)
         )
-        SELECT EXISTS (SELECT FROM runtime)
-        AND NOT EXISTS (SELECT FROM unexpected_writers)
+        SELECT EXISTS (
+            SELECT FROM runtime
+            WHERE pg_catalog.has_schema_privilege(runtime.oid, 'public', 'USAGE')
+        ) AND pg_catalog.to_regclass('public.job_queue_projection') IS NOT NULL
+        AND NOT EXISTS (
+            SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE']) AS required(privilege)
+            WHERE NOT pg_catalog.has_table_privilege(
+                (SELECT oid FROM runtime),
+                pg_catalog.to_regclass('public.job_queue_projection'),
+                required.privilege
+            )
+        ) AND NOT EXISTS (SELECT FROM unexpected_writers)
         AND NOT EXISTS (
             SELECT FROM reachable role
             WHERE role.rolsuper OR role.rolcreaterole
@@ -776,7 +786,35 @@ mod tests {
             ),
             "reopen must find the framework's qualified relations: {inactive:?}"
         );
+        sqlx::query("REVOKE INSERT ON public.job_queue_projection FROM event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        let rejected = crate::activate_committed_feed(&owner, role).await;
+        sqlx::query("GRANT INSERT ON public.job_queue_projection TO event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rejected,
+            Err(crate::ActivateFeedError::IncompatibleWriter)
+        ));
+
         let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
+        sqlx::query("REVOKE USAGE ON SCHEMA public FROM PUBLIC, event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        let rejected = PostgresBackend::open_committed_feed(runtime.clone()).await;
+        sqlx::query("GRANT USAGE ON SCHEMA public TO event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rejected,
+            Err(crate::OpenFeedError::IncompatibleWriter)
+        ));
+
         sqlx::query("GRANT UPDATE ON public.events TO pg_read_all_data")
             .execute(&owner)
             .await
