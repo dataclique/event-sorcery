@@ -92,36 +92,37 @@ the typed payload. The row's logical columns are `projection_id`,
 `checkpoint_position` and `payload`. Only `checkpoint_position` is nullable. A
 saved default is a real row, not an absent row.
 
-Each schema version names one interpretation of the payload, dependency set,
-decoder/upcaster set and fold. The configuration identity is an immutable
-revision key resolving to durable, recoverable inputs; a revision key without
-its inputs is insufficient. Store those inputs in immutable versioned
-configuration records or recorded events. A configuration change that affects
-replay requires a new revision, never editing the inputs behind an existing
-revision. If configuration changes over event time, record those changes as
-events rather than consulting current settings. On open or reopen, select the
-fold, dependency set and ordered decoder/upcasters for the registered kind and
-schema version, and construct them from the inputs resolved by the registered
-configuration revision. The caller must construct the supplied fold and decoder
-from those resolved inputs, including when reopening after restore or preparing
-a cutover. The framework checks definition identity, required inputs and state
-compatibility; matching labels do not prove how the executable was constructed.
-Do not change replay behavior behind the same kind, schema and configuration
-identity. Before replay, check the definition's identity and required inputs
-against the registry and reject missing inputs or incompatible state. Catch-up
-cannot mix interpretations. To change schema or configuration, rebuild from
-genesis using the proposed interpretation while the old registration and row
-remain public. The cutover transaction installs both the new active registration
-and replacement row, or neither. Rebuild validates old row metadata without
-decoding its old payload. Each active registration has a non-reusable token,
-distinct from configuration and write versions. Use a new token at cutover even
-when returning to a previous configuration. Retirement invalidates the token.
-Reject schema downgrades. A change to the payload interpretation, dependency
-set, decoder/upcasters or fold requires a higher projection schema version, even
-if the JSON shape stays the same or the configuration revision changes. Changing
-only the immutable inputs to the same definition requires a new configuration
-revision and may retain the schema version. A different Rust payload type alone
-does not require a schema bump if its persisted interpretation is unchanged.
+Each projection schema version identifies the genesis payload from `Default`,
+the payload interpretation, the dependency set, the decoder/upcasters and the
+fold. The configuration identity is an immutable revision key resolving to
+durable, recoverable inputs; a revision key without its inputs is insufficient.
+Store those inputs in immutable versioned configuration records or recorded
+events. A configuration change that affects replay requires a new revision,
+never editing the inputs behind an existing revision. If configuration changes
+over event time, record those changes as events rather than consulting current
+settings. On open or reopen, select the fold, dependency set and ordered
+decoder/upcasters for the registered kind and schema version, and construct them
+from the inputs resolved by the registered configuration revision. The caller
+must construct the supplied fold and decoder from those resolved inputs,
+including when reopening after restore or preparing a cutover. The framework
+checks definition identity, required inputs and state compatibility; matching
+labels do not prove how the executable was constructed. Do not change replay
+behavior behind the same kind, schema and configuration identity. Before replay,
+check the definition's identity and required inputs against the registry and
+reject missing inputs or incompatible state. Catch-up cannot mix
+interpretations. To change schema or configuration, rebuild from genesis using
+the proposed interpretation while the old registration and row remain public.
+The cutover transaction installs both the new active registration and
+replacement row, or neither. Rebuild validates old row metadata without decoding
+its old payload. Each active registration has a non-reusable token, distinct
+from configuration and write versions. Use a new token at cutover even when
+returning to a previous configuration. Retirement invalidates the token. Reject
+schema downgrades. Changing any of those schema-bound semantics requires a
+higher projection schema version, even if the JSON shape stays the same or the
+configuration revision changes. Changing only the immutable inputs to the same
+definition requires a new configuration revision and may retain the schema
+version. A different Rust payload type alone does not require a schema bump if
+its persisted interpretation is unchanged.
 
 ### Configuration cutover
 
@@ -264,13 +265,17 @@ exhaustion, conflict and unknown commit outcome. Preserve source errors and
 identify the instance and, for event-specific failures, the position. Missing
 history never becomes an empty feed or no-op. The reader contract requires
 consumption to stop on a generation with known history loss until restoration
-and verification. For the same store and generation, order the history-loss stop
-against publication commits. If the stop takes effect first, a catch-up, rebuild
-or cutover candidate must not commit, even if it already passed its registration
-and row-fence checks. A different instance, a reopened handle or a valid suffix
-does not lift the stop. A publication committed before the stop remains durable;
-a lost acknowledgement still requires a durable reread. Published-state reads
-remain available.
+and verification. The event store's feed authority owns this stop. Before a
+reader reports definitive loss of required history in that store's generation,
+the stop must be effective for all readers and publishers of that generation.
+Transient storage errors and invalid requests do not establish a stop. Order the
+stop against publication commits for the same store and generation. If the stop
+takes effect first, a catch-up, rebuild or cutover candidate must not commit,
+even if it already passed its registration and row-fence checks. A different
+instance, a reopened handle or a valid suffix does not lift the stop, including
+after a process restart. A publication committed before the stop remains
+durable; a lost acknowledgement still requires a durable reread. Published-state
+reads remain available.
 
 ## Catch-up and rebuild
 
@@ -320,12 +325,18 @@ Verify that only explicit registration creates a binding, that conflicting first
 proposals cannot replace the winning binding, and that reopening missing or
 retired keys never creates a row or binding. Race an equal-checkpoint rebuild
 between two catch-up publications: the next page must lose its old fence. Verify
-that a publication paused after its precommit checks cannot commit if another
-instance establishes the history-loss stop first, even though its fences still
-match and its suffix was valid. Verify that changing a fold or upcaster with
-unchanged JSON shape requires a higher projection schema version, and that
-changing only immutable inputs can cut over under the same schema with a new
-configuration revision.
+that a publication paused after its precommit checks cannot commit after a
+reader on an independent connection reports definitive history loss in the same
+generation. Its fences still match and its suffix was valid. Verify refusal also
+after reopen and until verified restoration. In the opposite order, commit
+publication, lose its acknowledgement and establish the stop before recovery.
+Verify the result is unknown, the durable reread observes the committed row
+without attributing the write to the attempt, and no later publication commits.
+
+Verify that changing only the genesis payload, the fold or an upcaster requires
+a higher projection schema version even if the JSON shape is unchanged. Verify
+that changing only immutable inputs can cut over under the same schema with a
+new configuration revision.
 
 Exercise a reread that sees old state before the original uncertain publication
 wins; the new candidate must lose its fence. Race cutover against old catch-up,
