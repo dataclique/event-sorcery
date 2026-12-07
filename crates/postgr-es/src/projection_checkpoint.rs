@@ -154,7 +154,10 @@ where
         limit: NonZeroUsize,
         configuration: ProjectionConfiguration,
         definition: VersionedDefinition<Model>,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>> {
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
         definition
             .check_configuration(&configuration)
             .map_err(CatchUpError::Load)?;
@@ -234,7 +237,10 @@ where
     /// replacement may already be durable. Reread with [`Self::load`] before retrying.
     pub async fn rebuild(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>> {
+    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
         projection_processor::rebuild(
             &self.reader,
             &self.store,
