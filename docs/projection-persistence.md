@@ -326,21 +326,24 @@ retired keys never creates a row or binding. Race an equal-checkpoint rebuild
 between two catch-up publications: the next page must lose its old fence. Verify
 that a publication paused after its precommit checks cannot commit if the
 history-loss stop takes effect first, even though its fences still match and its
-suffix was valid. Repeat with the definitive refusal response withheld. Verify
-that the caller reports an unknown outcome and rereads durable state before
-retrying. The candidate never becomes visible, but the unchanged row alone does
-not prove rollback. A fresh publication remains blocked after reopen and until
-verified restoration.
+suffix was valid. Repeat with the storage refusal lost before the projection
+operation receives definitive evidence of nonpublication. Verify that the
+operation returns an unknown outcome and that a durable reread precedes any new
+attempt. Independently verify that the stop prevented publication. The unchanged
+row alone does not prove rollback. A fresh publication remains blocked after
+reopen and until verified restoration.
 
 In the opposite order, commit publication, lose its acknowledgement and
 establish the stop before recovery. Verify that the result remains unknown, the
 durable reread observes the committed row without attributing the write to the
 attempt, and no later publication commits while the stop is in effect.
 
-Verify that changing only the genesis payload, the fold or an upcaster requires
-a higher projection schema version even if the JSON shape is unchanged. Verify
-that changing only immutable inputs can cut over under the same schema with a
-new configuration revision.
+Verify that a cutover to a different Rust payload type can keep the schema
+version when genesis and all other schema-bound semantics are unchanged. Repeat
+with the same JSON shape but a different genesis value; the same schema version
+must be refused. Changes to the fold or an upcaster likewise require a higher
+schema version. Changing only immutable inputs can cut over under the same
+schema with a new configuration revision.
 
 Exercise a reread that sees old state before the original uncertain publication
 wins; the new candidate must lose its fence. Race cutover against old catch-up,
