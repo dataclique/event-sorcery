@@ -24,9 +24,11 @@ startup nor a public job-queue recovery entry point.
 
 Use the feed only on a freshly provisioned database. A trusted database owner
 calls `provision_committed_feed` with a maintenance pool, a new database name,
-and an existing non-owner runtime login. The function installs the framework
-schema and grants the runtime login read access and access to the protected
-writer routines. Running `MIGRATOR` alone does not mark a store as fresh.
+and an existing non-owner runtime login. The maintenance pool must connect as a
+trusted role with `CREATEDB` or as a superuser. The runtime login needs neither
+privilege. The function installs the framework schema and grants the runtime
+login read access and access to the protected writer routines. Running
+`MIGRATOR` alone does not mark a store as fresh.
 
 The owner calls `activate_committed_feed` on the provisioned database before
 starting the application. This creates the feed generation and its empty anchor
