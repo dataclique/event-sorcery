@@ -340,7 +340,18 @@ impl<Entity: EventSourced> HasEntity<Entity> for Cons<Entity, Nil> {
 ///
 /// Generates a [`Dependent`] impl (setting `Dependencies`)
 /// and [`HasEntity`] impls for each entity. This is the
-/// primary form -- the entity list is written once:
+/// primary form -- the entity list is written once. These `HasEntity` impls
+/// belong to the dependency list, not the consumer. To share an identical
+/// ordered list, use the statement form once and implement `Dependent` for
+/// each additional consumer using the type-position form:
+///
+/// ```ignore
+/// deps!(FirstConsumer, [Member, Badge]);
+///
+/// impl Dependent for SecondConsumer {
+///     type Dependencies = deps![Member, Badge];
+/// }
+/// ```
 ///
 /// ```ignore
 /// deps!(EventBroadcaster, [
@@ -494,9 +505,11 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    struct Beta {
+    struct BetaFixture<const SHARE_ALPHA_NAME: bool> {
         tag: String,
     }
+
+    type Beta = BetaFixture<false>;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     enum BetaEvent {
@@ -517,7 +530,7 @@ mod tests {
     struct BetaError;
 
     #[async_trait]
-    impl EventSourced for Beta {
+    impl<const SHARE_ALPHA_NAME: bool> EventSourced for BetaFixture<SHARE_ALPHA_NAME> {
         type Id = u64;
         type Error = BetaError;
         type Command = ();
@@ -528,7 +541,7 @@ mod tests {
         const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
-        const AGGREGATE_TYPE: &'static str = "Beta";
+        const AGGREGATE_TYPE: &'static str = if SHARE_ALPHA_NAME { "Alpha" } else { "Beta" };
         const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
 
         fn originate(event: &BetaEvent) -> Option<Self> {
@@ -561,7 +574,7 @@ mod tests {
             ("Alpha", "a1", "AlphaBorn", serde_json::json!("Born")),
             ("Beta", "42", "BetaSpawned", serde_json::json!("Spawned")),
         ] {
-            let stored = cqrs_es::persist::SerializedEvent::new(
+            let stored = SerializedEvent::new(
                 id.into(),
                 17,
                 aggregate_type.into(),
@@ -591,10 +604,10 @@ mod tests {
                     stream, sequence: 17, event_type: actual, version,
                 }) if stream == original && actual == event_type && version == "9"
             ));
-            let mut wrong_type = stored.clone();
-            wrong_type.event_type = "Unknown".into();
+            let mut version_only_match = stored.clone();
+            version_only_match.event_type = "Unknown".into();
             assert!(matches!(
-                decoder.decode(wrong_type),
+                decoder.decode(version_only_match),
                 Err(crate::DependencyDecodeError::UnsupportedType {
                     stream, sequence: 17, event_type,
                 }) if stream == original && event_type == "Unknown"
@@ -698,8 +711,24 @@ mod tests {
         }])
         .unwrap();
         assert!(matches!(
-            decoder.decode(current).unwrap(),
+            decoder.decode(current.clone()).unwrap(),
             Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1"
+        ));
+
+        let version_only_match = SerializedEvent {
+            event_version: "0".into(),
+            ..current.clone()
+        };
+        assert!(matches!(decoder.decode(version_only_match),
+            Err(crate::DependencyDecodeError::UnsupportedVersion { version, .. }) if version == "0"
+        ));
+        let type_only_match = SerializedEvent {
+            event_type: "LegacyBorn".into(),
+            ..current
+        };
+        assert!(matches!(
+            decoder.decode(type_only_match),
+            Err(crate::DependencyDecodeError::UnsupportedType { .. })
         ));
     }
 
@@ -780,7 +809,7 @@ mod tests {
     #[test]
     fn stored_decoder_rejects_ambiguous_dependency_types() {
         assert!(matches!(
-            crate::DependencyDecoder::<deps![Alpha, Alpha]>::new(vec![]),
+            crate::DependencyDecoder::<deps![Alpha, BetaFixture<true>]>::new(vec![]),
             Err(crate::DependencyDecodeError::DuplicateAggregateType(
                 "Alpha"
             ))

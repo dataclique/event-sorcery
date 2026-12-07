@@ -71,7 +71,11 @@ manifest). Run both examples' formatting, linting, tests, and demos with
 
 The
 [deterministic projection example](crates/event-sorcery/tests/deterministic_projection.rs)
-folds typed events from two aggregates without a database. Run it with
+folds events from two aggregates in the order supplied by the test, without a
+database. It does not read the committed feed or persist checkpoints. Durable
+replay must validate each reference and envelope in
+[committed feed order](docs/committed-event-reader.md) before filtering by
+dependency. Run the test with
 `cargo nextest run -p event-sorcery --test deterministic_projection`.
 
 ## Documentation
