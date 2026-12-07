@@ -412,6 +412,14 @@ mod tests {
         .unwrap();
         assert_eq!(rows, [("SchemaRegistry".into(), 1, 1)]);
 
+        seed_snapshot(&pool).await;
+        let snapshot_sql = "SELECT to_jsonb(snapshot) FROM public.snapshots snapshot
+                            WHERE aggregate_type = 'NativeNote' AND aggregate_id = 'recovery-note'";
+        let original: Value = sqlx::query_scalar(snapshot_sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
         sqlx::raw_sql(
             r"
             CREATE FUNCTION reject_anchor_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -427,8 +435,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let (recovery, decision) = PostgresRecovery::<Note<2>>::begin(&pool).await.unwrap();
+        let (mut recovery, decision) = PostgresRecovery::<Note<2>>::begin(&pool).await.unwrap();
         assert_eq!(decision, SchemaReconciliation::Changed);
+        let cleared: Option<Value> = sqlx::query_scalar(snapshot_sql)
+            .fetch_optional(&mut *recovery.transaction)
+            .await
+            .unwrap();
+        assert_eq!(cleared, None);
         let error = recovery.finish().await.unwrap_err();
         let ReconcileError::Sqlx(source) = error else {
             panic!("expected definitive database rejection: {error:?}");
@@ -445,7 +458,12 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(state, (1, 1, 1));
+        assert_eq!(state, (1, 3, 3));
+        let restored: Value = sqlx::query_scalar(snapshot_sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(restored, original);
     }
 
     #[sqlx::test(migrations = false)]
