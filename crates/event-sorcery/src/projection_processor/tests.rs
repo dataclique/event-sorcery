@@ -1092,12 +1092,11 @@ impl UncertainStore {
         }
     }
 
-    async fn commit_pending(&self) -> WriteVersion {
+    async fn commit_pending(&self) -> Result<WriteVersion, MemoryError> {
         let (fence, candidate) = self.pending.lock().unwrap().take().unwrap();
         self.durable
             .publish(self.durable.token, fence, candidate)
             .await
-            .unwrap()
     }
 }
 
@@ -1356,7 +1355,7 @@ async fn rebuild_recovery_loses_its_reread_fence_to_a_late_original_commit() {
                 store.durable.load(token).await.unwrap(),
                 Some(original.clone())
             );
-            assert_eq!(store.commit_pending().await, expected.version);
+            assert_eq!(store.commit_pending().await, Ok(expected.version));
             Ok(())
         },
     };
@@ -1377,6 +1376,51 @@ async fn rebuild_recovery_loses_its_reread_fence_to_a_late_original_commit() {
     assert_eq!(
         *store.loads.lock().unwrap(),
         [original.version, original.version]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn late_unacknowledged_publication_loses_to_newer_rebuild() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::InFlight);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let run = || {
+        rebuild(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+    };
+
+    assert!(matches!(
+        run().await.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(original.clone())
+    );
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            checkpoint: Some(reader.references[2].position),
+            payload: json!(null),
+            ..original.state
+        },
+    };
+    assert_eq!(run().await.unwrap(), expected);
+    assert_eq!(store.commit_pending().await, Err(MemoryError::Conflict));
+    assert_eq!(
+        *store.attempts.lock().unwrap(),
+        [
+            RowFence::At(original.version),
+            RowFence::At(original.version)
+        ]
     );
     assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
 }

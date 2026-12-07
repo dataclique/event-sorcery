@@ -114,8 +114,9 @@ pub trait CatchUpStorage: Sync {
 
     /// Publish one complete catch-up page or rebuild candidate atomically.
     ///
-    /// Every confirmed publication must persist and return a fresh write version,
-    /// invalidating the previous fence even when the checkpoint is unchanged.
+    /// Every committed publication must persist a fresh write version, even if its
+    /// acknowledgement is lost or its checkpoint is unchanged. Return the new
+    /// version only after confirming the commit.
     /// Report an unknown commit outcome separately from a rejection or conflict.
     /// Dropping this future before commit must leave the row unchanged. Dropping
     /// it during commit may leave the full publication durable; reread before retrying.
@@ -156,6 +157,8 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
 ///
 /// Each complete page is published separately; a failure stops the operation without
 /// retrying an unconfirmed publication. Invoke again to reread durable state.
+/// Each published page must end in a payload that round-trips through JSON.
+/// Changing the page limit changes which prefixes must satisfy this check.
 /// Payload equality must include all state observable by future folds.
 pub async fn catch_up<Reader, Store, Model>(
     reader: &Reader,
@@ -241,7 +244,9 @@ where
 ///
 /// Returns a typed failure from loading, reading, decoding, folding, encoding,
 /// or publishing. Publication errors preserve the adapter's error as their source.
-/// Payload equality must include all state observable by future folds.
+/// Only the final payload must round-trip through JSON; intermediate states
+/// are not published. Payload equality must include all state observable by
+/// future folds.
 pub async fn rebuild<Reader, Store, Model>(
     reader: &Reader,
     storage: &Store,
