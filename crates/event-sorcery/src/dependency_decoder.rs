@@ -7,7 +7,7 @@ use std::error::Error;
 use std::marker::PhantomData;
 use std::str::FromStr;
 
-use crate::{Cons, EntityList, EventSourced, Nil, OneOf, StreamIdentity};
+use crate::{Cons, EventSourced, Nil, OneOf, StreamIdentity};
 
 /// One upcaster and the stored aggregate type to which it applies.
 pub struct ScopedUpcaster {
@@ -42,7 +42,10 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
         })
     }
 
-    /// Decode a relevant event, or return `None` for an undeclared aggregate type.
+    /// Decode a relevant CQRS JSON envelope, or return `None` for an undeclared type.
+    ///
+    /// For committed replay, validate each envelope through the reader and supply
+    /// feed order. `None` does not establish that the envelope or its position is valid.
     pub fn decode(
         &self,
         stored: SerializedEvent,
@@ -115,19 +118,37 @@ pub enum DependencyDecodeError {
     },
 }
 
-/// Type-level dispatch used by [`DependencyDecoder`]; implemented for `deps!` lists.
-pub trait DecodeDependencies: EntityList {
-    /// Reject ambiguous stored aggregate types before decoding.
-    fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError>;
+/// Dependency lists supported by [`DependencyDecoder`].
+///
+/// Use the type-position form of [`crate::deps`] to declare these lists. Stored
+/// envelopes must go through `DependencyDecoder` so dispatch uses a validated list.
+///
+/// ```compile_fail,E0576
+/// use event_sorcery::DecodeDependencies;
+/// <event_sorcery::Nil as DecodeDependencies>::decode(todo!(), &[]);
+/// ```
+pub trait DecodeDependencies: dispatch::StoredDispatch {}
 
-    /// Dispatch one stored envelope through the generated dependency list.
-    fn decode(
-        stored: SerializedEvent,
-        upcasters: &[ScopedUpcaster],
-    ) -> Result<Option<Self::Event>, DependencyDecodeError>;
+impl<List: dispatch::StoredDispatch> DecodeDependencies for List {}
+
+mod dispatch {
+    use cqrs_es::persist::SerializedEvent;
+    use std::collections::HashSet;
+
+    use super::{DependencyDecodeError, ScopedUpcaster};
+    use crate::EntityList;
+
+    pub trait StoredDispatch: EntityList {
+        fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError>;
+
+        fn decode(
+            stored: SerializedEvent,
+            upcasters: &[ScopedUpcaster],
+        ) -> Result<Option<Self::Event>, DependencyDecodeError>;
+    }
 }
 
-impl DecodeDependencies for Nil {
+impl dispatch::StoredDispatch for Nil {
     fn validate(_types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError> {
         Ok(())
     }
@@ -140,7 +161,7 @@ impl DecodeDependencies for Nil {
     }
 }
 
-impl<Head, Tail> DecodeDependencies for Cons<Head, Tail>
+impl<Head, Tail> dispatch::StoredDispatch for Cons<Head, Tail>
 where
     Head: EventSourced,
     Tail: DecodeDependencies,
