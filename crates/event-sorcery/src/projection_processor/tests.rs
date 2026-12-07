@@ -797,6 +797,74 @@ async fn rebuild_after_unconfirmed_abort_rereads_and_captures_a_fresh_head() {
 }
 
 #[tokio::test]
+async fn catch_up_restarts_from_its_own_unacknowledged_page() {
+    let (mut feed, durable, mut original) = rebuild_fixture();
+    for (reference, id) in feed.references.iter_mut().zip(["first", "second", "third"]) {
+        reference.stream = StreamIdentity::new("Counter", id);
+    }
+    original.state.payload = json!([]);
+    *durable.row.lock().unwrap() = Some(original.clone());
+    let store = UncertainStore::new(durable, UnacknowledgedPublication::Commit);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let run = || {
+        catch_up(
+            &feed,
+            &store,
+            token,
+            &OrderedCounters,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+    };
+    let first_fence = RowFence::At(original.version);
+
+    assert!(matches!(
+        run().await.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(feed.head_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(*store.attempts.lock().unwrap(), [first_fence]);
+    let first_page = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            checkpoint: Some(feed.references[0].position),
+            payload: json!(["first"]),
+            ..original.state
+        },
+    };
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(first_page.clone())
+    );
+
+    let resumed = run().await.unwrap();
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(4).unwrap()),
+        state: Candidate {
+            checkpoint: Some(feed.references[2].position),
+            payload: json!(["first", "second", "third"]),
+            ..original.state
+        },
+    };
+    assert_eq!(resumed, expected);
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+    assert_eq!(feed.head_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, first_page.version]
+    );
+    assert_eq!(
+        *store.attempts.lock().unwrap(),
+        [
+            first_fence,
+            RowFence::At(first_page.version),
+            RowFence::At(WriteVersion(NonZeroU64::new(3).unwrap()))
+        ]
+    );
+}
+
+#[tokio::test]
 async fn catch_up_after_unacknowledged_rebuild_commit_keeps_the_durable_row() {
     let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::Commit);
     let token = store.durable.token;
