@@ -304,6 +304,9 @@ pub enum ApplyCompactionArchiveError {
     /// A count or retention window cannot be represented.
     #[error("compaction archive count or window exceeds the integer range")]
     IntegerRange(#[from] std::num::TryFromIntError),
+    /// The stored archive manifest could not be decoded as an exact event selection.
+    #[error("invalid compaction archive manifest")]
+    Manifest(#[from] serde_json::Error),
     /// SQLite could not read or apply the batch.
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
@@ -410,7 +413,14 @@ pub(crate) async fn apply_compaction_archive(
     if replay_required {
         return Err(ReplayRequired);
     }
-    let deleted = delete_archived_selection(&mut transaction, id, &aggregate_type, window).await?;
+    let deleted = delete_archived_selection(
+        &mut transaction,
+        id,
+        &aggregate_type,
+        window,
+        durable_readback,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(deleted)
 }
@@ -420,44 +430,41 @@ async fn delete_archived_selection(
     id: &str,
     aggregate_type: &str,
     window: Option<i64>,
+    bytes: &[u8],
 ) -> Result<u64, ApplyCompactionArchiveError> {
-    let expected: i64 = sqlx::query_scalar(
-        "SELECT json_array_length(CAST(manifest AS TEXT), '$.events')
-         FROM compaction_archive_batches WHERE batch_id = ?1",
-    )
-    .bind(id)
-    .fetch_one(&mut *connection)
-    .await?;
-    let deleted = sqlx::query(
-        "DELETE FROM events AS event
-         WHERE event.aggregate_type = ?2
-           AND event.sequence <= (SELECT snapshot.last_sequence FROM snapshots snapshot
-               WHERE snapshot.aggregate_type = event.aggregate_type
-                 AND snapshot.aggregate_id = event.aggregate_id)
-           AND (?3 IS NULL OR event.sequence <= (SELECT max(newest.sequence) FROM events newest
-               WHERE newest.aggregate_type = event.aggregate_type
-                 AND newest.aggregate_id = event.aggregate_id) - ?3)
-           AND EXISTS (
-               SELECT 1 FROM compaction_archive_batches batch,
-                   json_each(CAST(batch.manifest AS TEXT), '$.events') selected
-               WHERE batch.batch_id = ?1
-                 AND selected.value ->> '$.aggregate_type' = event.aggregate_type
-                 AND selected.value ->> '$.aggregate_id' = event.aggregate_id
-                 AND selected.value ->> '$.sequence' = event.sequence
-                 AND selected.value ->> '$.event_type' = event.event_type
-                 AND selected.value ->> '$.event_version' = event.event_version
-                 AND selected.value ->> '$.payload' = CAST(event.payload AS TEXT)
-                 AND selected.value ->> '$.metadata' = CAST(event.metadata AS TEXT)
-           )",
-    )
-    .bind(id)
-    .bind(aggregate_type)
-    .bind(window)
-    .execute(&mut *connection)
-    .await?
-    .rows_affected();
-    if deleted == 0 || deleted != u64::try_from(expected)? {
+    let manifest: ArchiveManifest = serde_json::from_slice(bytes)?;
+    if manifest.version != 1 || manifest.events.is_empty() {
         return Err(ApplyCompactionArchiveError::Stale);
+    }
+    let expected = i64::try_from(manifest.events.len())?;
+    for selected in manifest.events {
+        if selected.aggregate_type != aggregate_type || selected.sequence < 0 {
+            return Err(ApplyCompactionArchiveError::Stale);
+        }
+        let deleted = sqlx::query(
+            "DELETE FROM events AS event
+             WHERE event.aggregate_type = ?1 AND event.aggregate_id = ?2 AND event.sequence = ?3
+               AND event.event_type = ?4 AND event.event_version = ?5
+               AND CAST(event.payload AS TEXT) = ?6 AND CAST(event.metadata AS TEXT) = ?7
+               AND event.sequence <= (SELECT snapshot.last_sequence FROM snapshots snapshot
+                   WHERE snapshot.aggregate_type = ?1 AND snapshot.aggregate_id = ?2)
+               AND (?8 IS NULL OR event.sequence <= (SELECT max(newest.sequence) FROM events newest
+                   WHERE newest.aggregate_type = ?1 AND newest.aggregate_id = ?2) - ?8)",
+        )
+        .bind(aggregate_type)
+        .bind(selected.aggregate_id)
+        .bind(selected.sequence)
+        .bind(selected.event_type)
+        .bind(selected.event_version)
+        .bind(selected.payload)
+        .bind(selected.metadata)
+        .bind(window)
+        .execute(&mut *connection)
+        .await?
+        .rows_affected();
+        if deleted != 1 {
+            return Err(ApplyCompactionArchiveError::Stale);
+        }
     }
     let updated =
         sqlx::query("UPDATE compaction_archive_batches SET deleted_count = ?2 WHERE batch_id = ?1")
@@ -469,7 +476,33 @@ async fn delete_archived_selection(
     if updated != 1 {
         return Err(ApplyCompactionArchiveError::Stale);
     }
-    Ok(deleted)
+    Ok(u64::try_from(expected)?)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveManifest<'archive> {
+    version: u64,
+    #[serde(borrow)]
+    events: Vec<ArchiveEnvelope<'archive>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveEnvelope<'archive> {
+    #[serde(borrow)]
+    aggregate_type: std::borrow::Cow<'archive, str>,
+    #[serde(borrow)]
+    aggregate_id: std::borrow::Cow<'archive, str>,
+    sequence: i64,
+    #[serde(borrow)]
+    event_type: std::borrow::Cow<'archive, str>,
+    #[serde(borrow)]
+    event_version: std::borrow::Cow<'archive, str>,
+    #[serde(borrow)]
+    payload: std::borrow::Cow<'archive, str>,
+    #[serde(borrow)]
+    metadata: std::borrow::Cow<'archive, str>,
 }
 
 /// Delete compactable events that are already represented by snapshots.

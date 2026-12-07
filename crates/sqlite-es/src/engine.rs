@@ -837,6 +837,25 @@ mod tests {
                 .unwrap(),
             Some(crate::CompactionArchiveStatus::Pending)
         );
+        let invalid = std::str::from_utf8(selected.manifest())
+            .unwrap()
+            .replace("\"version\":1", "\"version\":2")
+            .into_bytes();
+        for manifest in [&invalid[..], selected.manifest()] {
+            sqlx::query("UPDATE compaction_archive_batches SET manifest = ?2 WHERE batch_id = ?1")
+                .bind(selected.id())
+                .bind(manifest)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if manifest == invalid {
+                assert!(matches!(
+                    apply(manifest).await,
+                    Err(crate::ApplyCompactionArchiveError::Stale)
+                ));
+                assert_eq!(engine.load_events(&stream, None).await.unwrap().len(), 3);
+            }
+        }
         assert_eq!(apply(selected.manifest()).await.unwrap(), 1);
         assert_eq!(
             crate::compaction_archive_status(&pool, selected.id())
