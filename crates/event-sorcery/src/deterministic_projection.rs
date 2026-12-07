@@ -13,9 +13,30 @@ use crate::{Dependent, EntityList};
 /// or current aggregate state, and must not dispatch commands or invoke reactors.
 pub trait Projection: Dependent {
     /// Read model payload; `Default` represents its empty state.
-    /// Equality must include all state observable by future folds, and JSON round trips
-    /// must preserve that state so replay can resume from any published checkpoint.
-    type Payload: Default + PartialEq + Serialize + DeserializeOwned + Send + Sync;
+    ///
+    /// A storage-free fold does not need payload equality:
+    ///
+    /// ```
+    /// use event_sorcery::{Dependent, Never, Nil, Projection};
+    ///
+    /// #[derive(Default, serde::Serialize, serde::Deserialize)]
+    /// struct Payload;
+    ///
+    /// struct Fold;
+    /// impl Dependent for Fold {
+    ///     type Dependencies = Nil;
+    /// }
+    /// impl Projection for Fold {
+    ///     type Payload = Payload;
+    ///     type Error = Never;
+    ///
+    ///     fn apply(&self, _: &Payload, event: Never) -> Result<Payload, Never> {
+    ///         match event {}
+    ///     }
+    /// }
+    /// ```
+    ///
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
     /// Domain failure when a dependency event cannot be folded.
     type Error: Error + Send + Sync;
 
