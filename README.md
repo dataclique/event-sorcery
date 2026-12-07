@@ -132,7 +132,16 @@ The service accepts private Unix-socket connections only. It creates the
 `event_sorcery_test` database and role; that role can create isolated test
 databases. PostgreSQL data lives under `.tmp/devenv/state/postgres/`. The shell
 sets `DATABASE_URL` to this role and database over the private Unix socket, so
-SQLx fixture tests can run after the service starts.
+SQLx fixture tests can run after the service starts. New clusters also get a
+separate `event_sorcery_feed_test` login for tests that exercise a restricted
+feed writer.
+
+For direct test runs against a manually provisioned PostgreSQL instance, set
+`DATABASE_URL` to a test login with `CREATEDB`. For manually provisioned
+instances or existing devenv clusters missing the restricted login, have the
+test-cluster administrator run `CREATE ROLE event_sorcery_feed_test LOGIN;` once
+and allow that role to connect. Do not give it `CREATEDB` or make it a database
+owner.
 
 Linux Nix package and test checks run the database suite with an isolated
 PostgreSQL service. The pinned PostgreSQL test hook does not support Darwin, so
