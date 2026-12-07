@@ -718,6 +718,102 @@ async fn rebuild_later_page_failure_preserves_the_published_row() {
     assert_eq!(store.load(store.token).await.unwrap(), Some(original));
 }
 
+struct PausedPublication<'fixture> {
+    store: &'fixture MemoryRow,
+    pause_at: RowFence,
+    paused: &'fixture Notify,
+}
+
+impl CatchUpStorage for PausedPublication<'_> {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        self.store.load(token).await
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        if fence == self.pause_at {
+            self.paused.notify_one();
+            std::future::pending().await
+        } else {
+            self.store.publish(token, fence, candidate).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_pending_publication_keeps_only_completed_pages() {
+    for use_rebuild in [false, true] {
+        let (mut feed, store, mut original) = rebuild_fixture();
+        feed.references[0].stream = StreamIdentity::new("Counter", "first");
+        original.state.payload = json!([]);
+        *store.row.lock().unwrap() = Some(original.clone());
+        let first = feed.references[0].position;
+        let paused = Notify::new();
+        let pause_version = if use_rebuild {
+            original.version
+        } else {
+            WriteVersion(NonZeroU64::new(2).unwrap())
+        };
+        let storage = PausedPublication {
+            store: &store,
+            pause_at: RowFence::At(pause_version),
+            paused: &paused,
+        };
+        let decoder = DependencyDecoder::new(vec![]).unwrap();
+        let run = async {
+            if use_rebuild {
+                rebuild(
+                    &feed,
+                    &storage,
+                    store.token,
+                    &OrderedCounters,
+                    &decoder,
+                    NonZeroUsize::MIN,
+                )
+                .await
+            } else {
+                catch_up(
+                    &feed,
+                    &storage,
+                    store.token,
+                    &OrderedCounters,
+                    &decoder,
+                    NonZeroUsize::MIN,
+                )
+                .await
+            }
+        };
+        let mut run = Box::pin(run);
+        tokio::select! {
+            result = &mut run => panic!("replay returned before cancellation: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified()) => {
+                result.expect("replay did not reach the pending publication");
+            }
+        }
+        drop(run);
+
+        let expected = if use_rebuild {
+            original
+        } else {
+            PublishedRow {
+                version: WriteVersion(NonZeroU64::new(2).unwrap()),
+                state: Candidate {
+                    checkpoint: Some(first),
+                    payload: json!(["first"]),
+                    ..original.state
+                },
+            }
+        };
+        assert_eq!(store.load(store.token).await.unwrap(), Some(expected));
+    }
+}
+
 #[tokio::test]
 async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
     let (feed, store, original) = rebuild_fixture();
