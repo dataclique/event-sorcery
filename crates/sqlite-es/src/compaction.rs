@@ -10,7 +10,8 @@ use event_sorcery_core::CompactionPolicy;
 /// [`CompactionPolicy::CompactAfterSnapshot`] removes snapshot-covered events;
 /// [`CompactionPolicy::RetainLast`] additionally preserves the trailing sequence
 /// window for each aggregate type and id. Neither policy deletes unsnapshotted
-/// events or events from streams without snapshots.
+/// events or events from streams without snapshots. Ordinary compaction also
+/// leaves archive-required aggregate types untouched.
 ///
 /// # Errors
 ///
@@ -27,6 +28,9 @@ pub async fn compact_events(
             sqlx::query(
                 "DELETE FROM events \
                  WHERE aggregate_type = ?1 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM archive_required_compaction WHERE aggregate_type = ?1 \
+                   ) \
                    AND sequence <= ( \
                        SELECT last_sequence FROM snapshots \
                        WHERE snapshots.aggregate_type = events.aggregate_type \
@@ -44,6 +48,9 @@ pub async fn compact_events(
             sqlx::query(
                 "DELETE FROM events \
                  WHERE aggregate_type = ?1 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM archive_required_compaction WHERE aggregate_type = ?1 \
+                   ) \
                    AND sequence <= ( \
                        SELECT last_sequence FROM snapshots \
                        WHERE snapshots.aggregate_type = events.aggregate_type \

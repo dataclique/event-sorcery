@@ -729,6 +729,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_compaction_keeps_archive_required_events() {
+        let pool = create_test_pool().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        let stream = StreamIdentity::new("archive-required", "one");
+        let events = [serialized_event(&stream, 1)];
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &events)
+                    .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO archive_required_compaction (aggregate_type) VALUES (?1)")
+            .bind(&stream.aggregate_type)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for policy in [
+            CompactionPolicy::CompactAfterSnapshot,
+            CompactionPolicy::RetainLast { events: 0 },
+        ] {
+            let deleted = crate::compact_events(&pool, &stream.aggregate_type, policy)
+                .await
+                .unwrap();
+            assert_eq!(deleted, 0, "{policy:?}");
+            assert_eq!(engine.load_events(&stream, None).await.unwrap(), events);
+        }
+    }
+
+    #[tokio::test]
     async fn current_version_reports_the_sequence_a_snapshot_covers_after_compaction() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool.clone());
