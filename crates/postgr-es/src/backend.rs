@@ -1030,6 +1030,44 @@ pub(crate) mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn unchanged_projected_startup_does_not_block_unrelated_feed_writes(pool: PgPool) {
+        let control = projected_pool(pool.clone()).await;
+        sqlx::raw_sql(
+            "INSERT INTO public.committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO public.committed_feed_anchor (generation)
+                 SELECT generation FROM public.committed_feed_lifecycle;",
+        )
+        .execute(&control)
+        .await
+        .unwrap();
+        seed_projected(&control).await;
+
+        let mut blocker = control.begin().await.unwrap();
+        sqlx::query("LOCK TABLE note_projection IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let backend = PostgresBackend { pool: pool.clone() };
+        let startup =
+            tokio::spawn(async move { backend.reconcile_materialized::<ProjectedNote<1>>().await });
+        wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
+
+        let repository = crate::PostgresEventRepository { pool };
+        let seed =
+            event_sorcery::JobSeed::new(event_sorcery::JobId::new(), "fixture", json!({}), 0);
+        let published = timeout(Duration::from_secs(5), repository.enqueue(seed)).await;
+        blocker.rollback().await.unwrap();
+        timeout(Duration::from_secs(10), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        published
+            .expect("an unrelated feed writer must finish while unchanged startup waits")
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn overlapping_duplicate_deliveries_apply_the_persisted_event_once(pool: PgPool) {
         let control = projected_pool(pool).await;
         let pool = PgPoolOptions::new()

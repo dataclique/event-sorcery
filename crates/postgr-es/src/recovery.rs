@@ -23,41 +23,42 @@ use crate::{PostgresEventRepository, UnknownCommitOutcome};
 
 pub(crate) struct PostgresRecovery<Entity: EventSourced> {
     transaction: Transaction<'static, Postgres>,
-    feed: Option<FeedAppend>,
+    registration: Registration,
     repository: PostgresEventRepository,
     _entity: PhantomData<fn() -> Entity>,
+}
+
+enum Registration {
+    Current,
+    Record(Option<FeedAppend>),
 }
 
 impl<Entity: EventSourced> PostgresRecovery<Entity> {
     pub(crate) async fn begin(
         pool: &PgPool,
     ) -> Result<(Self, SchemaReconciliation), ReconcileError> {
-        let mut transaction = pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *transaction)
-            .await?;
-        let feed = FeedAppend::lock(&mut transaction, WriteContext::Ordinary).await?;
-        // All entity registrations append to one registry stream. Transaction
-        // locks release on rollback, including cancellation, without pool leakage.
-        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-            .bind(i32::from_be_bytes(*b"ESRC"))
-            .bind(i32::from_be_bytes(*b"SCMA"))
-            .execute(&mut *transaction)
-            .await?;
+        use SchemaReconciliation::{Changed, Unchanged};
+
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let events = repository
-            .official()
-            .get_serialized_events_in(
-                &mut transaction,
-                SchemaRegistry::AGGREGATE_TYPE,
-                SCHEMA_REGISTRY_ID,
-            )
-            .await?;
-        let payloads = events
-            .into_iter()
-            .map(|event| serde_json::to_string(&event.payload))
-            .collect::<Result<Vec<_>, _>>()?;
-        let reconciliation = reconcile_schema::<Entity>(payloads)?;
+        let mut transaction = begin_recovery_transaction(pool).await?;
+        if lock_and_reconcile::<Entity>(&mut transaction, &repository).await? == Unchanged {
+            return Ok((
+                Self {
+                    transaction,
+                    registration: Registration::Current,
+                    repository,
+                    _entity: PhantomData,
+                },
+                Unchanged,
+            ));
+        }
+
+        // A schema change needs both locks. Release the probe before taking the
+        // feed fence so older startups taking the fence first cannot deadlock.
+        transaction.rollback().await?;
+        let mut transaction = begin_recovery_transaction(pool).await?;
+        let feed = FeedAppend::lock(&mut transaction, WriteContext::Ordinary).await?;
+        let reconciliation = lock_and_reconcile::<Entity>(&mut transaction, &repository).await?;
 
         if reconciliation.clears_snapshots(Entity::COMPACTION_POLICY) {
             for history in
@@ -80,10 +81,14 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                 .await?;
         }
 
+        let registration = match reconciliation {
+            Changed => Registration::Record(feed),
+            Unchanged => Registration::Current,
+        };
         Ok((
             Self {
                 transaction,
-                feed,
+                registration,
                 repository,
                 _entity: PhantomData,
             },
@@ -105,9 +110,9 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
     }
 
     pub(crate) async fn finish(mut self) -> Result<(), ReconcileError> {
-        {
+        if let Registration::Record(feed) = self.registration {
             let repository = RegistryRepository {
-                transaction: Mutex::new((&mut self.transaction, self.feed)),
+                transaction: Mutex::new((&mut self.transaction, feed)),
                 repository: &self.repository,
             };
             register_schema::<Entity, _>(repository).await?;
@@ -119,6 +124,41 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         }
         Ok(())
     }
+}
+
+async fn begin_recovery_transaction(
+    pool: &PgPool,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *transaction)
+        .await?;
+    Ok(transaction)
+}
+
+async fn lock_and_reconcile<Entity: EventSourced>(
+    transaction: &mut Transaction<'static, Postgres>,
+    repository: &PostgresEventRepository,
+) -> Result<SchemaReconciliation, ReconcileError> {
+    // All entity registrations append to one registry stream.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(i32::from_be_bytes(*b"ESRC"))
+        .bind(i32::from_be_bytes(*b"SCMA"))
+        .execute(&mut **transaction)
+        .await?;
+    let events = repository
+        .official()
+        .get_serialized_events_in(
+            transaction,
+            SchemaRegistry::AGGREGATE_TYPE,
+            SCHEMA_REGISTRY_ID,
+        )
+        .await?;
+    let payloads = events
+        .into_iter()
+        .map(|event| serde_json::to_string(&event.payload))
+        .collect::<Result<Vec<_>, _>>()?;
+    reconcile_schema::<Entity>(payloads)
 }
 
 struct RegistryRepository<'connection> {
