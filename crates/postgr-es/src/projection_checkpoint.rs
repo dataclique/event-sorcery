@@ -995,15 +995,17 @@ mod tests {
                 ..configuration()
             },
         };
-        let result = event_sorcery::projection_processor::CatchUpStorage::load(
-            &store,
-            RegistrationToken(TOKEN.parse().unwrap()),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(PublishError::IncompatibleConfiguration)),
-            "{result:?}"
-        );
+        let token = RegistrationToken(TOKEN.parse().unwrap());
+        for mode in [
+            super::ConfigurationRead::Verify,
+            super::ConfigurationRead::Recover,
+        ] {
+            let result = store.load_verified(token, mode).await;
+            assert!(
+                matches!(result, Err(PublishError::IncompatibleConfiguration)),
+                "{result:?}"
+            );
+        }
     }
 
     #[sqlx::test(migrations = false)]
