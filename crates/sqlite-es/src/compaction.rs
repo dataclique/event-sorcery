@@ -71,3 +71,25 @@ pub async fn compact_events(
 
     Ok(result.rows_affected())
 }
+
+/// Persist the requirement to archive events of this aggregate type before compaction.
+///
+/// Repeated calls leave the requirement in place. Stop or upgrade older compaction
+/// writers before calling this function; they do not check the requirement.
+///
+/// # Errors
+///
+/// Returns a database error if the requirement could not be recorded.
+pub async fn require_compaction_archive(
+    pool: &SqlitePool,
+    aggregate_type: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO archive_required_compaction (aggregate_type) VALUES (?1)
+         ON CONFLICT (aggregate_type) DO NOTHING",
+    )
+    .bind(aggregate_type)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

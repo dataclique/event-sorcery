@@ -742,11 +742,11 @@ mod tests {
             )
             .await
             .unwrap();
-        sqlx::query("INSERT INTO archive_required_compaction (aggregate_type) VALUES (?1)")
-            .bind(&stream.aggregate_type)
-            .execute(&pool)
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            crate::require_compaction_archive(&pool, &stream.aggregate_type)
+                .await
+                .unwrap();
+        }
 
         for policy in [
             CompactionPolicy::CompactAfterSnapshot,
