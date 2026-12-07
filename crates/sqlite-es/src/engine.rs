@@ -890,6 +890,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_publication_retries_after_reopen_and_preserves_concurrent_appends() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("application.sqlite");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(database)
+            .create_if_missing(true);
+        let open = || {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options.clone())
+        };
+        let pool = open().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        engine.migrate().await.unwrap();
+        let stream = StreamIdentity::new("archive-reopen", "one");
+        let initial = [serialized_event(&stream, 1), serialized_event(&stream, 2)];
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &initial)
+                    .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        crate::require_compaction_archive(&pool, &stream.aggregate_type)
+            .await
+            .unwrap();
+        let selected = prepare_all_archive_events(&pool, &stream).await;
+        let destination = directory.path().join(selected.id());
+        let failure = crate::publish_compaction_archive(
+            &pool,
+            &selected,
+            CompactionPolicy::CompactAfterSnapshot,
+            async |batch| {
+                std::fs::write(&destination, &batch.manifest()[..1])?;
+                Err::<Vec<u8>, _>(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            failure,
+            crate::PublishCompactionArchiveError::Archive(_)
+        ));
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            &selected.manifest()[..1]
+        );
+        assert_eq!(engine.load_events(&stream, None).await.unwrap(), initial);
+
+        std::fs::write(&destination, selected.manifest()).unwrap();
+        pool.close().await;
+        let reopened = open().await.unwrap();
+        let engine = Engine::new(reopened.clone());
+        let resumed = prepare_all_archive_events(&reopened, &stream).await;
+        assert_eq!(resumed, selected);
+        let appended = serialized_event(&stream, 3);
+        let written = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(crate::publish_compaction_archive(
+                &reopened,
+                &resumed,
+                CompactionPolicy::CompactAfterSnapshot,
+                async |_| {
+                    engine
+                        .commit(CommitRequest::new(
+                            stream.clone(),
+                            std::slice::from_ref(&appended),
+                        ))
+                        .await
+                        .unwrap();
+                    std::fs::read(&destination)
+                },
+            )),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(
+            engine.load_events(&stream, None).await.unwrap(),
+            vec![appended]
+        );
+    }
+
+    async fn prepare_all_archive_events(
+        pool: &SqlitePool,
+        stream: &StreamIdentity,
+    ) -> crate::CompactionArchiveBatch {
+        crate::prepare_compaction_archive(
+            pool,
+            &stream.aggregate_type,
+            CompactionPolicy::CompactAfterSnapshot,
+            std::num::NonZeroUsize::new(10).unwrap(),
+            std::num::NonZeroUsize::new(4096).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
     async fn registered_replay_history_cannot_be_compacted_even_after_archival() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool.clone());

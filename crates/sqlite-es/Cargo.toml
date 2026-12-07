@@ -32,6 +32,7 @@ apalis-core.workspace = true
 chrono = "0.4.45"
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 event-sorcery = { workspace = true, features = ["test-support"] }
+tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = [
   "macros",
   "rt-multi-thread",
