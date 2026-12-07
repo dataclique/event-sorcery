@@ -445,9 +445,11 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 report_fenced_settlement(*job_id, settled);
                 Ok(JobSettlementResult::Fenced)
             }
-            SettlementVerdict::Transient(error) | SettlementVerdict::Unconfirmed(error) => {
-                Err(JobRuntimeError::Aggregate(error))
-            }
+            SettlementVerdict::Transient(error) => Err(JobRuntimeError::Aggregate(error)),
+            SettlementVerdict::Unconfirmed(error) => Err(JobRuntimeError::SettlementRefused {
+                job_id: *job_id,
+                source: Box::new(SendError::<JobState>::UnexpectedError(error)),
+            }),
             SettlementVerdict::Rejected(error) => Err(JobRuntimeError::SettlementRefused {
                 job_id: *job_id,
                 source: Box::new(error),
