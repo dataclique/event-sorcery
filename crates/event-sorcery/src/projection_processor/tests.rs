@@ -15,7 +15,8 @@ use super::{
 };
 use crate::{
     CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
-    DependencyDecoder, Dependent, HistoryFault, Never, Nil, Projection, StreamIdentity,
+    DependencyDecoder, Dependent, EntityList, FeedGeneration, HistoryFault, Never, Nil, Projection,
+    StreamIdentity,
 };
 
 struct MissingEnvelope;
@@ -102,6 +103,7 @@ impl IrrelevantPage {
 struct GrowingFeed {
     references: [CommittedEventRef; 3],
     head_reads: AtomicUsize,
+    page_reads: Mutex<Vec<(Option<CommittedPosition>, NonZeroUsize)>>,
 }
 
 impl CommittedEventReader for GrowingFeed {
@@ -144,6 +146,7 @@ impl CommittedEventReader for GrowingFeed {
             self.references[2].position
         };
         assert_eq!(through, expected_boundary);
+        self.page_reads.lock().unwrap().push((after, limit));
         ready(Ok(self.references[start..end]
             .iter()
             .take(limit.get())
@@ -162,7 +165,12 @@ impl CommittedEventReader for GrowingFeed {
                 reference.sequence.get(),
                 "Counter".into(),
                 "Counted".into(),
-                "1".into(),
+                if reference.stream.aggregate_id == "unsupported" {
+                    "0"
+                } else {
+                    "1"
+                }
+                .into(),
                 json!(null),
                 json!({}),
             )));
@@ -184,6 +192,8 @@ enum MemoryError {
     Conflict,
     #[error("publication outcome is unknown")]
     UnknownCommit,
+    #[error("storage rejected the publication")]
+    Rejected,
 }
 
 impl CatchUpStorage for MemoryRow {
@@ -249,7 +259,7 @@ async fn catch_up_publishes_irrelevant_page_once_and_resumes_without_rewriting()
     let expected = PublishedRow {
         version: WriteVersion(NonZeroU64::MIN),
         state: Candidate {
-            generation: crate::FeedGeneration::from_storage(generation),
+            generation: FeedGeneration::from_storage(generation),
             checkpoint: Some(position),
             payload: json!(null),
         },
@@ -266,13 +276,7 @@ async fn catch_up_publishes_irrelevant_page_once_and_resumes_without_rewriting()
     .await;
     assert_eq!(first.unwrap(), expected);
     assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
-    // An operation that read absence before the first publication cannot overwrite it.
-    assert_eq!(
-        store
-            .publish(token, RowFence::Absent, expected.state.clone())
-            .await,
-        Err(MemoryError::Conflict)
-    );
+
     let resumed = catch_up(
         &reader,
         &store,
@@ -283,8 +287,15 @@ async fn catch_up_publishes_irrelevant_page_once_and_resumes_without_rewriting()
     )
     .await;
     assert_eq!(resumed.unwrap(), expected);
+    assert_eq!(store.load(token).await.unwrap(), Some(expected));
+}
 
+#[tokio::test]
+async fn catch_up_rejects_a_stale_registration_before_capturing_the_head() {
+    let (reader, store, expected) = rebuild_fixture();
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
     let stale = RegistrationToken(Ulid::new());
+
     let error = catch_up(
         &reader,
         &store,
@@ -295,11 +306,9 @@ async fn catch_up_publishes_irrelevant_page_once_and_resumes_without_rewriting()
     )
     .await
     .unwrap_err();
-    assert!(matches!(
-        error,
-        super::CatchUpError::Load(MemoryError::Stale)
-    ));
-    assert_eq!(store.load(token).await.unwrap(), Some(expected));
+    assert!(matches!(error, CatchUpError::Load(MemoryError::Stale)));
+    assert_eq!(reader.head_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(store.load(store.token).await.unwrap(), Some(expected));
 }
 
 #[tokio::test]
@@ -314,6 +323,7 @@ async fn catch_up_keeps_one_boundary_across_gaps_and_resumes_on_the_next_run() {
             sequence: NonZeroUsize::MIN,
         }),
         head_reads: AtomicUsize::new(0),
+        page_reads: Mutex::default(),
     };
     let token = RegistrationToken(Ulid::new());
     let store = MemoryRow {
@@ -399,7 +409,7 @@ impl Projection for OrderedCounters {
     fn apply(
         &self,
         payload: &Self::Payload,
-        event: <Self::Dependencies as crate::EntityList>::Event,
+        event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Never> {
         event
             .sync()
@@ -413,22 +423,28 @@ impl Projection for OrderedCounters {
 }
 
 #[tokio::test]
-async fn replay_folds_multiple_events_in_one_page_in_feed_order() {
+async fn replay_preserves_fold_order_across_page_sizes() {
     let (mut feed, _, _) = rebuild_fixture();
     for (reference, id) in feed.references.iter_mut().zip(["third", "first", "last"]) {
         reference.stream = StreamIdentity::new("Counter", id);
     }
     let head = feed.references[1].position;
-    let limit = NonZeroUsize::new(2).unwrap();
     let decoder = DependencyDecoder::new(vec![]).unwrap();
 
-    for rebuilding in [false, true] {
+    for (case, use_rebuild, page_size, expected_version) in [
+        ("catch up in one page", false, 2, 1),
+        ("rebuild in one page", true, 2, 1),
+        ("catch up across pages", false, 1, 2),
+        ("rebuild across pages", true, 1, 1),
+    ] {
+        let limit = NonZeroUsize::new(page_size).unwrap();
         feed.head_reads.store(0, Ordering::Relaxed);
+        feed.page_reads.lock().unwrap().clear();
         let store = MemoryRow {
             token: RegistrationToken(Ulid::new()),
             row: Mutex::new(None),
         };
-        let published = if rebuilding {
+        let published = if use_rebuild {
             rebuild(
                 &feed,
                 &store,
@@ -449,11 +465,25 @@ async fn replay_folds_multiple_events_in_one_page_in_feed_order() {
             )
             .await
         }
-        .unwrap();
-        assert_eq!(published.version, WriteVersion(NonZeroU64::MIN));
-        assert_eq!(published.state.checkpoint, Some(head));
-        assert_eq!(published.state.payload, json!(["third", "first"]));
-        assert_eq!(store.load(store.token).await.unwrap(), Some(published));
+        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+
+        let mut expected_reads = vec![(None, limit)];
+        if limit == NonZeroUsize::MIN {
+            expected_reads.push((Some(feed.references[0].position), limit));
+        }
+        assert_eq!(*feed.page_reads.lock().unwrap(), expected_reads, "{case}");
+        assert_eq!(
+            published.version,
+            WriteVersion(NonZeroU64::new(expected_version).unwrap()),
+            "{case}"
+        );
+        assert_eq!(published.state.checkpoint, Some(head), "{case}");
+        assert_eq!(published.state.payload, json!(["third", "first"]), "{case}");
+        assert_eq!(
+            store.load(store.token).await.unwrap(),
+            Some(published),
+            "{case}"
+        );
     }
 }
 
@@ -468,7 +498,7 @@ impl Projection for Total {
     fn apply(
         &self,
         payload: &u64,
-        event: <Self::Dependencies as crate::EntityList>::Event,
+        event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<u64, Never> {
         event
             .sync()
@@ -525,6 +555,126 @@ async fn catch_up_resumes_folding_from_the_last_durable_payload() {
     assert_eq!(store.load(token).await.unwrap(), Some(resumed));
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("counter rejected its input")]
+struct RejectedCounter;
+
+struct RejectingCounters<'observed>(&'observed AtomicUsize);
+
+crate::deps!(RejectingCounters<'_>, [Counter]);
+
+impl Projection for RejectingCounters<'_> {
+    type Payload = Vec<String>;
+    type Error = RejectedCounter;
+
+    fn apply(
+        &self,
+        payload: &Self::Payload,
+        event: <Self::Dependencies as EntityList>::Event,
+    ) -> Result<Self::Payload, Self::Error> {
+        event
+            .sync()
+            .on(|id, Counted| {
+                if id == "rejected" {
+                    return Err(RejectedCounter);
+                }
+                let mut updated = payload.clone();
+                updated.push(id);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(updated)
+            })
+            .exhaustive()
+    }
+}
+
+#[tokio::test]
+async fn replay_keeps_only_completed_publications_after_decode_or_fold_failure() {
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    for (page_size, use_rebuild, rejected_id) in [1, 2].into_iter().flat_map(|size| {
+        [
+            (false, "rejected"),
+            (true, "rejected"),
+            (false, "unsupported"),
+            (true, "unsupported"),
+        ]
+        .map(|(rebuild, id)| (size, rebuild, id))
+    }) {
+        let (mut feed, store, mut original) = rebuild_fixture();
+        feed.references[0].stream = StreamIdentity::new("Counter", "accepted");
+        feed.references[1].stream = StreamIdentity::new("Counter", rejected_id);
+        original.state.payload = json!(["saved"]);
+        *store.row.lock().unwrap() = Some(original.clone());
+        let completed_folds = AtomicUsize::new(0);
+        let model = RejectingCounters(&completed_folds);
+        let limit = NonZeroUsize::new(page_size).unwrap();
+
+        let result = if use_rebuild {
+            rebuild(&feed, &store, store.token, &model, &decoder, limit).await
+        } else {
+            catch_up(&feed, &store, store.token, &model, &decoder, limit).await
+        };
+
+        let rejected = &feed.references[1];
+        match result.unwrap_err() {
+            CatchUpError::Replay(ReplayError::Fold {
+                position,
+                source: RejectedCounter,
+            }) => {
+                assert_eq!(rejected_id, "rejected");
+                assert_eq!(position, rejected.position);
+            }
+            CatchUpError::Replay(ReplayError::Decode { position, source }) => {
+                assert_eq!(rejected_id, "unsupported");
+                assert_eq!(position, rejected.position);
+                assert!(matches!(
+                    *source,
+                    crate::DependencyDecodeError::UnsupportedVersion {
+                        stream, sequence: 1, event_type, version,
+                    } if stream == rejected.stream && event_type == "Counted" && version == "0"
+                ));
+            }
+            error => panic!("expected positioned replay failure: {error:?}"),
+        }
+        assert_eq!(completed_folds.load(Ordering::Relaxed), 1);
+        let expected = if !use_rebuild && page_size == 1 {
+            PublishedRow {
+                version: WriteVersion(NonZeroU64::new(2).unwrap()),
+                state: Candidate {
+                    checkpoint: Some(feed.references[0].position),
+                    payload: json!(["saved", "accepted"]),
+                    ..original.state
+                },
+            }
+        } else {
+            original
+        };
+        assert_eq!(store.load(store.token).await.unwrap(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn catch_up_refuses_unreadable_saved_payload_without_publishing() {
+    let (feed, store, original) = rebuild_fixture();
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    let error = catch_up(
+        &feed,
+        &store,
+        store.token,
+        &OrderedCounters,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap_err();
+
+    let CatchUpError::DecodePayload(source) = error else {
+        panic!("expected an unreadable saved payload: {error:?}");
+    };
+    assert_eq!(source.classify(), serde_json::error::Category::Data);
+    assert_eq!(store.load(store.token).await.unwrap(), Some(original));
+}
+
 struct LaterPage<BeforeEnvelope> {
     feed: GrowingFeed,
     before_envelope: BeforeEnvelope,
@@ -572,11 +722,12 @@ fn rebuild_fixture() -> (GrowingFeed, MemoryRow, PublishedRow) {
             sequence: NonZeroUsize::MIN,
         }),
         head_reads: AtomicUsize::new(0),
+        page_reads: Mutex::default(),
     };
     let original = PublishedRow {
         version: WriteVersion(NonZeroU64::MIN),
         state: Candidate {
-            generation: crate::FeedGeneration::from_storage(generation),
+            generation: FeedGeneration::from_storage(generation),
             checkpoint: None,
             payload: json!(null),
         },
@@ -610,21 +761,277 @@ async fn rebuild_later_page_failure_preserves_the_published_row() {
 
     assert!(matches!(
         error,
-        super::CatchUpError::Replay(ReplayError::Envelope { position, .. }) if position == missing
+        CatchUpError::Replay(ReplayError::Envelope { position, .. }) if position == missing
     ));
     assert_eq!(store.load(store.token).await.unwrap(), Some(original));
 }
 
+struct PausedPublication<'fixture> {
+    store: &'fixture MemoryRow,
+    pause_at: RowFence,
+    paused: &'fixture Notify,
+}
+
+impl CatchUpStorage for PausedPublication<'_> {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        self.store.load(token).await
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        if fence == self.pause_at {
+            self.paused.notify_one();
+            std::future::pending().await
+        } else {
+            self.store.publish(token, fence, candidate).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_pending_publication_keeps_only_completed_pages() {
+    for use_rebuild in [false, true] {
+        let (mut feed, store, mut original) = rebuild_fixture();
+        feed.references[0].stream = StreamIdentity::new("Counter", "first");
+        original.state.payload = json!([]);
+        *store.row.lock().unwrap() = Some(original.clone());
+        let first = feed.references[0].position;
+        let paused = Notify::new();
+        let pause_version = if use_rebuild {
+            original.version
+        } else {
+            WriteVersion(NonZeroU64::new(2).unwrap())
+        };
+        let storage = PausedPublication {
+            store: &store,
+            pause_at: RowFence::At(pause_version),
+            paused: &paused,
+        };
+        let decoder = DependencyDecoder::new(vec![]).unwrap();
+        let run = async {
+            if use_rebuild {
+                rebuild(
+                    &feed,
+                    &storage,
+                    store.token,
+                    &OrderedCounters,
+                    &decoder,
+                    NonZeroUsize::MIN,
+                )
+                .await
+            } else {
+                catch_up(
+                    &feed,
+                    &storage,
+                    store.token,
+                    &OrderedCounters,
+                    &decoder,
+                    NonZeroUsize::MIN,
+                )
+                .await
+            }
+        };
+        let mut run = Box::pin(run);
+        tokio::select! {
+            result = &mut run => panic!("replay returned before cancellation: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified()) => {
+                result.expect("replay did not reach the pending publication");
+            }
+        }
+        drop(run);
+
+        let expected = if use_rebuild {
+            original
+        } else {
+            PublishedRow {
+                version: WriteVersion(NonZeroU64::new(2).unwrap()),
+                state: Candidate {
+                    checkpoint: Some(first),
+                    payload: json!(["first"]),
+                    ..original.state
+                },
+            }
+        };
+        assert_eq!(store.load(store.token).await.unwrap(), Some(expected));
+    }
+}
+
 #[tokio::test]
 async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
-    let (feed, store, original) = rebuild_fixture();
+    for (case, has_row) in [("first publication", false), ("existing row", true)] {
+        let (feed, store, original) = rebuild_fixture();
+        let original_row = has_row.then_some(original);
+        if !has_row {
+            *store.row.lock().unwrap() = None;
+        }
+        let waiting = Notify::new();
+        let resume = Notify::new();
+        let catch_up_reader = GrowingFeed {
+            references: feed.references.clone(),
+            head_reads: AtomicUsize::new(1),
+            page_reads: Mutex::default(),
+        };
+        let newer_position = catch_up_reader.references[2].position;
+        let reader = LaterPage {
+            feed,
+            before_envelope: |_| async {
+                waiting.notify_one();
+                resume.notified().await;
+                Ok(())
+            },
+        };
+        let decoder = DependencyDecoder::new(vec![]).unwrap();
+        let (rebuild_result, newer) = tokio::join!(
+            rebuild(
+                &reader,
+                &store,
+                store.token,
+                &NoDependencies,
+                &decoder,
+                NonZeroUsize::MIN,
+            ),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+                    .await
+                    .expect("rebuild did not reach the second envelope");
+                assert_eq!(store.load(store.token).await.unwrap(), original_row);
+                let newer = catch_up(
+                    &catch_up_reader,
+                    &store,
+                    store.token,
+                    &NoDependencies,
+                    &decoder,
+                    NonZeroUsize::MIN,
+                )
+                .await
+                .unwrap();
+                resume.notify_one();
+                newer
+            }
+        );
+
+        assert!(
+            matches!(
+                rebuild_result,
+                Err(CatchUpError::Publish(MemoryError::Conflict))
+            ),
+            "{case}: {rebuild_result:?}"
+        );
+        assert_eq!(newer.state.checkpoint, Some(newer_position), "{case}");
+        assert_eq!(
+            store.load(store.token).await.unwrap(),
+            Some(newer),
+            "{case}"
+        );
+    }
+}
+
+struct RejectSecondPublication<'fixture> {
+    store: &'fixture MemoryRow,
+    attempts: AtomicUsize,
+}
+
+impl CatchUpStorage for RejectSecondPublication<'_> {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        self.store.load(token).await
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        if self.attempts.fetch_add(1, Ordering::Relaxed) == 1 {
+            return Err(MemoryError::Rejected);
+        }
+        self.store.publish(token, fence, candidate).await
+    }
+}
+
+#[tokio::test]
+async fn catch_up_stops_after_a_definitive_publication_rejection() {
+    let (mut feed, store, original) = rebuild_fixture();
+    for (reference, id) in feed.references.iter_mut().zip(["first", "second", "third"]) {
+        reference.stream = StreamIdentity::new("Counter", id);
+    }
+    feed.head_reads.store(1, Ordering::Relaxed);
+    *store.row.lock().unwrap() = None;
+    let storage = RejectSecondPublication {
+        store: &store,
+        attempts: AtomicUsize::new(0),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    let result = catch_up(
+        &feed,
+        &storage,
+        store.token,
+        &OrderedCounters,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(CatchUpError::Publish(MemoryError::Rejected))
+    ));
+    assert_eq!(storage.attempts.load(Ordering::Relaxed), 2);
+    let first = feed.references[0].position;
+    assert_eq!(
+        *feed.page_reads.lock().unwrap(),
+        [(None, NonZeroUsize::MIN), (Some(first), NonZeroUsize::MIN)]
+    );
+    assert_eq!(
+        store.load(store.token).await.unwrap(),
+        Some(PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: Some(first),
+                payload: json!(["first"]),
+                ..original.state
+            },
+        })
+    );
+}
+
+struct ReplaceableRegistration(tokio::sync::Mutex<MemoryRow>);
+
+impl CatchUpStorage for ReplaceableRegistration {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        self.0.lock().await.load(token).await
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        self.0.lock().await.publish(token, fence, candidate).await
+    }
+}
+
+#[tokio::test]
+async fn rebuild_cannot_publish_after_its_registration_is_replaced() {
+    let (mut feed, store, original) = rebuild_fixture();
+    feed.references[0].stream = StreamIdentity::new("Counter", "first");
+    let old_token = store.token;
+    let new_token = RegistrationToken(Ulid::new());
+    let storage = ReplaceableRegistration(tokio::sync::Mutex::new(store));
     let waiting = Notify::new();
     let resume = Notify::new();
-    let catch_up_reader = GrowingFeed {
-        references: feed.references.clone(),
-        head_reads: AtomicUsize::new(1),
-    };
-    let newer_position = catch_up_reader.references[2].position;
     let reader = LaterPage {
         feed,
         before_envelope: |_| async {
@@ -634,41 +1041,30 @@ async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
         },
     };
     let decoder = DependencyDecoder::new(vec![]).unwrap();
-    let (rebuild_result, newer) = tokio::join!(
+
+    let (result, ()) = tokio::join!(
         rebuild(
             &reader,
-            &store,
-            store.token,
-            &NoDependencies,
+            &storage,
+            old_token,
+            &OrderedCounters,
             &decoder,
             NonZeroUsize::MIN,
         ),
         async {
             tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
                 .await
-                .expect("rebuild did not reach the second envelope");
-            assert_eq!(store.load(store.token).await.unwrap(), Some(original));
-            let newer = catch_up(
-                &catch_up_reader,
-                &store,
-                store.token,
-                &NoDependencies,
-                &decoder,
-                NonZeroUsize::MIN,
-            )
-            .await
-            .unwrap();
+                .expect("rebuild did not load its original registration and start replay");
+            storage.0.lock().await.token = new_token;
             resume.notify_one();
-            newer
         }
     );
 
     assert!(matches!(
-        rebuild_result.unwrap_err(),
-        super::CatchUpError::Publish(MemoryError::Conflict)
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::Stale)
     ));
-    assert_eq!(newer.state.checkpoint, Some(newer_position));
-    assert_eq!(store.load(store.token).await.unwrap(), Some(newer));
+    assert_eq!(storage.load(new_token).await.unwrap(), Some(original));
 }
 
 enum UnacknowledgedPublication {
@@ -696,12 +1092,11 @@ impl UncertainStore {
         }
     }
 
-    async fn commit_pending(&self) -> WriteVersion {
+    async fn commit_pending(&self) -> Result<WriteVersion, MemoryError> {
         let (fence, candidate) = self.pending.lock().unwrap().take().unwrap();
         self.durable
             .publish(self.durable.token, fence, candidate)
             .await
-            .unwrap()
     }
 }
 
@@ -794,6 +1189,74 @@ async fn rebuild_after_unconfirmed_abort_rereads_and_captures_a_fresh_head() {
         [original.version, original.version]
     );
     assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn catch_up_restarts_from_its_own_unacknowledged_page() {
+    let (mut feed, durable, mut original) = rebuild_fixture();
+    for (reference, id) in feed.references.iter_mut().zip(["first", "second", "third"]) {
+        reference.stream = StreamIdentity::new("Counter", id);
+    }
+    original.state.payload = json!([]);
+    *durable.row.lock().unwrap() = Some(original.clone());
+    let store = UncertainStore::new(durable, UnacknowledgedPublication::Commit);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let run = || {
+        catch_up(
+            &feed,
+            &store,
+            token,
+            &OrderedCounters,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+    };
+    let first_fence = RowFence::At(original.version);
+
+    assert!(matches!(
+        run().await.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(feed.head_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(*store.attempts.lock().unwrap(), [first_fence]);
+    let first_page = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            checkpoint: Some(feed.references[0].position),
+            payload: json!(["first"]),
+            ..original.state
+        },
+    };
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(first_page.clone())
+    );
+
+    let resumed = run().await.unwrap();
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(4).unwrap()),
+        state: Candidate {
+            checkpoint: Some(feed.references[2].position),
+            payload: json!(["first", "second", "third"]),
+            ..original.state
+        },
+    };
+    assert_eq!(resumed, expected);
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+    assert_eq!(feed.head_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *store.loads.lock().unwrap(),
+        [original.version, first_page.version]
+    );
+    assert_eq!(
+        *store.attempts.lock().unwrap(),
+        [
+            first_fence,
+            RowFence::At(first_page.version),
+            RowFence::At(WriteVersion(NonZeroU64::new(3).unwrap()))
+        ]
+    );
 }
 
 #[tokio::test]
@@ -892,7 +1355,7 @@ async fn rebuild_recovery_loses_its_reread_fence_to_a_late_original_commit() {
                 store.durable.load(token).await.unwrap(),
                 Some(original.clone())
             );
-            assert_eq!(store.commit_pending().await, expected.version);
+            assert_eq!(store.commit_pending().await, Ok(expected.version));
             Ok(())
         },
     };
@@ -917,7 +1380,52 @@ async fn rebuild_recovery_loses_its_reread_fence_to_a_late_original_commit() {
     assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
 }
 
-struct EmptyFeed(crate::FeedGeneration);
+#[tokio::test]
+async fn late_unacknowledged_publication_loses_to_newer_rebuild() {
+    let (reader, store, original) = uncertain_fixture(UnacknowledgedPublication::InFlight);
+    let token = store.durable.token;
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let run = || {
+        rebuild(
+            &reader,
+            &store,
+            token,
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+    };
+
+    assert!(matches!(
+        run().await.unwrap_err(),
+        CatchUpError::Publish(MemoryError::UnknownCommit)
+    ));
+    assert_eq!(
+        store.durable.load(token).await.unwrap(),
+        Some(original.clone())
+    );
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::new(2).unwrap()),
+        state: Candidate {
+            checkpoint: Some(reader.references[2].position),
+            payload: json!(null),
+            ..original.state
+        },
+    };
+    assert_eq!(run().await.unwrap(), expected);
+    assert_eq!(store.commit_pending().await, Err(MemoryError::Conflict));
+    assert_eq!(
+        *store.attempts.lock().unwrap(),
+        [
+            RowFence::At(original.version),
+            RowFence::At(original.version)
+        ]
+    );
+    assert_eq!(store.durable.load(token).await.unwrap(), Some(expected));
+}
+
+struct EmptyFeed(FeedGeneration);
 
 impl CommittedEventReader for EmptyFeed {
     type Error = Never;
@@ -946,9 +1454,9 @@ impl CommittedEventReader for EmptyFeed {
 }
 
 #[tokio::test]
-async fn empty_feed_publishes_default_once_and_rejects_incompatible_saved_state() {
+async fn empty_feed_publishes_default_once() {
     let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-    let reader = EmptyFeed(crate::FeedGeneration::from_storage(generation));
+    let reader = EmptyFeed(FeedGeneration::from_storage(generation));
     let token = RegistrationToken(Ulid::new());
     let store = MemoryRow {
         token,
@@ -978,24 +1486,41 @@ async fn empty_feed_publishes_default_once_and_rejects_incompatible_saved_state(
         assert_eq!(result, expected);
         assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
     }
+}
 
+#[tokio::test]
+async fn empty_feed_rejects_incompatible_saved_state() {
+    let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+    let reader = EmptyFeed(FeedGeneration::from_storage(generation));
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let token = RegistrationToken(Ulid::new());
     let foreign = "c5800eb4-795a-41ce-96bc-8fa5489c7a98".parse().unwrap();
-    for (saved_generation, checkpoint) in [
-        (crate::FeedGeneration::from_storage(foreign), None),
+
+    for (case, saved_generation, checkpoint) in [
         (
+            "foreign generation",
+            FeedGeneration::from_storage(foreign),
+            None,
+        ),
+        (
+            "checkpoint against an empty head",
             reader.0,
             Some(CommittedPosition::from_storage(generation, 9).unwrap()),
         ),
     ] {
         let incompatible = PublishedRow {
-            version: expected.version,
+            version: WriteVersion(NonZeroU64::MIN),
             state: Candidate {
                 generation: saved_generation,
                 checkpoint,
                 payload: json!(null),
             },
         };
-        *store.row.lock().unwrap() = Some(incompatible.clone());
+        let store = MemoryRow {
+            token,
+            row: Mutex::new(Some(incompatible.clone())),
+        };
+
         let error = catch_up(
             &reader,
             &store,
@@ -1006,8 +1531,15 @@ async fn empty_feed_publishes_default_once_and_rejects_incompatible_saved_state(
         )
         .await
         .unwrap_err();
-        assert!(matches!(error, super::CatchUpError::IncompatibleCheckpoint));
-        assert_eq!(store.load(token).await.unwrap(), Some(incompatible));
+        assert!(
+            matches!(error, CatchUpError::IncompatibleCheckpoint),
+            "{case}: {error:?}"
+        );
+        assert_eq!(
+            store.load(token).await.unwrap(),
+            Some(incompatible),
+            "{case}"
+        );
     }
 }
 
@@ -1038,7 +1570,7 @@ impl Projection for UnreloadableDefault {
 #[tokio::test]
 async fn catch_up_and_rebuild_refuse_to_publish_unreloadable_payloads() {
     let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-    let reader = EmptyFeed(crate::FeedGeneration::from_storage(generation));
+    let reader = EmptyFeed(FeedGeneration::from_storage(generation));
     let token = RegistrationToken(Ulid::new());
     let decoder = DependencyDecoder::new(vec![]).unwrap();
     for rebuilding in [false, true] {
@@ -1126,21 +1658,29 @@ impl<'de> serde::Deserialize<'de> for OwnedString {
 }
 
 impl Dependent for OwnedStringDefault {
-    type Dependencies = Nil;
+    type Dependencies = crate::deps![Counter];
 }
 
 impl Projection for OwnedStringDefault {
     type Payload = OwnedString;
     type Error = Never;
 
-    fn apply(&self, _payload: &OwnedString, event: Never) -> Result<OwnedString, Never> {
-        match event {}
+    fn apply(
+        &self,
+        payload: &OwnedString,
+        event: <Self::Dependencies as EntityList>::Event,
+    ) -> Result<OwnedString, Never> {
+        let OwnedString(saved) = payload;
+        event
+            .sync()
+            .on(|id, Counted| Ok(OwnedString(format!("{saved}/{id}"))))
+            .exhaustive()
     }
 }
 
 #[tokio::test]
 async fn checkpoint_guard_accepts_the_same_owned_string_as_resume() {
-    let reader = EmptyFeed(crate::FeedGeneration::from_storage(
+    let reader = EmptyFeed(FeedGeneration::from_storage(
         "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
     ));
     let store = MemoryRow {
@@ -1159,8 +1699,19 @@ async fn checkpoint_guard_accepts_the_same_owned_string_as_resume() {
     .await
     .unwrap();
     assert_eq!(published.state.payload, json!("ready"));
+    let saved = PublishedRow {
+        state: Candidate {
+            payload: json!("persisted"),
+            ..published.state
+        },
+        ..published
+    };
+    *store.row.lock().unwrap() = Some(saved);
+    let (mut feed, _, _) = rebuild_fixture();
+    feed.references[1].stream = StreamIdentity::new("Counter", "next");
+
     let resumed = catch_up(
-        &reader,
+        &feed,
         &store,
         store.token,
         &OwnedStringDefault,
@@ -1169,54 +1720,129 @@ async fn checkpoint_guard_accepts_the_same_owned_string_as_resume() {
     )
     .await
     .unwrap();
-    assert_eq!(resumed, published);
+    assert_eq!(resumed.state.payload, json!("persisted/next"));
+    assert_eq!(resumed.state.checkpoint, Some(feed.references[1].position));
+    assert_eq!(store.load(store.token).await.unwrap(), Some(resumed));
 }
 
-struct LossyDefault;
+struct PendingProjection<const START_PENDING: bool>;
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
-struct LossyPayload {
+struct LossyPayload<const START_PENDING: bool> {
     #[serde(skip)]
     pending: bool,
 }
 
-impl Default for LossyPayload {
+impl<const START_PENDING: bool> Default for LossyPayload<START_PENDING> {
     fn default() -> Self {
-        Self { pending: true }
+        Self {
+            pending: START_PENDING,
+        }
     }
 }
 
-impl Dependent for LossyDefault {
-    type Dependencies = Nil;
+impl<const START_PENDING: bool> Dependent for PendingProjection<START_PENDING> {
+    type Dependencies = crate::deps![Counter];
 }
 
-impl Projection for LossyDefault {
-    type Payload = LossyPayload;
+impl<const START_PENDING: bool> Projection for PendingProjection<START_PENDING> {
+    type Payload = LossyPayload<START_PENDING>;
     type Error = Never;
 
-    fn apply(&self, _payload: &LossyPayload, event: Never) -> Result<LossyPayload, Never> {
-        match event {}
+    fn apply(
+        &self,
+        _payload: &Self::Payload,
+        event: <Self::Dependencies as EntityList>::Event,
+    ) -> Result<Self::Payload, Never> {
+        event
+            .sync()
+            .on(|id, Counted| {
+                Ok(LossyPayload {
+                    pending: id == "pending",
+                })
+            })
+            .exhaustive()
+    }
+}
+
+#[tokio::test]
+async fn only_published_prefixes_must_round_trip() {
+    let (mut feed, store, original) = rebuild_fixture();
+    feed.references[0].stream = StreamIdentity::new("Counter", "pending");
+    feed.references[1].stream = StreamIdentity::new("Counter", "settled");
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let token = store.token;
+    *store.row.lock().unwrap() = None;
+
+    let result = catch_up(
+        &feed,
+        &store,
+        token,
+        &PendingProjection::<false>,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(result, Err(CatchUpError::LossyPayload)));
+    assert_eq!(store.load(token).await.unwrap(), None);
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::MIN),
+        state: Candidate {
+            checkpoint: Some(feed.references[1].position),
+            payload: json!({}),
+            ..original.state
+        },
+    };
+    for use_rebuild in [false, true] {
+        feed.head_reads.store(0, Ordering::Relaxed);
+        *store.row.lock().unwrap() = None;
+        let published = if use_rebuild {
+            rebuild(
+                &feed,
+                &store,
+                token,
+                &PendingProjection::<false>,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+        } else {
+            let two = NonZeroUsize::new(2).unwrap();
+            catch_up(
+                &feed,
+                &store,
+                token,
+                &PendingProjection::<false>,
+                &decoder,
+                two,
+            )
+            .await
+        }
+        .unwrap();
+        assert_eq!(published, expected);
+        assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
     }
 }
 
 #[tokio::test]
 async fn catch_up_and_rebuild_reject_lossy_checkpoints() {
-    let reader = EmptyFeed(crate::FeedGeneration::from_storage(
+    let reader = EmptyFeed(FeedGeneration::from_storage(
         "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
     ));
-    let token = RegistrationToken(Ulid::new());
-    let store = MemoryRow {
-        token,
-        row: Mutex::new(None),
-    };
     let decoder = DependencyDecoder::new(vec![]).unwrap();
-    for rebuilding in [false, true] {
-        let result = if rebuilding {
+    for (case, use_rebuild) in [("catch up", false), ("rebuild", true)] {
+        let token = RegistrationToken(Ulid::new());
+        let store = MemoryRow {
+            token,
+            row: Mutex::new(None),
+        };
+        let result = if use_rebuild {
             rebuild(
                 &reader,
                 &store,
                 token,
-                &LossyDefault,
+                &PendingProjection::<true>,
                 &decoder,
                 NonZeroUsize::MIN,
             )
@@ -1226,14 +1852,17 @@ async fn catch_up_and_rebuild_reject_lossy_checkpoints() {
                 &reader,
                 &store,
                 token,
-                &LossyDefault,
+                &PendingProjection::<true>,
                 &decoder,
                 NonZeroUsize::MIN,
             )
             .await
         };
-        assert!(matches!(result, Err(CatchUpError::LossyPayload)));
-        assert_eq!(store.load(token).await.unwrap(), None);
+        assert!(
+            matches!(result, Err(CatchUpError::LossyPayload)),
+            "{case}: {result:?}"
+        );
+        assert_eq!(store.load(token).await.unwrap(), None, "{case}");
     }
 }
 
