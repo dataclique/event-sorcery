@@ -897,6 +897,69 @@ async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
     assert_eq!(store.load(store.token).await.unwrap(), Some(newer));
 }
 
+struct ReplaceableRegistration(tokio::sync::Mutex<MemoryRow>);
+
+impl CatchUpStorage for ReplaceableRegistration {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        self.0.lock().await.load(token).await
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        self.0.lock().await.publish(token, fence, candidate).await
+    }
+}
+
+#[tokio::test]
+async fn rebuild_cannot_publish_after_its_registration_is_replaced() {
+    let (mut feed, store, original) = rebuild_fixture();
+    feed.references[0].stream = StreamIdentity::new("Counter", "first");
+    let old_token = store.token;
+    let new_token = RegistrationToken(Ulid::new());
+    let storage = ReplaceableRegistration(tokio::sync::Mutex::new(store));
+    let waiting = Notify::new();
+    let resume = Notify::new();
+    let reader = LaterPage {
+        feed,
+        before_envelope: |_| async {
+            waiting.notify_one();
+            resume.notified().await;
+            Ok(())
+        },
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    let (result, ()) = tokio::join!(
+        rebuild(
+            &reader,
+            &storage,
+            old_token,
+            &OrderedCounters,
+            &decoder,
+            NonZeroUsize::MIN,
+        ),
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+                .await
+                .expect("rebuild did not load its original registration and start replay");
+            storage.0.lock().await.token = new_token;
+            resume.notify_one();
+        }
+    );
+
+    assert!(matches!(
+        result.unwrap_err(),
+        CatchUpError::Publish(MemoryError::Stale)
+    ));
+    assert_eq!(storage.load(new_token).await.unwrap(), Some(original));
+}
+
 enum UnacknowledgedPublication {
     Abort,
     Commit,
