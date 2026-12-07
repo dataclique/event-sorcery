@@ -121,8 +121,11 @@ schema downgrades. Changing any of those schema-bound semantics requires a
 higher projection schema version, even if the JSON shape stays the same or the
 configuration revision changes. Changing only the immutable inputs to the same
 definition requires a new configuration revision and may retain the schema
-version. A different Rust payload type may keep the same schema version only if
-it preserves the genesis value and all other schema-bound semantics.
+version. The caller must assign a higher version to a definition that changes
+those semantics. A different Rust payload type may keep the same schema version
+only if it preserves genesis and all other schema-bound semantics. The adapter
+checks the declared identity and stored metadata; it does not prove semantic
+equivalence of caller-supplied definitions.
 
 ### Configuration cutover
 
@@ -339,11 +342,12 @@ durable reread observes the committed row without attributing the write to the
 attempt, and no later publication commits while the stop is in effect.
 
 Verify that a cutover to a different Rust payload type can keep the schema
-version when genesis and all other schema-bound semantics are unchanged. Repeat
-with the same JSON shape but a different genesis value; the same schema version
-must be refused. Changes to the fold or an upcaster likewise require a higher
-schema version. Changing only immutable inputs can cut over under the same
-schema with a new configuration revision.
+version when genesis and all other schema-bound semantics are unchanged. For a
+replacement with the same JSON shape but a different genesis value, declare a
+higher schema version and verify that cutover publishes that version and the new
+genesis payload on an empty feed. Changes to the fold or an upcaster likewise
+require a higher schema version. Changing only immutable inputs can cut over
+under the same schema with a new configuration revision.
 
 Exercise a reread that sees old state before the original uncertain publication
 wins; the new candidate must lose its fence. Race cutover against old catch-up,
