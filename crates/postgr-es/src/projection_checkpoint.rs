@@ -1381,7 +1381,7 @@ mod tests {
         .await
         .unwrap();
 
-        let saved = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let saved = tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(async {
         let before_cancellation = observer.load().await.unwrap();
         {
             let mut pending = std::pin::pin!(rebuild.rebuild());
@@ -1438,7 +1438,7 @@ mod tests {
         ));
         assert_eq!(observer.load().await.unwrap(), Some(winner.clone()));
         Some(winner)
-        })
+        }))
         .await
         .expect("paused rebuild races did not complete");
 
