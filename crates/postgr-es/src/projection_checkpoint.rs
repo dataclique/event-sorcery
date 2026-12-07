@@ -568,6 +568,11 @@ async fn load_checkpoint(
     Ok(row)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static PAUSE_CHECKPOINT_COMMIT: std::sync::Arc<tokio::sync::Notify>;
+}
+
 async fn advance_checkpoint(
     pool: &PgPool,
     projection_id: &str,
@@ -619,6 +624,13 @@ async fn advance_checkpoint(
         count => return Err(PublishError::UnexpectedRowCount(count)),
     }
     verify_stored_payload(&mut transaction, projection_id, &table, &candidate.payload).await?;
+    #[cfg(test)]
+    if PAUSE_CHECKPOINT_COMMIT
+        .try_with(|signal| signal.notify_one())
+        .is_ok()
+    {
+        std::future::pending::<()>().await;
+    }
     transaction
         .commit()
         .await
@@ -1530,6 +1542,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(observer.load().await.unwrap(), saved);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn cancelled_rebuild_rolls_back_the_written_checkpoint_before_commit(pool: PgPool) {
+        provision(&pool).await;
+        let generation =
+            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
+        publish_first(
+            &pool,
+            ID,
+            TOKEN,
+            &FirstCheckpoint {
+                generation,
+                position: None,
+                payload: json!(41),
+            },
+        )
+        .await
+        .unwrap();
+        let adapter = super::PostgresProjectionAdapter::bind(
+            pool,
+            ID,
+            super::RegistrationToken(TOKEN.parse().unwrap()),
+            EmptyFeed(generation),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| recover_without_upcasters(Totals),
+        )
+        .await
+        .unwrap();
+        let original = adapter.load().await.unwrap().unwrap();
+        let written = std::sync::Arc::new(tokio::sync::Notify::new());
+        let deadline = std::time::Duration::from_secs(5);
+        {
+            let mut pending =
+                Box::pin(super::PAUSE_CHECKPOINT_COMMIT.scope(written.clone(), adapter.rebuild()));
+            tokio::select! {
+                result = &mut pending => panic!("rebuild finished before cancellation: {result:?}"),
+                signal = tokio::time::timeout(deadline, written.notified()) => {
+                    signal.expect("rebuild must write its checkpoint before cancellation");
+                }
+            }
+            assert_eq!(adapter.load().await.unwrap(), Some(original.clone()));
+        }
+        assert_eq!(adapter.load().await.unwrap(), Some(original));
+        let rebuilt = tokio::time::timeout(deadline, Box::pin(adapter.rebuild()))
+            .await
+            .expect("cancelled publication must release its locks")
+            .unwrap();
+        assert_eq!(rebuilt.version.0.get(), 2);
+        assert_eq!(rebuilt.state.payload, json!(0));
+        assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
     }
 
     #[sqlx::test(migrations = false)]
