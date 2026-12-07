@@ -253,7 +253,10 @@ where
     /// before retrying. A matching row does not identify the attempt that wrote it.
     pub async fn catch_up(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>> {
+    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
         projection_processor::catch_up(
             &self.reader,
             &self.store,
