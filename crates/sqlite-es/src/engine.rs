@@ -946,6 +946,25 @@ mod tests {
         let engine = Engine::new(reopened.clone());
         let resumed = prepare_all_archive_events(&reopened, &stream).await;
         assert_eq!(resumed, selected);
+        let rejected = crate::publish_compaction_archive(
+            &reopened,
+            &resumed,
+            CompactionPolicy::RetainLast { events: 1 },
+            async |_| std::fs::read(&destination),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            rejected,
+            crate::PublishCompactionArchiveError::Apply(crate::ApplyCompactionArchiveError::Stale)
+        ));
+        assert_eq!(engine.load_events(&stream, None).await.unwrap(), initial);
+        assert_eq!(
+            crate::compaction_archive_status(&reopened, resumed.id())
+                .await
+                .unwrap(),
+            Some(crate::CompactionArchiveStatus::Pending)
+        );
         let appended = serialized_event(&stream, 3);
         let written = tokio::time::timeout(
             std::time::Duration::from_secs(5),
