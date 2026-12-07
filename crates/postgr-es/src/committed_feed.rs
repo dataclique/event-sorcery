@@ -21,6 +21,9 @@ pub enum OpenFeedError {
         /// Required migration whose installed state is not verified.
         version: i64,
     },
+    /// The live schema does not enforce unique predecessors within a feed generation.
+    #[error("committed feed predecessor uniqueness is missing or incompatible")]
+    PredecessorUniqueness,
     /// The connection role cannot safely use the protected feed writer.
     #[error("PostgreSQL role does not have restricted committed-feed access")]
     IncompatibleWriter,
@@ -260,6 +263,26 @@ async fn verify_active_feed(connection: &mut PgConnection) -> Result<CommittedHe
             });
         }
     }
+    let unique_predecessor: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM pg_catalog.pg_index idx
+            JOIN pg_catalog.pg_attribute generation
+              ON generation.attrelid = idx.indrelid AND generation.attname = 'generation'
+            JOIN pg_catalog.pg_attribute predecessor
+              ON predecessor.attrelid = idx.indrelid AND predecessor.attname = 'predecessor'
+            WHERE idx.indrelid = pg_catalog.to_regclass('public.committed_events')
+              AND idx.indisunique AND idx.indisvalid AND idx.indisready AND idx.indimmediate
+              AND idx.indnullsnotdistinct AND idx.indpred IS NULL
+              AND idx.indnkeyatts = 2 AND idx.indkey[0] = generation.attnum
+              AND idx.indkey[1] = predecessor.attnum
+        )",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if !unique_predecessor {
+        return Err(OpenFeedError::PredecessorUniqueness);
+    }
+
     match read_head(connection).await {
         Err(CommittedReadError::Inactive) => {
             Err(CommittedReadError::from(HistoryFault::InvalidMetadata).into())
@@ -1104,6 +1127,26 @@ mod tests {
                 .await
                 .unwrap();
         assert!(!success);
+        assert_eq!(repository.committed_head().await.unwrap(), initial);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn feed_reopen_refuses_missing_predecessor_uniqueness(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let initial = super::verify_open_feed(&pool).await.unwrap();
+        for ddl in [
+            "ALTER TABLE public.committed_events
+             DROP CONSTRAINT committed_events_generation_predecessor_key",
+            "ALTER TABLE public.committed_events
+             ADD UNIQUE (generation, predecessor)",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+            assert!(matches!(
+                super::verify_open_feed(&pool).await.unwrap_err(),
+                super::OpenFeedError::PredecessorUniqueness
+            ));
+        }
+        let repository = PostgresEventRepository { pool };
         assert_eq!(repository.committed_head().await.unwrap(), initial);
     }
 
