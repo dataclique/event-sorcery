@@ -530,6 +530,81 @@ async fn catch_up_resumes_folding_from_the_last_durable_payload() {
     assert_eq!(store.load(token).await.unwrap(), Some(resumed));
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("counter rejected its input")]
+struct RejectedCounter;
+
+struct RejectingCounters<'observed>(&'observed AtomicUsize);
+
+crate::deps!(RejectingCounters<'_>, [Counter]);
+
+impl Projection for RejectingCounters<'_> {
+    type Payload = Vec<String>;
+    type Error = RejectedCounter;
+
+    fn apply(
+        &self,
+        payload: &Self::Payload,
+        event: <Self::Dependencies as crate::EntityList>::Event,
+    ) -> Result<Self::Payload, Self::Error> {
+        event
+            .sync()
+            .on(|id, Counted| {
+                if id == "rejected" {
+                    return Err(RejectedCounter);
+                }
+                let mut updated = payload.clone();
+                updated.push(id);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(updated)
+            })
+            .exhaustive()
+    }
+}
+
+#[tokio::test]
+async fn replay_keeps_only_completed_publications_after_fold_failure() {
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    for page_size in [1, 2] {
+        for use_rebuild in [false, true] {
+            let (mut feed, store, mut original) = rebuild_fixture();
+            feed.references[0].stream = StreamIdentity::new("Counter", "accepted");
+            feed.references[1].stream = StreamIdentity::new("Counter", "rejected");
+            original.state.payload = json!(["saved"]);
+            *store.row.lock().unwrap() = Some(original.clone());
+            let completed_folds = AtomicUsize::new(0);
+            let model = RejectingCounters(&completed_folds);
+            let limit = NonZeroUsize::new(page_size).unwrap();
+
+            let result = if use_rebuild {
+                rebuild(&feed, &store, store.token, &model, &decoder, limit).await
+            } else {
+                catch_up(&feed, &store, store.token, &model, &decoder, limit).await
+            };
+
+            assert!(matches!(
+                result.unwrap_err(),
+                CatchUpError::Replay(ReplayError::Fold { position, source: RejectedCounter })
+                    if position == feed.references[1].position
+            ));
+            assert_eq!(completed_folds.load(Ordering::Relaxed), 1);
+            let expected = if !use_rebuild && page_size == 1 {
+                PublishedRow {
+                    version: WriteVersion(NonZeroU64::new(2).unwrap()),
+                    state: Candidate {
+                        checkpoint: Some(feed.references[0].position),
+                        payload: json!(["saved", "accepted"]),
+                        ..original.state
+                    },
+                }
+            } else {
+                original
+            };
+            assert_eq!(store.load(store.token).await.unwrap(), Some(expected));
+        }
+    }
+}
+
 struct LaterPage<BeforeEnvelope> {
     feed: GrowingFeed,
     before_envelope: BeforeEnvelope,

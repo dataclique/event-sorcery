@@ -150,6 +150,10 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
 
 /// Resume a registered instance through one captured feed boundary.
 ///
+/// The adapter must verify that `model` and `decoder` match the schema version
+/// and configuration revision identified by `token`. This function does not
+/// verify that binding.
+///
 /// Each complete page is published separately; a failure stops the operation without
 /// retrying an unconfirmed publication. Invoke again to reread durable state.
 /// Payload equality must include all state observable by future folds.
@@ -217,6 +221,10 @@ where
 }
 
 /// Rebuild from genesis through one captured feed boundary, starting at the default payload.
+///
+/// The adapter must verify that `model` and `decoder` match the schema version
+/// and configuration revision identified by `token`. This function does not
+/// verify that binding.
 ///
 /// Replay does not change the published row. Publish the complete payload and
 /// checkpoint once, using the row fence read before replay. On an unknown commit
