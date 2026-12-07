@@ -152,6 +152,7 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
 ///
 /// Each complete page is published separately; a failure stops the operation without
 /// retrying an unconfirmed publication. Invoke again to reread durable state.
+/// Payload equality must include all state observable by future folds.
 pub async fn catch_up<Reader, Store, Model>(
     reader: &Reader,
     storage: &Store,
@@ -165,6 +166,7 @@ where
     Store: CatchUpStorage,
     Model: Projection,
     Model::Dependencies: DecodeDependencies,
+    Model::Payload: PartialEq,
 {
     let mut row = storage.load(token).await.map_err(CatchUpError::Load)?;
     let head = reader.committed_head().await.map_err(CatchUpError::Head)?;
@@ -231,6 +233,7 @@ where
 ///
 /// Returns a typed failure from loading, reading, decoding, folding, encoding,
 /// or publishing. Publication errors preserve the adapter's error as their source.
+/// Payload equality must include all state observable by future folds.
 pub async fn rebuild<Reader, Store, Model>(
     reader: &Reader,
     storage: &Store,
@@ -244,6 +247,7 @@ where
     Store: CatchUpStorage,
     Model: Projection,
     Model::Dependencies: DecodeDependencies,
+    Model::Payload: PartialEq,
 {
     let original = storage.load(token).await.map_err(CatchUpError::Load)?;
     let head = reader.committed_head().await.map_err(CatchUpError::Head)?;
