@@ -974,10 +974,11 @@ mod tests {
                 CompactionPolicy::CompactAfterSnapshot,
                 async |_| {
                     engine
-                        .commit(CommitRequest::new(
-                            stream.clone(),
-                            std::slice::from_ref(&appended),
-                        ))
+                        .commit(
+                            CommitRequest::new(stream.clone(), std::slice::from_ref(&appended))
+                                .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 2))
+                                .unwrap(),
+                        )
                         .await
                         .unwrap();
                     std::fs::read(&destination)
@@ -991,6 +992,14 @@ mod tests {
         assert_eq!(
             engine.load_events(&stream, None).await.unwrap(),
             vec![appended]
+        );
+        reopened.close().await;
+        let reopened = open().await.unwrap();
+        assert_eq!(
+            crate::compaction_archive_status(&reopened, resumed.id())
+                .await
+                .unwrap(),
+            Some(crate::CompactionArchiveStatus::Applied(2))
         );
     }
 
