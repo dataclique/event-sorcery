@@ -121,8 +121,8 @@ schema downgrades. Changing any of those schema-bound semantics requires a
 higher projection schema version, even if the JSON shape stays the same or the
 configuration revision changes. Changing only the immutable inputs to the same
 definition requires a new configuration revision and may retain the schema
-version. A different Rust payload type alone does not require a schema bump if
-its persisted interpretation is unchanged.
+version. A different Rust payload type may keep the same schema version only if
+it preserves the genesis value and all other schema-bound semantics.
 
 ### Configuration cutover
 
@@ -265,17 +265,16 @@ exhaustion, conflict and unknown commit outcome. Preserve source errors and
 identify the instance and, for event-specific failures, the position. Missing
 history never becomes an empty feed or no-op. The reader contract requires
 consumption to stop on a generation with known history loss until restoration
-and verification. The event store's feed authority owns this stop. Before a
-reader reports definitive loss of required history in that store's generation,
-the stop must be effective for all readers and publishers of that generation.
-Transient storage errors and invalid requests do not establish a stop. Order the
-stop against publication commits for the same store and generation. If the stop
-takes effect first, a catch-up, rebuild or cutover candidate must not commit,
-even if it already passed its registration and row-fence checks. A different
-instance, a reopened handle or a valid suffix does not lift the stop, including
-after a process restart. A publication committed before the stop remains
-durable; a lost acknowledgement still requires a durable reread. Published-state
-reads remain available.
+and verification. The
+[committed-event reader contract](committed-event-reader.md) owns the
+history-loss stop. Projection storage must order publication commits against
+that stop for the same store and generation. If the stop takes effect first, a
+catch-up, rebuild or cutover candidate must not commit, even if it already
+passed its registration and row-fence checks. A different instance, a reopened
+handle or a valid suffix does not lift the stop, including after a process
+restart. A publication committed before the stop remains durable; a lost
+acknowledgement still requires a durable reread. Published-state reads remain
+available.
 
 ## Catch-up and rebuild
 
@@ -325,13 +324,18 @@ Verify that only explicit registration creates a binding, that conflicting first
 proposals cannot replace the winning binding, and that reopening missing or
 retired keys never creates a row or binding. Race an equal-checkpoint rebuild
 between two catch-up publications: the next page must lose its old fence. Verify
-that a publication paused after its precommit checks cannot commit after a
-reader on an independent connection reports definitive history loss in the same
-generation. Its fences still match and its suffix was valid. Verify refusal also
-after reopen and until verified restoration. In the opposite order, commit
-publication, lose its acknowledgement and establish the stop before recovery.
-Verify the result is unknown, the durable reread observes the committed row
-without attributing the write to the attempt, and no later publication commits.
+that a publication paused after its precommit checks cannot commit if the
+history-loss stop takes effect first, even though its fences still match and its
+suffix was valid. Repeat with the definitive refusal response withheld. Verify
+that the caller reports an unknown outcome and rereads durable state before
+retrying. The candidate never becomes visible, but the unchanged row alone does
+not prove rollback. A fresh publication remains blocked after reopen and until
+verified restoration.
+
+In the opposite order, commit publication, lose its acknowledgement and
+establish the stop before recovery. Verify that the result remains unknown, the
+durable reread observes the committed row without attributing the write to the
+attempt, and no later publication commits while the stop is in effect.
 
 Verify that changing only the genesis payload, the fold or an upcaster requires
 a higher projection schema version even if the JSON shape is unchanged. Verify
