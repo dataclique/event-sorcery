@@ -1704,19 +1704,61 @@ mod tests {
         let generation =
             FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         let token = event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap());
+        let repository = crate::PostgresEventRepository { pool: pool.clone() };
+        sqlx::raw_sql(
+            "INSERT INTO public.committed_feed_lifecycle (generation)
+                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
+             INSERT INTO public.committed_feed_anchor (generation)
+                 SELECT generation FROM public.committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        repository
+            .enqueue(event_sorcery::JobSeed::new(
+                event_sorcery::JobId::new(),
+                "fixture",
+                json!({}),
+                0,
+            ))
+            .await
+            .unwrap();
+        let event_sorcery::CommittedHead::At(head) =
+            event_sorcery::CommittedEventReader::committed_head(&repository)
+                .await
+                .unwrap()
+        else {
+            panic!("enqueue must advance the committed feed");
+        };
+        publish_first(
+            &pool,
+            ID,
+            TOKEN,
+            &FirstCheckpoint {
+                generation,
+                position: None,
+                payload: json!(41),
+            },
+        )
+        .await
+        .unwrap();
         let bind = |pool| {
             super::PostgresProjectionAdapter::bind(
                 pool,
                 ID,
                 token,
-                EmptyFeed(generation),
+                crate::PostgresEventRepository {
+                    pool: repository.pool.clone(),
+                },
                 std::num::NonZeroUsize::MIN,
                 configuration(),
                 |_| recover_without_upcasters(Totals),
             )
         };
         let observer = bind(pool.clone()).await.unwrap();
-        let initial = observer.catch_up().await.unwrap();
+        let initial = observer.load().await.unwrap().unwrap();
+        assert_eq!(initial.state.payload, json!(41));
+        assert_eq!(initial.state.checkpoint, None);
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1765,7 +1807,9 @@ mod tests {
         ));
         let durable = observer.load().await.unwrap().unwrap();
         assert_eq!(durable.version.0.get(), 2);
-        assert_eq!(durable.state, initial.state);
+        assert_eq!(durable.state.generation, generation);
+        assert_eq!(durable.state.checkpoint, Some(head));
+        assert_eq!(durable.state.payload, json!(0));
         assert_eq!(observer.rebuild().await.unwrap().version.0.get(), 3);
     }
 
