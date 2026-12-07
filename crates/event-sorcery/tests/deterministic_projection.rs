@@ -269,13 +269,14 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
     );
     let badge = SerializedEvent::new(
         "7".into(),
-        2,
+        1,
         "Badge".into(),
         "BadgeAwarded".into(),
         "1".into(),
         json!({"member_id":"riley"}),
         json!({}),
     );
+    // The iterator supplies cross-stream order; both streams start at sequence 1.
     let replay = |stored: &mut IntoIter<SerializedEvent>| {
         stored.try_fold(BadgeDirectory::default(), |mut current, envelope| {
             if let Some(event) = decoder.decode(envelope)? {
@@ -303,7 +304,7 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
     let mut stored = vec![unsupported, badge].into_iter();
     assert!(matches!(
         replay(&mut stored),
-        Err(StoredReplayError::Decode(DependencyDecodeError::UnsupportedVersion { stream, sequence: 2, .. }))
+        Err(StoredReplayError::Decode(DependencyDecodeError::UnsupportedVersion { stream, sequence: 1, .. }))
             if stream == StreamIdentity::new("Badge", "7")
     ));
     assert_eq!(stored.len(), 1);
