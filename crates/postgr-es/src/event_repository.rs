@@ -269,18 +269,13 @@ impl PostgresEventRepository {
             aggregate_type,
             aggregate_id,
         } = stream;
-        let mut transaction = self.pool.begin().await.map_err(EngineError::from)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-            .execute(&mut *transaction)
-            .await
-            .map_err(EngineError::from)?;
-
         let write_context = if settlement.is_some() {
             WriteContext::Settlement
         } else {
             WriteContext::Ordinary
         };
-        let mut feed = FeedAppend::lock(&mut transaction, write_context).await?;
+        let (mut transaction, mut feed) =
+            begin_serializable_write(&self.pool, write_context).await?;
         let locked_settlement = if let Some(settlement) = settlement {
             let row = lock_settlement_checkpoint(&mut transaction, &aggregate_id).await?;
             Some((settlement, row))
@@ -373,6 +368,52 @@ impl PostgresEventRepository {
             Err(error) => {
                 Err(write_context.persistence_error(UnknownCommitOutcome::classify(error)?))
             }
+        }
+    }
+}
+
+async fn begin_serializable_write(
+    pool: &sqlx::PgPool,
+    context: WriteContext,
+) -> Result<
+    (
+        sqlx::Transaction<'static, sqlx::Postgres>,
+        Option<FeedAppend>,
+    ),
+    PersistenceError,
+> {
+    const FENCE_RETRIES: usize = 3;
+
+    let mut remaining = FENCE_RETRIES;
+    loop {
+        let mut transaction = pool.begin().await.map_err(EngineError::from)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .execute(&mut *transaction)
+            .await
+            .map_err(EngineError::from)?;
+
+        // Only the initial fence query is retried. No domain writes or COMMIT
+        // have been attempted, and each retry takes a new transaction snapshot.
+        match FeedAppend::lock_metadata(&mut transaction).await {
+            Ok(generation) => {
+                let feed = FeedAppend::read_locked(&mut transaction, generation, context).await?;
+                return Ok((transaction, feed));
+            }
+            Err(error)
+                if matches!(context, WriteContext::Ordinary)
+                    && error
+                        .as_database_error()
+                        .and_then(sqlx::error::DatabaseError::code)
+                        .as_deref()
+                        == Some("40001") =>
+            {
+                if remaining == 0 {
+                    return Err(EngineError::Sql(error).into());
+                }
+                transaction.rollback().await.map_err(EngineError::from)?;
+                remaining -= 1;
+            }
+            Err(error) => return Err(context.persistence_error(error)),
         }
     }
 }

@@ -366,13 +366,26 @@ impl FeedAppend {
         connection: &mut PgConnection,
         write_context: WriteContext,
     ) -> Result<Option<Self>, PersistenceError> {
-        // Lock lifecycle and anchor without granting the feed writer direct updates.
-        let generation: Option<String> =
-            sqlx::query_scalar("SELECT public.lock_committed_feed()::text")
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(|error| write_context.persistence_error(error))?;
+        let generation = Self::lock_metadata(connection)
+            .await
+            .map_err(|error| write_context.persistence_error(error))?;
+        Self::read_locked(connection, generation, write_context).await
+    }
 
+    pub(crate) async fn lock_metadata(
+        connection: &mut PgConnection,
+    ) -> Result<Option<String>, sqlx::Error> {
+        // Lock lifecycle and anchor without granting the feed writer direct updates.
+        sqlx::query_scalar("SELECT public.lock_committed_feed()::text")
+            .fetch_one(connection)
+            .await
+    }
+
+    pub(crate) async fn read_locked(
+        connection: &mut PgConnection,
+        generation: Option<String>,
+        write_context: WriteContext,
+    ) -> Result<Option<Self>, PersistenceError> {
         let position = match read_head(connection).await {
             Ok(CommittedHead::Empty { .. }) => None,
             Ok(CommittedHead::At(anchor)) => {
@@ -1778,26 +1791,19 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        let second_error = timeout(Duration::from_secs(5), second_write)
+        timeout(Duration::from_secs(5), second_write)
             .await
             .unwrap()
             .unwrap()
-            .unwrap_err();
-        assert!(matches!(
-            second_error,
-            cqrs_es::persist::PersistenceError::OptimisticLockError
-        ));
-
-        let CommittedHead::At(first_head) = reader.committed_head().await.unwrap() else {
-            panic!("expected the first writer's committed boundary");
-        };
-        reader
-            .enqueue(JobSeed::new(second, "second", json!({}), 0))
-            .await
-            .unwrap();
+            .expect("an unrelated writer should acquire a fresh fence without caller retry");
         let CommittedHead::At(second_head) = reader.committed_head().await.unwrap() else {
             panic!("expected a new boundary after the second write");
         };
+        let first_page = reader
+            .read_committed(None, second_head, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let first_head = first_page[0].position;
         let prefix = reader
             .read_committed(None, first_head, NonZeroUsize::new(2).unwrap())
             .await
