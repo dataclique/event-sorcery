@@ -729,6 +729,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_preparation_resumes_the_same_snapshot_covered_selection() {
+        let pool = create_test_pool().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        let stream = StreamIdentity::new("archive-batch", "one");
+        let batch = [serialized_event(&stream, 1), serialized_event(&stream, 2)];
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &batch)
+                    .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        crate::require_compaction_archive(&pool, &stream.aggregate_type)
+            .await
+            .unwrap();
+        let prepare = || {
+            crate::prepare_compaction_archive(
+                &pool,
+                &stream.aggregate_type,
+                CompactionPolicy::CompactAfterSnapshot,
+                std::num::NonZeroUsize::MIN,
+                std::num::NonZeroUsize::new(4096).unwrap(),
+            )
+        };
+        let selected = prepare().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&selected.manifest).unwrap(),
+            serde_json::json!({"version": 1, "events": [{
+                "aggregate_type": "archive-batch", "aggregate_id": "one", "sequence": 1,
+                "event_type": "Created", "event_version": "1.0",
+                "payload": "{\"sequence\":1}", "metadata": "{}"
+            }]})
+        );
+
+        let appended = serialized_event(&stream, 3);
+        engine
+            .commit(CommitRequest::new(stream.clone(), &[appended]))
+            .await
+            .unwrap();
+        assert_eq!(prepare().await.unwrap(), Some(selected));
+        assert_eq!(engine.load_events(&stream, None).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn ordinary_compaction_keeps_archive_required_events() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool.clone());

@@ -82,7 +82,10 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 pub use aggregate_ids::{LoadAllIdsError, count_aggregates, load_all_ids, load_ids_paginated};
 pub use backend::SqliteBackend;
-pub use compaction::{compact_events, require_compaction_archive};
+pub use compaction::{
+    CompactionArchiveBatch, PrepareCompactionArchiveError, compact_events,
+    prepare_compaction_archive, require_compaction_archive,
+};
 pub use contention::is_retryable_sqlite_busy;
 pub use cqrs::{SqliteCqrs, sqlite_cqrs};
 pub use cqrs_es::persist::ViewContext;
