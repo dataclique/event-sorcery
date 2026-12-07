@@ -2069,11 +2069,18 @@ mod tests {
         .await
         .unwrap();
         response.expect("PostgreSQL must acknowledge the publication to the relay");
+        let error = outcome.unwrap_err();
+        let publication = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<PublishError>())
+            .expect("rebuild must expose the typed publication error");
+        assert!(matches!(publication, PublishError::UnknownCommit(_)));
+        let uncertain = std::error::Error::source(publication)
+            .and_then(|source| source.downcast_ref::<crate::UnknownCommitOutcome>())
+            .expect("publication must preserve the typed uncertain outcome");
         assert!(matches!(
-            outcome.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Publish(
-                PublishError::UnknownCommit(_)
-            )
+            std::error::Error::source(uncertain)
+                .and_then(|source| source.downcast_ref::<sqlx::Error>()),
+            Some(sqlx::Error::Io(_))
         ));
         let durable = observer.load().await.unwrap().unwrap();
         assert_eq!(durable.version.0.get(), 2);
