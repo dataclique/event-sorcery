@@ -2224,8 +2224,32 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn rebuild_replaces_an_unreadable_checkpoint_after_reopening(pool: PgPool) {
         provision(&pool).await;
-        let generation_text = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
-        let generation = FeedGeneration::from_storage(generation_text.parse().unwrap());
+        let configuration = || super::ProjectionConfiguration {
+            revision: "recovery-notes".to_owned(),
+            inputs: json!({"multiplier": 2, "legacy_prefix": "restored:"}),
+            ..configuration()
+        };
+        let setup = configuration();
+        sqlx::query("INSERT INTO public.projection_configuration VALUES ($1, $2)")
+            .bind(&setup.revision)
+            .bind(&setup.inputs)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE public.projection_registry SET configuration_revision = $1")
+            .bind(&setup.revision)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let writer =
+            event_sorcery::StoreBuilder::<crate::backend::tests::Note<1>, _>::with_backend(
+                crate::PostgresBackend { pool: pool.clone() },
+            )
+            .build()
+            .await
+            .unwrap();
+        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let generation = FeedGeneration::from_storage(uuid);
         sqlx::raw_sql(
             "INSERT INTO public.committed_feed_lifecycle (generation)
                  VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
@@ -2235,7 +2259,11 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        publish_first(
+        writer
+            .send(&"note".to_owned(), "retained".to_owned())
+            .await
+            .unwrap();
+        super::publish_first(
             &pool,
             ID,
             TOKEN,
@@ -2244,6 +2272,7 @@ mod tests {
                 position: None,
                 payload: json!("invalid"),
             },
+            &setup,
         )
         .await
         .unwrap();
@@ -2252,8 +2281,8 @@ mod tests {
         let limit = std::num::NonZeroUsize::MIN;
         let definition = || super::VersionedDefinition {
             schema_version: std::num::NonZeroU64::MIN,
-            revision: "initial",
-            recover: |_| recover_without_upcasters(Totals),
+            revision: "recovery-notes",
+            recover: recover_weighted_notes,
         };
         let bind = || {
             super::PostgresProjectionAdapter::bind_to_store(
@@ -2294,8 +2323,11 @@ mod tests {
         .unwrap();
         assert_eq!(rebuilt.version.0.get(), 2);
         assert_eq!(rebuilt.state.generation, generation);
-        assert_eq!(rebuilt.state.checkpoint, None);
-        assert_eq!(rebuilt.state.payload, json!(0));
+        assert_eq!(
+            rebuilt.state.checkpoint,
+            Some(CommittedPosition::from_storage(uuid, 1).unwrap())
+        );
+        assert_eq!(rebuilt.state.payload, json!(16));
         assert_eq!(bind().await.unwrap().load().await.unwrap(), Some(rebuilt));
     }
 
