@@ -1216,6 +1216,45 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn fenced_append_preserves_stream_order_without_requiring_dense_sequences(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let append = |sequence: i64| {
+            sqlx::query(
+                "SELECT public.append_committed_event(
+                    'Counter', 'fixture', $1, 'Incremented', '1', '{}'::jsonb, '{}'::jsonb
+                 )",
+            )
+            .bind(sequence)
+        };
+        let mut transaction = pool.begin().await.unwrap();
+        append(1).execute(&mut *transaction).await.unwrap();
+        append(3).execute(&mut *transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        let reader = PostgresEventRepository { pool: pool.clone() };
+        let CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
+            panic!("expected the committed stream boundary");
+        };
+        let error = append(2).execute(&pool).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22023")
+        );
+        assert_eq!(
+            reader.committed_head().await.unwrap(),
+            CommittedHead::At(head)
+        );
+        let sequences: (Vec<i64>, Vec<i64>) = sqlx::query_as(
+            "SELECT (SELECT array_agg(sequence ORDER BY position) FROM public.committed_events),
+                    (SELECT array_agg(sequence ORDER BY sequence) FROM public.events)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(sequences, (vec![1, 3], vec![1, 3]));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn fenced_snapshot_insert_and_update_preserve_version_checks(pool: PgPool) {
         provision_committed_job_feed(&pool).await;
         let write = |sequence: i64, version: i64| {
