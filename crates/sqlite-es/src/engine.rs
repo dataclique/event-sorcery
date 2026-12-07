@@ -765,6 +765,10 @@ mod tests {
             Some(crate::CompactionArchiveStatus::Abandoned)
         );
         let selected = prepare().await.unwrap().unwrap();
+        assert!(matches!(
+            crate::protect_compaction_replay(&pool, &stream.aggregate_type).await,
+            Err(crate::ApplyCompactionArchiveError::UnprovenReplayHistory)
+        ));
         assert_ne!(abandoned.id, selected.id);
         assert_eq!(abandoned.manifest, selected.manifest);
         assert_eq!(
@@ -832,6 +836,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 3]
         );
+    }
+
+    #[tokio::test]
+    async fn registered_replay_history_cannot_be_compacted_even_after_archival() {
+        let pool = create_test_pool().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        let stream = StreamIdentity::new("protected-replay", "one");
+        crate::protect_compaction_replay(&pool, &stream.aggregate_type)
+            .await
+            .unwrap();
+        let events = [serialized_event(&stream, 1)];
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &events)
+                    .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let batch = crate::prepare_compaction_archive(
+            &pool,
+            &stream.aggregate_type,
+            CompactionPolicy::CompactAfterSnapshot,
+            std::num::NonZeroUsize::MIN,
+            std::num::NonZeroUsize::new(4096).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            crate::apply_compaction_archive(
+                &pool,
+                &batch.id,
+                CompactionPolicy::CompactAfterSnapshot,
+                &batch.manifest,
+            )
+            .await,
+            Err(crate::ApplyCompactionArchiveError::ReplayRequired)
+        ));
+        assert_eq!(
+            crate::compact_events(
+                &pool,
+                &stream.aggregate_type,
+                CompactionPolicy::CompactAfterSnapshot
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(engine.load_events(&stream, None).await.unwrap(), events);
     }
 
     #[tokio::test]

@@ -226,6 +226,44 @@ pub async fn abandon_compaction_archive(
     }
 }
 
+/// Protect full replay history for an aggregate type that has never been written.
+///
+/// The provisioner must establish this before calling: empty tables alone do not
+/// prove that a previously used database retains complete history.
+///
+/// # Errors
+///
+/// Refuses a type whose prior history cannot be established or a failed database operation.
+pub async fn protect_compaction_replay(
+    pool: &SqlitePool,
+    aggregate_type: &str,
+) -> Result<(), ApplyCompactionArchiveError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (registered, prior_state): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM compaction_archive_replay_requirements
+                        WHERE aggregate_type = ?1),
+                EXISTS (SELECT 1 FROM events WHERE aggregate_type = ?1)
+                OR EXISTS (SELECT 1 FROM snapshots WHERE aggregate_type = ?1)
+                OR EXISTS (SELECT 1 FROM compaction_archive_batches WHERE aggregate_type = ?1)",
+    )
+    .bind(aggregate_type)
+    .fetch_one(&mut *transaction)
+    .await?;
+    if registered {
+        return Ok(());
+    }
+    if prior_state {
+        return Err(ApplyCompactionArchiveError::UnprovenReplayHistory);
+    }
+    record_archive_requirement(&mut *transaction, aggregate_type).await?;
+    sqlx::query("INSERT INTO compaction_archive_replay_requirements (aggregate_type) VALUES (?1)")
+        .bind(aggregate_type)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 /// Failure to verify or apply archive-backed deletion.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -248,6 +286,9 @@ pub enum ApplyCompactionArchiveError {
     /// A registered replay consumer needs this type's history.
     #[error("compaction archive deletion would remove required replay history")]
     ReplayRequired,
+    /// Existing history prevents registration as a fresh replay source.
+    #[error("cannot establish full replay history for an existing aggregate type")]
+    UnprovenReplayHistory,
     /// A count or retention window cannot be represented.
     #[error("compaction archive count or window exceeds the integer range")]
     IntegerRange(#[from] std::num::TryFromIntError),
@@ -477,12 +518,19 @@ pub async fn require_compaction_archive(
     pool: &SqlitePool,
     aggregate_type: &str,
 ) -> Result<(), sqlx::Error> {
+    record_archive_requirement(pool, aggregate_type).await
+}
+
+async fn record_archive_requirement(
+    executor: impl sqlx::SqliteExecutor<'_>,
+    aggregate_type: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO archive_required_compaction (aggregate_type) VALUES (?1)
          ON CONFLICT (aggregate_type) DO NOTHING",
     )
     .bind(aggregate_type)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
