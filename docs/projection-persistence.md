@@ -116,11 +116,12 @@ and replacement row, or neither. Rebuild validates old row metadata without
 decoding its old payload. Each active registration has a non-reusable token,
 distinct from configuration and write versions. Use a new token at cutover even
 when returning to a previous configuration. Retirement invalidates the token.
-Reject schema downgrades. Changing the persisted interpretation requires a
-higher schema version, even if the configuration also changes. A
-configuration-only change can retain the schema version and still change replay
-results. A different Rust payload type does not by itself change the persisted
-interpretation.
+Reject schema downgrades. A change to the payload interpretation, dependency
+set, decoder/upcasters or fold requires a higher projection schema version, even
+if the JSON shape stays the same or the configuration revision changes. Changing
+only the immutable inputs to the same definition requires a new configuration
+revision and may retain the schema version. A different Rust payload type alone
+does not require a schema bump if its persisted interpretation is unchanged.
 
 ### Configuration cutover
 
@@ -263,11 +264,13 @@ exhaustion, conflict and unknown commit outcome. Preserve source errors and
 identify the instance and, for event-specific failures, the position. Missing
 history never becomes an empty feed or no-op. The reader contract requires
 consumption to stop on a generation with known history loss until restoration
-and verification. Once that stop takes effect, catch-up, rebuild and cutover
-must not publish on that generation, including candidates folded before the
-stop. A different instance, a reopened handle or a valid suffix does not lift
-the stop. Published-state reads and the rules for uncertain commits are
-unchanged.
+and verification. For the same store and generation, order the history-loss stop
+against publication commits. If the stop takes effect first, a catch-up, rebuild
+or cutover candidate must not commit, even if it already passed its registration
+and row-fence checks. A different instance, a reopened handle or a valid suffix
+does not lift the stop. A publication committed before the stop remains durable;
+a lost acknowledgement still requires a durable reread. Published-state reads
+remain available.
 
 ## Catch-up and rebuild
 
@@ -317,8 +320,12 @@ Verify that only explicit registration creates a binding, that conflicting first
 proposals cannot replace the winning binding, and that reopening missing or
 retired keys never creates a row or binding. Race an equal-checkpoint rebuild
 between two catch-up publications: the next page must lose its old fence. Verify
-that an in-flight candidate cannot publish after the history-loss stop has taken
-effect, even if another handle or instance can read a valid suffix.
+that a publication paused after its precommit checks cannot commit if another
+instance establishes the history-loss stop first, even though its fences still
+match and its suffix was valid. Verify that changing a fold or upcaster with
+unchanged JSON shape requires a higher projection schema version, and that
+changing only immutable inputs can cut over under the same schema with a new
+configuration revision.
 
 Exercise a reread that sees old state before the original uncertain publication
 wins; the new candidate must lose its fence. Race cutover against old catch-up,
