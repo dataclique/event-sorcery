@@ -1465,6 +1465,42 @@ mod tests {
             .await
             .unwrap();
 
+        // Model damage in this disposable store while preserving both feed references.
+        sqlx::query(
+            "ALTER TABLE public.committed_events
+             DROP CONSTRAINT committed_events_aggregate_type_aggregate_id_sequence_fkey",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query(
+                "DELETE FROM public.events WHERE aggregate_type = 'job' AND aggregate_id = $1"
+            )
+            .bind(jobs[0].to_string())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        assert_eq!(
+            event_sorcery::CommittedEventReader::committed_head(&observer.reader)
+                .await
+                .unwrap(),
+            event_sorcery::CommittedHead::At(head)
+        );
+        assert!(matches!(
+            observer.rebuild().await.unwrap_err(),
+            super::CatchUpError::Replay(event_sorcery::projection_processor::ReplayError::Envelope {
+                position,
+                source: event_sorcery::CommittedReadError::IncompleteHistory(
+                    event_sorcery::HistoryFault::MissingEnvelope(missing),
+                ),
+            }) if position == first && missing == first
+        ));
+        assert_eq!(observer.load().await.unwrap(), saved);
+
         sqlx::query("DELETE FROM committed_events WHERE position = 9")
             .execute(&pool)
             .await
