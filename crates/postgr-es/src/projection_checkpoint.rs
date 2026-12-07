@@ -1687,8 +1687,17 @@ mod tests {
 
         // Restore the fixture's binding and prove the same legacy input can rebuild.
         assert_eq!(register("weighted-notes").await.unwrap().rows_affected(), 1);
-        paused.resume.notify_one();
-        let rebuilt = adapter.rebuild().await.unwrap();
+        let rebuilt = tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(async {
+            let mut pending = std::pin::pin!(adapter.rebuild());
+            tokio::select! {
+                outcome = &mut pending => panic!("recovery finished before the final page: {outcome:?}"),
+                () = paused.waiting.notified() => {},
+            }
+            paused.resume.notify_one();
+            pending.await.unwrap()
+        }))
+        .await
+        .expect("rebuild after restoring configuration must complete");
         assert_eq!(rebuilt.state.payload, json!(30));
         assert_eq!(rebuilt.state.checkpoint, Some(second));
         assert_eq!(rebuilt.version.0.get(), 2);
@@ -1696,6 +1705,30 @@ mod tests {
             persisted().await.unwrap(),
             (json!(30), Some(2), 2, "weighted-notes".to_owned())
         );
+
+        let rebuilt = tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(async {
+            let mut pending = std::pin::pin!(adapter.rebuild());
+            tokio::select! {
+                outcome = &mut pending => panic!("rebuild finished before the append: {outcome:?}"),
+                () = paused.waiting.notified() => {},
+            }
+            writer.send(&note, "tail".to_owned()).await.unwrap();
+            paused.resume.notify_one();
+            pending.await.unwrap()
+        }))
+        .await
+        .expect("append and rebuild through the captured head must complete");
+        assert_eq!(rebuilt.state.checkpoint, Some(second));
+        assert_eq!(rebuilt.state.payload, json!(30));
+        assert_eq!(rebuilt.version.0.get(), 3);
+        assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
+
+        let caught_up = adapter.catch_up().await.unwrap();
+        let third = CommittedPosition::from_storage(uuid, 3).unwrap();
+        assert_eq!(caught_up.state.checkpoint, Some(third));
+        assert_eq!(caught_up.state.payload, json!(38));
+        assert_eq!(caught_up.version.0.get(), 4);
+        assert_eq!(adapter.catch_up().await.unwrap(), caught_up);
     }
 
     #[sqlx::test(migrations = false)]
