@@ -271,6 +271,37 @@ version change under either policy rather than clearing the snapshot. Recovery
 requires an explicit snapshot-aware migration, not replay from a potentially
 compacted prefix.
 
+#### Archive-before-compaction
+
+SQLite applications MAY persist an archive requirement for an aggregate type.
+Ordinary compaction MUST check that requirement in the same SQLite write
+transaction as deletion. Callers that have not enabled it keep the existing
+compaction behavior and policies. Upgrade or stop every legacy compaction writer
+before activating the archive requirement.
+
+Archive-enabled compaction MUST persist a bounded selection of eligible events
+before calling the application archive writer. The selection has a stable batch
+identity and preserves the full stored envelopes, including stream identity,
+sequence, event type and version, payload, and metadata. Retries MUST resume the
+same batch with the same content before selecting more work. The writer MUST
+publish idempotently by batch identity and read back the complete content from
+the durable destination. SQLite MUST verify that readback matches the selection;
+a publication acknowledgment alone is insufficient.
+
+Before deletion, SQLite MUST recheck the exact selected rows, snapshot and
+retention bounds, and registered replay requirements in the deletion
+transaction. It MUST delete only the verified selection and record completion
+atomically. After an uncertain commit, the caller MUST be able to read the
+outcome by batch ID. A stale batch MAY be abandoned without deleting any rows or
+reporting deletion success. Concurrent appends MUST NOT enlarge the selection.
+Unverified or ineligible rows MUST remain intact.
+
+SQLite does not replay from the archive. A registered consumer's history
+requirement MUST block deletion of the history it needs. Registration MUST be
+serialized with deletion and MUST fail if the store cannot establish that the
+requested history is still available, including when legacy pruning cannot be
+ruled out.
+
 ### Durable jobs and Apalis
 
 The current `JobEvent`, `JobState`, `plan_claim`, `JobBackend`, `JobContext`,
