@@ -1040,6 +1040,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn archive_selection_enforces_the_encoded_byte_limit() {
+        let pool = create_test_pool().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        let stream = StreamIdentity::new("archive-limit", "one");
+        let events = [serialized_event(&stream, 1), serialized_event(&stream, 2)];
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &events)
+                    .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        crate::require_compaction_archive(&pool, &stream.aggregate_type)
+            .await
+            .unwrap();
+        let prepare = |events, bytes| {
+            crate::prepare_compaction_archive(
+                &pool,
+                &stream.aggregate_type,
+                CompactionPolicy::CompactAfterSnapshot,
+                std::num::NonZeroUsize::new(events).unwrap(),
+                std::num::NonZeroUsize::new(bytes).unwrap(),
+            )
+        };
+        let first = prepare(1, 4096).await.unwrap().unwrap();
+        let exact = first.manifest().len();
+        assert_eq!(prepare(2, exact).await.unwrap().as_ref(), Some(&first));
+        assert!(matches!(
+            prepare(2, exact - 1).await,
+            Err(crate::PrepareCompactionArchiveError::ByteLimit)
+        ));
+        crate::abandon_compaction_archive(&pool, first.id())
+            .await
+            .unwrap();
+        assert!(matches!(
+            prepare(2, exact - 1).await,
+            Err(crate::PrepareCompactionArchiveError::ByteLimit)
+        ));
+        let limited = prepare(2, exact).await.unwrap().unwrap();
+        assert_eq!(limited.manifest(), first.manifest());
+        assert_eq!(engine.load_events(&stream, None).await.unwrap(), events);
+    }
+
     async fn prepare_all_archive_events(
         pool: &SqlitePool,
         stream: &StreamIdentity,
