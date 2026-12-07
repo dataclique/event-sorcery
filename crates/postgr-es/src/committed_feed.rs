@@ -1281,6 +1281,45 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn fenced_append_rolls_back_when_storage_skips_the_reference(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION skip_feed_reference() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END;
+             $$;
+             CREATE TRIGGER skip_feed_reference BEFORE INSERT ON public.committed_events
+                 FOR EACH ROW EXECUTE FUNCTION skip_feed_reference();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let reader = PostgresEventRepository { pool: pool.clone() };
+        let head = reader.committed_head().await.unwrap();
+        let result = sqlx::query(
+            "SELECT public.append_committed_event(
+                'Counter', 'fixture', 1, 'Incremented', '1', '{}'::jsonb, '{}'::jsonb
+             )",
+        )
+        .execute(&pool)
+        .await;
+        let stored: (i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM public.events),
+                    (SELECT count(*) FROM public.committed_events),
+                    (SELECT position FROM public.committed_feed_anchor WHERE singleton)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (0, 0, None), "append result: {result:?}");
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+        assert_eq!(reader.committed_head().await.unwrap(), head);
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn fenced_snapshot_insert_and_update_preserve_version_checks(pool: PgPool) {
         provision_committed_job_feed(&pool).await;
         let write = |sequence: i64, version: i64| {
