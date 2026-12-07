@@ -166,7 +166,8 @@ pub async fn provision_committed_feed(
         .connect_options()
         .as_ref()
         .clone()
-        .database(database);
+        .database(database)
+        .options([("search_path", "public")]);
     let owner = sqlx::PgPool::connect_with(options).await?;
     crate::MIGRATOR.run(&owner).await?;
 
@@ -774,7 +775,16 @@ mod tests {
     async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
         let role = "event_sorcery_feed_test";
         let db = format!("feed_{}", JobId::new());
-        let owner = crate::provision_committed_feed(&pool, &db, role)
+        let maintenance_options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", "pg_catalog")]);
+        let maintenance = PgPoolOptions::new()
+            .connect_with(maintenance_options)
+            .await
+            .unwrap();
+        let owner = crate::provision_committed_feed(&maintenance, &db, role)
             .await
             .unwrap();
         let options = owner
