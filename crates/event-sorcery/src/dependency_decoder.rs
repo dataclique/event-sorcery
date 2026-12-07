@@ -50,7 +50,7 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
         &self,
         stored: SerializedEvent,
     ) -> Result<Option<Dependencies::Event>, DependencyDecodeError> {
-        Dependencies::decode(stored, &self.upcasters)
+        Dependencies::decode(stored, &self.upcasters, dispatch::VALIDATED)
     }
 }
 
@@ -127,6 +127,13 @@ pub enum DependencyDecodeError {
 /// use event_sorcery::DecodeDependencies;
 /// <event_sorcery::Nil as DecodeDependencies>::decode(todo!(), &[]);
 /// ```
+///
+/// ```compile_fail,E0061
+/// use event_sorcery::DecodeDependencies;
+/// fn unchecked<List: DecodeDependencies>(event: cqrs_es::persist::SerializedEvent) {
+///     let _ = List::decode(event, &[]);
+/// }
+/// ```
 pub trait DecodeDependencies: dispatch::StoredDispatch {}
 
 impl<List: dispatch::StoredDispatch> DecodeDependencies for List {}
@@ -138,12 +145,17 @@ mod dispatch {
     use super::{DependencyDecodeError, ScopedUpcaster};
     use crate::EntityList;
 
+    pub struct Validated(());
+
+    pub(super) const VALIDATED: Validated = Validated(());
+
     pub trait StoredDispatch: EntityList {
         fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError>;
 
         fn decode(
             stored: SerializedEvent,
             upcasters: &[ScopedUpcaster],
+            validated: Validated,
         ) -> Result<Option<Self::Event>, DependencyDecodeError>;
     }
 }
@@ -156,6 +168,7 @@ impl dispatch::StoredDispatch for Nil {
     fn decode(
         _stored: SerializedEvent,
         _upcasters: &[ScopedUpcaster],
+        _validated: dispatch::Validated,
     ) -> Result<Option<Self::Event>, DependencyDecodeError> {
         Ok(None)
     }
@@ -179,9 +192,10 @@ where
     fn decode(
         mut stored: SerializedEvent,
         upcasters: &[ScopedUpcaster],
+        validated: dispatch::Validated,
     ) -> Result<Option<Self::Event>, DependencyDecodeError> {
         if stored.aggregate_type != Head::AGGREGATE_TYPE {
-            return Ok(Tail::decode(stored, upcasters)?.map(OneOf::There));
+            return Ok(Tail::decode(stored, upcasters, validated)?.map(OneOf::There));
         }
 
         let stream = StreamIdentity::new(&stored.aggregate_type, &stored.aggregate_id);
