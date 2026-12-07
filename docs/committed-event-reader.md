@@ -17,20 +17,21 @@ pub trait CommittedEventReader {
     /// Backend-specific storage failure, preserved as a source error.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    async fn committed_head(&self)
-        -> Result<CommittedHead, CommittedReadError<Self::Error>>;
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Self::Error>>> + Send;
 
-    async fn read_committed(
+    fn read_committed(
         &self,
         after: Option<CommittedPosition>,
         through: CommittedPosition,
         limit: NonZeroUsize,
-    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>>;
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>>> + Send;
 
-    async fn load_committed(
+    fn load_committed(
         &self,
         reference: &CommittedEventRef,
-    ) -> Result<SerializedEvent, CommittedReadError<Self::Error>>;
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Self::Error>>> + Send;
 }
 
 pub enum CommittedHead {
