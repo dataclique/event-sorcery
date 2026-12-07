@@ -148,6 +148,7 @@ where
     /// Returns registration, replay, or publication failures. If commit is unacknowledged
     /// or this future is dropped during commit, use [`load_checkpoint_for_recovery`]
     /// before deciding whether to retry. The row does not identify which attempt wrote it.
+    /// An unchanged row does not prove rollback while the original commit can still finish.
     pub async fn rebuild_in_store(
         pool: PgPool,
         projection_id: &str,
@@ -236,6 +237,7 @@ where
     ///
     /// If commit is unacknowledged or the future is dropped during commit, the
     /// replacement may already be durable. Reread with [`Self::load`] before retrying.
+    /// An unchanged row does not prove rollback while the original commit can still finish.
     pub async fn rebuild(
         &self,
     ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>>
@@ -280,6 +282,7 @@ where
 ///
 /// This verifies the registration and configuration even when normal binding fails.
 /// A returned row describes durable state, not the outcome of a particular attempt.
+/// An unchanged row does not prove rollback while the original commit can still finish.
 ///
 /// # Errors
 ///
@@ -1710,16 +1713,24 @@ mod tests {
                     signal.expect("rebuild must write its checkpoint before cancellation");
                 }
             }
-            assert_eq!(adapter.load().await.unwrap(), Some(original.clone()));
+            let visible = tokio::time::timeout(deadline, adapter.load())
+                .await
+                .expect("readers must see the previous row while publication is paused")
+                .unwrap();
+            assert_eq!(visible, Some(original.clone()));
         }
-        assert_eq!(adapter.load().await.unwrap(), Some(original));
-        let rebuilt = tokio::time::timeout(deadline, Box::pin(adapter.rebuild()))
-            .await
-            .expect("cancelled publication must release its locks")
-            .unwrap();
-        assert_eq!(rebuilt.version.0.get(), 2);
-        assert_eq!(rebuilt.state.payload, json!(0));
-        assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
+        tokio::time::timeout(
+            deadline,
+            Box::pin(async {
+                assert_eq!(adapter.load().await.unwrap(), Some(original));
+                let rebuilt = adapter.rebuild().await.unwrap();
+                assert_eq!(rebuilt.version.0.get(), 2);
+                assert_eq!(rebuilt.state.payload, json!(0));
+                assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
+            }),
+        )
+        .await
+        .expect("cancelled publication must allow reread and retry");
     }
 
     #[sqlx::test(migrations = false)]
