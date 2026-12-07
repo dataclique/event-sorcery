@@ -1725,33 +1725,35 @@ async fn checkpoint_guard_accepts_the_same_owned_string_as_resume() {
     assert_eq!(store.load(store.token).await.unwrap(), Some(resumed));
 }
 
-struct LossyDefault;
+struct PendingProjection<const START_PENDING: bool>;
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
-struct LossyPayload {
+struct LossyPayload<const START_PENDING: bool> {
     #[serde(skip)]
     pending: bool,
 }
 
-impl Default for LossyPayload {
+impl<const START_PENDING: bool> Default for LossyPayload<START_PENDING> {
     fn default() -> Self {
-        Self { pending: true }
+        Self {
+            pending: START_PENDING,
+        }
     }
 }
 
-impl Dependent for LossyDefault {
+impl<const START_PENDING: bool> Dependent for PendingProjection<START_PENDING> {
     type Dependencies = crate::deps![Counter];
 }
 
-impl Projection for LossyDefault {
-    type Payload = LossyPayload;
+impl<const START_PENDING: bool> Projection for PendingProjection<START_PENDING> {
+    type Payload = LossyPayload<START_PENDING>;
     type Error = Never;
 
     fn apply(
         &self,
-        _payload: &LossyPayload,
+        _payload: &Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
-    ) -> Result<LossyPayload, Never> {
+    ) -> Result<Self::Payload, Never> {
         event
             .sync()
             .on(|id, Counted| {
@@ -1776,7 +1778,7 @@ async fn only_published_prefixes_must_round_trip() {
         &feed,
         &store,
         token,
-        &LossyDefault,
+        &PendingProjection::<false>,
         &decoder,
         NonZeroUsize::MIN,
     )
@@ -1800,14 +1802,22 @@ async fn only_published_prefixes_must_round_trip() {
                 &feed,
                 &store,
                 token,
-                &LossyDefault,
+                &PendingProjection::<false>,
                 &decoder,
                 NonZeroUsize::MIN,
             )
             .await
         } else {
             let two = NonZeroUsize::new(2).unwrap();
-            catch_up(&feed, &store, token, &LossyDefault, &decoder, two).await
+            catch_up(
+                &feed,
+                &store,
+                token,
+                &PendingProjection::<false>,
+                &decoder,
+                two,
+            )
+            .await
         }
         .unwrap();
         assert_eq!(published, expected);
@@ -1832,7 +1842,7 @@ async fn catch_up_and_rebuild_reject_lossy_checkpoints() {
                 &reader,
                 &store,
                 token,
-                &LossyDefault,
+                &PendingProjection::<true>,
                 &decoder,
                 NonZeroUsize::MIN,
             )
@@ -1842,7 +1852,7 @@ async fn catch_up_and_rebuild_reject_lossy_checkpoints() {
                 &reader,
                 &store,
                 token,
-                &LossyDefault,
+                &PendingProjection::<true>,
                 &decoder,
                 NonZeroUsize::MIN,
             )
