@@ -1740,15 +1740,78 @@ impl Default for LossyPayload {
 }
 
 impl Dependent for LossyDefault {
-    type Dependencies = Nil;
+    type Dependencies = crate::deps![Counter];
 }
 
 impl Projection for LossyDefault {
     type Payload = LossyPayload;
     type Error = Never;
 
-    fn apply(&self, _payload: &LossyPayload, event: Never) -> Result<LossyPayload, Never> {
-        match event {}
+    fn apply(
+        &self,
+        _payload: &LossyPayload,
+        event: <Self::Dependencies as EntityList>::Event,
+    ) -> Result<LossyPayload, Never> {
+        event
+            .sync()
+            .on(|id, Counted| {
+                Ok(LossyPayload {
+                    pending: id == "pending",
+                })
+            })
+            .exhaustive()
+    }
+}
+
+#[tokio::test]
+async fn only_published_prefixes_must_round_trip() {
+    let (mut feed, store, original) = rebuild_fixture();
+    feed.references[0].stream = StreamIdentity::new("Counter", "pending");
+    feed.references[1].stream = StreamIdentity::new("Counter", "settled");
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+    let token = store.token;
+    *store.row.lock().unwrap() = None;
+
+    let result = catch_up(
+        &feed,
+        &store,
+        token,
+        &LossyDefault,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+    assert!(matches!(result, Err(CatchUpError::LossyPayload)));
+    assert_eq!(store.load(token).await.unwrap(), None);
+
+    let expected = PublishedRow {
+        version: WriteVersion(NonZeroU64::MIN),
+        state: Candidate {
+            checkpoint: Some(feed.references[1].position),
+            payload: json!({}),
+            ..original.state
+        },
+    };
+    for use_rebuild in [false, true] {
+        feed.head_reads.store(0, Ordering::Relaxed);
+        *store.row.lock().unwrap() = None;
+        let published = if use_rebuild {
+            rebuild(
+                &feed,
+                &store,
+                token,
+                &LossyDefault,
+                &decoder,
+                NonZeroUsize::MIN,
+            )
+            .await
+        } else {
+            let two = NonZeroUsize::new(2).unwrap();
+            catch_up(&feed, &store, token, &LossyDefault, &decoder, two).await
+        }
+        .unwrap();
+        assert_eq!(published, expected);
+        assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
     }
 }
 
