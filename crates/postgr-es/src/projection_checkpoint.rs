@@ -44,12 +44,13 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use sqlx::postgres::PgRow;
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Row};
 use thiserror::Error;
 
 use event_sorcery::projection_processor::{
-    self, Candidate, CatchUpError, CatchUpStorage, DecodeDependencies, PublishedRow,
-    RegistrationToken, RowFence, WriteVersion,
+    self, Candidate, CatchUpError, CatchUpStorage, DecodeDependencies, PublishedCheckpoint,
+    PublishedRow, RegistrationToken, RowFence, WriteVersion,
 };
 use event_sorcery::{
     CommittedEventReader, CommittedPosition, DependencyDecoder, FeedGeneration, HistoryFault,
@@ -359,6 +360,22 @@ impl CatchUpStorage for CheckpointStore {
         Ok(row)
     }
 
+    async fn load_checkpoint(
+        &self,
+        token: RegistrationToken,
+    ) -> Result<Option<PublishedCheckpoint>, PublishError> {
+        let mut transaction = self.pool.begin().await?;
+        let binding = lock_registration(&mut transaction, &self.projection_id).await?;
+        let RegistrationToken(token) = token;
+        let table = binding.qualified_table(&token.to_string())?;
+        binding
+            .check_configuration(&mut transaction, &self.configuration)
+            .await?;
+        let row = read_checkpoint(&mut transaction, &self.projection_id, &table, &binding).await?;
+        transaction.commit().await?;
+        Ok(row)
+    }
+
     async fn publish(
         &self,
         token: RegistrationToken,
@@ -627,16 +644,17 @@ async fn advance_checkpoint(
     binding
         .check_configuration(&mut transaction, configuration)
         .await?;
-    let row = read_row(&mut transaction, projection_id, &table, &binding)
+    let observed = write_version(observed_version)?;
+    let row = read_checkpoint(&mut transaction, projection_id, &table, &binding)
         .await?
-        .filter(|row| row.version == observed_version)
+        .filter(|row| row.version == observed)
         .ok_or(PublishError::Conflict)?;
     if row.generation != candidate.generation {
         return Err(PublishError::ForeignCheckpoint);
     }
     let position = storage_position(candidate)?;
     let previous = row
-        .position
+        .checkpoint
         .map(CommittedPosition::into_storage)
         .transpose()?;
     if previous.map(|(_, position)| position) > position {
@@ -717,13 +735,76 @@ async fn lock_registration(
 }
 
 #[derive(sqlx::FromRow)]
-struct StoredRow {
+struct StoredCheckpoint {
     schema_version: i64,
     configuration_revision: String,
     write_version: i64,
     generation: Value,
     checkpoint_position: Option<i64>,
-    payload: Value,
+}
+
+impl StoredCheckpoint {
+    fn validate(self, binding: &Registration) -> Result<PublishedCheckpoint, PublishError> {
+        if self.schema_version != binding.schema_version
+            || self.configuration_revision != binding.configuration_revision
+        {
+            return Err(PublishError::IncompatibleRow);
+        }
+        let version = write_version(self.write_version)?;
+        let uuid = serde_json::from_value(self.generation)?;
+        let checkpoint = self
+            .checkpoint_position
+            .map(|position| CommittedPosition::from_storage(uuid, position))
+            .transpose()?;
+        Ok(PublishedCheckpoint {
+            version,
+            generation: FeedGeneration::from_storage(uuid),
+            checkpoint,
+        })
+    }
+}
+
+enum CheckpointColumns {
+    Metadata,
+    WithPayload,
+}
+
+async fn read_checkpoint_row(
+    connection: &mut PgConnection,
+    projection_id: &str,
+    table: &str,
+    columns: CheckpointColumns,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    let payload = match columns {
+        CheckpointColumns::Metadata => "",
+        CheckpointColumns::WithPayload => ", payload",
+    };
+    let statement = format!(
+        "SELECT schema_version, configuration_revision, write_version,
+                to_jsonb(feed_generation) AS generation, checkpoint_position{payload}
+         FROM {table} WHERE projection_id = $1",
+    );
+    sqlx::query(AssertSqlSafe(statement))
+        .bind(projection_id)
+        .fetch_optional(connection)
+        .await
+}
+
+async fn read_checkpoint(
+    connection: &mut PgConnection,
+    projection_id: &str,
+    table: &str,
+    binding: &Registration,
+) -> Result<Option<PublishedCheckpoint>, PublishError> {
+    read_checkpoint_row(
+        connection,
+        projection_id,
+        table,
+        CheckpointColumns::Metadata,
+    )
+    .await?
+    .map(|row| StoredCheckpoint::from_row(&row)?.validate(binding))
+    .transpose()
 }
 
 async fn read_row(
@@ -732,32 +813,22 @@ async fn read_row(
     table: &str,
     binding: &Registration,
 ) -> Result<Option<SavedCheckpoint>, PublishError> {
-    let statement = format!(
-        "SELECT schema_version, configuration_revision, write_version,
-                to_jsonb(feed_generation) AS generation, checkpoint_position, payload
-         FROM {table} WHERE projection_id = $1",
-    );
-    let row: Option<StoredRow> = sqlx::query_as(AssertSqlSafe(statement))
-        .bind(projection_id)
-        .fetch_optional(connection)
-        .await?;
-    row.map(|row| {
-        if row.schema_version != binding.schema_version
-            || row.configuration_revision != binding.configuration_revision
-            || row.write_version <= 0
-        {
-            return Err(PublishError::IncompatibleRow);
-        }
-        let uuid = serde_json::from_value(row.generation)?;
-        let position = row
-            .checkpoint_position
-            .map(|position| CommittedPosition::from_storage(uuid, position))
-            .transpose()?;
+    read_checkpoint_row(
+        connection,
+        projection_id,
+        table,
+        CheckpointColumns::WithPayload,
+    )
+    .await?
+    .map(|row| {
+        let stored = StoredCheckpoint::from_row(&row)?;
+        let version = stored.write_version;
+        let metadata = stored.validate(binding)?;
         Ok(SavedCheckpoint {
-            version: row.write_version,
-            generation: FeedGeneration::from_storage(uuid),
-            position,
-            payload: row.payload,
+            version,
+            generation: metadata.generation,
+            position: metadata.checkpoint,
+            payload: row.try_get("payload")?,
         })
     })
     .transpose()
@@ -2320,6 +2391,19 @@ mod tests {
         assert_eq!(raw.state.generation, generation);
         assert_eq!(raw.state.checkpoint, None);
         assert_eq!(raw.state.payload, json!("invalid"));
+        sqlx::query(
+            "UPDATE public.totals_projection SET payload = '1e400'::jsonb WHERE projection_id = $1",
+        )
+        .bind(ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let inspection =
+            super::load_checkpoint_for_recovery(pool.clone(), ID, token, configuration()).await;
+        assert!(matches!(
+            inspection,
+            Err(PublishError::Storage(sqlx::Error::ColumnDecode { .. }))
+        ));
         let rebuilt = super::PostgresProjectionAdapter::rebuild_in_store(
             pool.clone(),
             ID,
