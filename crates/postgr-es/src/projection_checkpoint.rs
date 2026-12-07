@@ -492,7 +492,7 @@ pub enum PublishError {
     Storage(#[from] sqlx::Error),
     /// Commit acknowledgement was not confirmed; start over from a durable read.
     #[error("could not confirm projection checkpoint commit; reread durable state before retry")]
-    UnknownCommit(#[source] sqlx::Error),
+    UnknownCommit(#[source] crate::UnknownCommitOutcome),
 }
 
 async fn publish_first(
@@ -716,7 +716,7 @@ async fn verify_stored_payload(
 fn classify_publication_commit(error: sqlx::Error) -> PublishError {
     match crate::UnknownCommitOutcome::classify(error) {
         Ok(rejection) => PublishError::Storage(rejection),
-        Err(unknown) => PublishError::UnknownCommit(unknown.0),
+        Err(unknown) => PublishError::UnknownCommit(unknown),
     }
 }
 
@@ -890,6 +890,21 @@ mod tests {
             revision: "initial".to_owned(),
             inputs: json!({"multiplier": 2}),
         }
+    }
+
+    #[test]
+    fn uncertain_publication_preserves_the_outcome_and_driver_error() {
+        let error = super::classify_publication_commit(sqlx::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert!(matches!(error, PublishError::UnknownCommit(_)));
+        let outcome = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<crate::UnknownCommitOutcome>())
+            .expect("preserve the typed uncertain commit outcome");
+        assert!(matches!(
+            std::error::Error::source(outcome).and_then(|source| source.downcast_ref::<sqlx::Error>()),
+            Some(sqlx::Error::Io(source)) if source.kind() == std::io::ErrorKind::ConnectionReset
+        ));
     }
 
     #[sqlx::test(migrations = false)]
