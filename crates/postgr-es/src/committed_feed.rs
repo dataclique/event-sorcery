@@ -298,10 +298,11 @@ pub(crate) async fn verify_runtime_feed_access(pool: &sqlx::PgPool) -> Result<()
 }
 
 async fn validate_runtime_feed_access(connection: &mut PgConnection) -> Result<(), OpenFeedError> {
-    let role: String = sqlx::query_scalar("SELECT session_user::text")
-        .fetch_one(&mut *connection)
-        .await?;
-    if !has_restricted_feed_access(connection, &role).await? {
+    let (login, effective_role): (String, String) =
+        sqlx::query_as("SELECT session_user::text, current_user::text")
+            .fetch_one(&mut *connection)
+            .await?;
+    if login != effective_role || !has_restricted_feed_access(connection, &login).await? {
         return Err(OpenFeedError::IncompatibleWriter);
     }
     Ok(())
@@ -770,6 +771,31 @@ mod tests {
     };
 
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
+
+    #[sqlx::test(migrations = false)]
+    async fn writer_validation_requires_the_configured_login_to_be_effective(pool: PgPool) {
+        let login = "event_sorcery_feed_test";
+        let database = format!("feed_{}", JobId::new());
+        let owner = crate::provision_committed_feed(&pool, &database, login)
+            .await
+            .unwrap();
+        let options = owner.connect_options().as_ref().clone().username(login);
+        let runtime = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        super::verify_runtime_feed_access(&runtime).await.unwrap();
+        sqlx::query("SET ROLE event_sorcery_feed_test_reader")
+            .execute(&runtime)
+            .await
+            .unwrap();
+        let result = super::verify_runtime_feed_access(&runtime).await;
+        assert!(
+            matches!(result, Err(crate::OpenFeedError::IncompatibleWriter)),
+            "{result:?}"
+        );
+    }
 
     #[sqlx::test(migrations = false)]
     async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
