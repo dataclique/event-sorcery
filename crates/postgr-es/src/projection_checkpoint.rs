@@ -1929,12 +1929,12 @@ mod tests {
             }
             gate.rollback().await.unwrap();
         };
-        let ((earlier_result, later_result), ()) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(writes, release)
-            })
-            .await
-            .expect("both writers must reach their UPDATE before either can publish");
+        let ((earlier_result, later_result), ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(async { tokio::join!(writes, release) }),
+        )
+        .await
+        .expect("both writers must reach their UPDATE before either can publish");
         let (position, payload) = match (earlier_result, later_result) {
             (Ok(2), Err(PublishError::Conflict)) => (earlier_position, json!({"total": 8})),
             (Err(PublishError::Conflict), Ok(2)) => (later_position, json!({"total": 13})),
@@ -2151,12 +2151,12 @@ mod tests {
             }
             gate.rollback().await.unwrap();
         };
-        let ((first_result, second_result), ()) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(attempts, release)
-            })
-            .await
-            .expect("both writers must reach INSERT before either can publish");
+        let ((first_result, second_result), ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(async { tokio::join!(attempts, release) }),
+        )
+        .await
+        .expect("both writers must reach INSERT before either can publish");
         let (checkpoint, payload) = match (first_result, second_result) {
             (Ok(1), Err(PublishError::Conflict)) => (None, first.payload),
             (Err(PublishError::Conflict), Ok(1)) => (
