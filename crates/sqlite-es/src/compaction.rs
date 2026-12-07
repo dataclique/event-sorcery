@@ -256,7 +256,8 @@ pub async fn protect_compaction_replay(
                         WHERE aggregate_type = ?1),
                 EXISTS (SELECT 1 FROM events WHERE aggregate_type = ?1)
                 OR EXISTS (SELECT 1 FROM snapshots WHERE aggregate_type = ?1)
-                OR EXISTS (SELECT 1 FROM compaction_archive_batches WHERE aggregate_type = ?1)",
+                OR EXISTS (SELECT 1 FROM compaction_archive_batches WHERE aggregate_type = ?1)
+                OR EXISTS (SELECT 1 FROM compaction_deleted_history WHERE aggregate_type = ?1)",
     )
     .bind(aggregate_type)
     .fetch_one(&mut *transaction)

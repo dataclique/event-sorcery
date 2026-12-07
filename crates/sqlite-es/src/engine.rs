@@ -940,6 +940,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_registration_refuses_a_type_compacted_before_snapshot_discard() {
+        let pool = create_test_pool().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        let stream = StreamIdentity::new("pruned-replay", "one");
+        let events = [serialized_event(&stream, 1)];
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &events)
+                    .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::compact_events(
+                &pool,
+                &stream.aggregate_type,
+                CompactionPolicy::CompactAfterSnapshot
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        sqlx::query("DELETE FROM snapshots WHERE aggregate_type = ?1")
+            .bind(&stream.aggregate_type)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            crate::protect_compaction_replay(&pool, &stream.aggregate_type).await,
+            Err(crate::ApplyCompactionArchiveError::UnprovenReplayHistory)
+        ));
+    }
+
+    #[tokio::test]
     async fn ordinary_compaction_keeps_archive_required_events() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool.clone());
