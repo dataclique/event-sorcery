@@ -769,8 +769,45 @@ mod tests {
             .commit(CommitRequest::new(stream.clone(), &[appended]))
             .await
             .unwrap();
-        assert_eq!(prepare().await.unwrap(), Some(selected));
+        assert_eq!(prepare().await.unwrap().as_ref(), Some(&selected));
+        let apply = |readback| {
+            crate::apply_compaction_archive(
+                &pool,
+                &selected.id,
+                CompactionPolicy::CompactAfterSnapshot,
+                readback,
+            )
+        };
+        let failure = crate::publish_compaction_archive(
+            &pool,
+            &selected,
+            CompactionPolicy::CompactAfterSnapshot,
+            async |_| Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            failure,
+            crate::PublishCompactionArchiveError::Archive(source)
+                if source.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
         assert_eq!(engine.load_events(&stream, None).await.unwrap().len(), 3);
+        let unrelated = b"not the durably read batch";
+        assert!(matches!(
+            apply(unrelated).await,
+            Err(crate::ApplyCompactionArchiveError::ReadbackMismatch)
+        ));
+        assert_eq!(engine.load_events(&stream, None).await.unwrap().len(), 3);
+        assert_eq!(apply(&selected.manifest).await.unwrap(), 1);
+        assert_eq!(apply(&selected.manifest).await.unwrap(), 1);
+        let surviving = engine.load_events(&stream, None).await.unwrap();
+        assert_eq!(
+            surviving
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
     }
 
     #[tokio::test]

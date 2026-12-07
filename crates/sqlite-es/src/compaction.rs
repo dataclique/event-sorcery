@@ -62,7 +62,8 @@ pub async fn prepare_compaction_archive(
     }
     let pending: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT batch_id, CASE WHEN length(manifest) <= ?2 THEN manifest END
-         FROM compaction_archive_batches WHERE aggregate_type = ?1",
+         FROM compaction_archive_batches WHERE aggregate_type = ?1
+           AND deleted_count IS NULL AND abandoned = 0",
     )
     .bind(aggregate_type)
     .bind(i64::try_from(max_bytes.get())?)
@@ -139,7 +140,7 @@ async fn select_archive_manifest(
             .checked_add(separator)
             .and_then(|size| size.checked_add(envelope.len()))
             .and_then(|size| size.checked_add(SUFFIX.len()));
-        if !size.is_some_and(|size| size <= max_bytes) {
+        if size.is_none_or(|size| size > max_bytes) {
             if separator == 0 {
                 return Err(PrepareCompactionArchiveError::ByteLimit);
             }
@@ -155,6 +156,186 @@ async fn select_archive_manifest(
     }
     manifest.extend_from_slice(SUFFIX);
     Ok(Some(manifest))
+}
+
+/// Status of a persisted archive batch, independent of external storage acknowledgements.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompactionArchiveStatus {
+    /// Source events have not been deleted for this batch.
+    Pending,
+    /// The exact verified batch was deleted; contains the number of events removed.
+    Applied(u64),
+    /// The batch was retired without deleting events.
+    Abandoned,
+}
+
+/// Failure to verify or apply archive-backed deletion.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApplyCompactionArchiveError {
+    /// The requested batch does not exist in this store.
+    #[error("unknown compaction archive batch")]
+    Missing,
+    /// The batch was retired without deletion.
+    #[error("compaction archive batch was abandoned")]
+    Abandoned,
+    /// The complete archive readback did not match the persisted batch.
+    #[error("compaction archive readback does not match the selected events")]
+    ReadbackMismatch,
+    /// One or more events no longer match the selection or deletion policy.
+    #[error("compaction archive selection is no longer eligible")]
+    Stale,
+    /// A registered replay consumer needs this type's history.
+    #[error("compaction archive deletion would remove required replay history")]
+    ReplayRequired,
+    /// A count or retention window cannot be represented.
+    #[error("compaction archive count or window exceeds the integer range")]
+    IntegerRange(#[from] std::num::TryFromIntError),
+    /// SQLite could not read or apply the batch.
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+}
+
+/// Failure to publish, verify or apply the selected archive batch.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PublishCompactionArchiveError<ArchiveError> {
+    /// The archive adapter could not publish or read back the batch.
+    #[error("archive publication or readback failed")]
+    Archive(#[source] ArchiveError),
+    /// SQLite refused or could not complete deletion of the batch.
+    #[error(transparent)]
+    Apply(#[from] ApplyCompactionArchiveError),
+}
+
+/// Publish the selected batch and verify its full durable readback before deletion.
+///
+/// The callback runs outside the write transaction. It must publish idempotently
+/// by batch ID and return bytes read from the durable destination, not the input
+/// bytes or a write acknowledgment. The caller must coordinate retention policy
+/// changes with compaction and supply the current policy.
+///
+/// # Errors
+///
+/// Returns the callback's error or a typed verification or deletion error.
+pub async fn publish_compaction_archive<ArchiveError>(
+    pool: &SqlitePool,
+    batch: &CompactionArchiveBatch,
+    policy: CompactionPolicy,
+    publish_and_read: impl AsyncFnOnce(&CompactionArchiveBatch) -> Result<Vec<u8>, ArchiveError>,
+) -> Result<u64, PublishCompactionArchiveError<ArchiveError>> {
+    let readback = publish_and_read(batch)
+        .await
+        .map_err(PublishCompactionArchiveError::Archive)?;
+    Ok(apply_compaction_archive(pool, &batch.id, policy, &readback).await?)
+}
+
+pub(crate) async fn apply_compaction_archive(
+    pool: &SqlitePool,
+    id: &str,
+    policy: CompactionPolicy,
+    durable_readback: &[u8],
+) -> Result<u64, ApplyCompactionArchiveError> {
+    use ApplyCompactionArchiveError::{
+        Abandoned, Missing, ReadbackMismatch, ReplayRequired, Stale,
+    };
+
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (aggregate_type, matches, deleted, abandoned): (String, bool, Option<i64>, bool) =
+        sqlx::query_as(
+            "SELECT aggregate_type, manifest = ?2, deleted_count, abandoned
+             FROM compaction_archive_batches WHERE batch_id = ?1",
+        )
+        .bind(id)
+        .bind(durable_readback)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(Missing)?;
+    if abandoned {
+        return Err(Abandoned);
+    }
+    if !matches {
+        return Err(ReadbackMismatch);
+    }
+    if let Some(count) = deleted {
+        return Ok(u64::try_from(count)?);
+    }
+
+    let window = match policy {
+        CompactionPolicy::Retain => return Err(Stale),
+        CompactionPolicy::CompactAfterSnapshot => None,
+        CompactionPolicy::RetainLast { events } => Some(i64::try_from(events)?),
+    };
+    let replay_required: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM compaction_archive_replay_requirements WHERE aggregate_type = ?1)",
+    )
+    .bind(&aggregate_type)
+    .fetch_one(&mut *transaction)
+    .await?;
+    if replay_required {
+        return Err(ReplayRequired);
+    }
+    let deleted = delete_archived_selection(&mut transaction, id, &aggregate_type, window).await?;
+    transaction.commit().await?;
+    Ok(deleted)
+}
+
+async fn delete_archived_selection(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+    aggregate_type: &str,
+    window: Option<i64>,
+) -> Result<u64, ApplyCompactionArchiveError> {
+    let expected: i64 = sqlx::query_scalar(
+        "SELECT json_array_length(CAST(manifest AS TEXT), '$.events')
+         FROM compaction_archive_batches WHERE batch_id = ?1",
+    )
+    .bind(id)
+    .fetch_one(&mut *connection)
+    .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM events AS event
+         WHERE event.aggregate_type = ?2
+           AND event.sequence <= (SELECT snapshot.last_sequence FROM snapshots snapshot
+               WHERE snapshot.aggregate_type = event.aggregate_type
+                 AND snapshot.aggregate_id = event.aggregate_id)
+           AND (?3 IS NULL OR event.sequence <= (SELECT max(newest.sequence) FROM events newest
+               WHERE newest.aggregate_type = event.aggregate_type
+                 AND newest.aggregate_id = event.aggregate_id) - ?3)
+           AND EXISTS (
+               SELECT 1 FROM compaction_archive_batches batch,
+                   json_each(CAST(batch.manifest AS TEXT), '$.events') selected
+               WHERE batch.batch_id = ?1
+                 AND selected.value ->> '$.aggregate_type' = event.aggregate_type
+                 AND selected.value ->> '$.aggregate_id' = event.aggregate_id
+                 AND selected.value ->> '$.sequence' = event.sequence
+                 AND selected.value ->> '$.event_type' = event.event_type
+                 AND selected.value ->> '$.event_version' = event.event_version
+                 AND selected.value ->> '$.payload' = CAST(event.payload AS TEXT)
+                 AND selected.value ->> '$.metadata' = CAST(event.metadata AS TEXT)
+           )",
+    )
+    .bind(id)
+    .bind(aggregate_type)
+    .bind(window)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected();
+    if deleted == 0 || deleted != u64::try_from(expected)? {
+        return Err(ApplyCompactionArchiveError::Stale);
+    }
+    let updated =
+        sqlx::query("UPDATE compaction_archive_batches SET deleted_count = ?2 WHERE batch_id = ?1")
+            .bind(id)
+            .bind(expected)
+            .execute(connection)
+            .await?
+            .rows_affected();
+    if updated != 1 {
+        return Err(ApplyCompactionArchiveError::Stale);
+    }
+    Ok(deleted)
 }
 
 /// Delete compactable events that are already represented by snapshots.
