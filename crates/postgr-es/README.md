@@ -266,8 +266,10 @@ the embedded migrator.
 
 ## Testing
 
-Real PostgreSQL tests run in the normal crate suite. Start PostgreSQL and
-configure `DATABASE_URL` for a role that can create isolated test databases:
+Real PostgreSQL tests run in the normal crate suite. Start PostgreSQL, set
+`DATABASE_URL` to a login with `CREATEDB`, and ensure the same cluster has the
+separate `event_sorcery_feed_test` login. See the
+[local PostgreSQL setup](../../README.md#local-postgresql) for role setup.
 
 ```sh
 cargo nextest run -p postgr-es
