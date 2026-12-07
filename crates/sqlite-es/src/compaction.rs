@@ -10,10 +10,22 @@ use event_sorcery_core::CompactionPolicy;
 /// Durable SQLite selection to publish to an archive.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CompactionArchiveBatch {
+    id: String,
+    manifest: Vec<u8>,
+}
+
+impl CompactionArchiveBatch {
     /// Stable ID for immutable publication and retries.
-    pub id: String,
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     /// Exact serialized event envelopes; persist these bytes without modification.
-    pub manifest: Vec<u8>,
+    #[must_use]
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
 }
 
 /// Failure to durably select an archive batch.
@@ -325,10 +337,32 @@ pub async fn publish_compaction_archive<ArchiveError>(
     policy: CompactionPolicy,
     publish_and_read: impl AsyncFnOnce(&CompactionArchiveBatch) -> Result<Vec<u8>, ArchiveError>,
 ) -> Result<u64, PublishCompactionArchiveError<ArchiveError>> {
+    verify_archive_batch_before_publication(pool, batch).await?;
     let readback = publish_and_read(batch)
         .await
         .map_err(PublishCompactionArchiveError::Archive)?;
     Ok(apply_compaction_archive(pool, &batch.id, policy, &readback).await?)
+}
+
+async fn verify_archive_batch_before_publication(
+    pool: &SqlitePool,
+    batch: &CompactionArchiveBatch,
+) -> Result<(), ApplyCompactionArchiveError> {
+    let (matches, abandoned): (bool, bool) = sqlx::query_as(
+        "SELECT manifest = ?2, abandoned FROM compaction_archive_batches WHERE batch_id = ?1",
+    )
+    .bind(batch.id())
+    .bind(batch.manifest())
+    .fetch_optional(pool)
+    .await?
+    .ok_or(ApplyCompactionArchiveError::Missing)?;
+    if abandoned {
+        return Err(ApplyCompactionArchiveError::Abandoned);
+    }
+    if !matches {
+        return Err(ApplyCompactionArchiveError::ReadbackMismatch);
+    }
+    Ok(())
 }
 
 pub(crate) async fn apply_compaction_archive(

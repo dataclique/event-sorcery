@@ -755,11 +755,11 @@ mod tests {
             )
         };
         let abandoned = prepare().await.unwrap().unwrap();
-        crate::abandon_compaction_archive(&pool, &abandoned.id)
+        crate::abandon_compaction_archive(&pool, abandoned.id())
             .await
             .unwrap();
         assert_eq!(
-            crate::compaction_archive_status(&pool, &abandoned.id)
+            crate::compaction_archive_status(&pool, abandoned.id())
                 .await
                 .unwrap(),
             Some(crate::CompactionArchiveStatus::Abandoned)
@@ -769,10 +769,10 @@ mod tests {
             crate::protect_compaction_replay(&pool, &stream.aggregate_type).await,
             Err(crate::ApplyCompactionArchiveError::UnprovenReplayHistory)
         ));
-        assert_ne!(abandoned.id, selected.id);
-        assert_eq!(abandoned.manifest, selected.manifest);
+        assert_ne!(abandoned.id(), selected.id());
+        assert_eq!(abandoned.manifest(), selected.manifest());
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&selected.manifest).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(selected.manifest()).unwrap(),
             serde_json::json!({"version": 1, "events": [{
                 "aggregate_type": "archive-batch", "aggregate_id": "one", "sequence": 1,
                 "event_type": "Created", "event_version": "1.0",
@@ -789,11 +789,28 @@ mod tests {
         let apply = |readback| {
             crate::apply_compaction_archive(
                 &pool,
-                &selected.id,
+                selected.id(),
                 CompactionPolicy::CompactAfterSnapshot,
                 readback,
             )
         };
+        let unrelated_store = create_test_pool().await.unwrap();
+        let foreign = crate::publish_compaction_archive(
+            &unrelated_store,
+            &selected,
+            CompactionPolicy::CompactAfterSnapshot,
+            async |_| -> Result<Vec<u8>, std::io::Error> {
+                panic!("publication must not run for a batch from another store");
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            foreign,
+            crate::PublishCompactionArchiveError::Apply(
+                crate::ApplyCompactionArchiveError::Missing
+            )
+        ));
         let failure = crate::publish_compaction_archive(
             &pool,
             &selected,
@@ -815,19 +832,19 @@ mod tests {
         ));
         assert_eq!(engine.load_events(&stream, None).await.unwrap().len(), 3);
         assert_eq!(
-            crate::compaction_archive_status(&pool, &selected.id)
+            crate::compaction_archive_status(&pool, selected.id())
                 .await
                 .unwrap(),
             Some(crate::CompactionArchiveStatus::Pending)
         );
-        assert_eq!(apply(&selected.manifest).await.unwrap(), 1);
+        assert_eq!(apply(selected.manifest()).await.unwrap(), 1);
         assert_eq!(
-            crate::compaction_archive_status(&pool, &selected.id)
+            crate::compaction_archive_status(&pool, selected.id())
                 .await
                 .unwrap(),
             Some(crate::CompactionArchiveStatus::Applied(1))
         );
-        assert_eq!(apply(&selected.manifest).await.unwrap(), 1);
+        assert_eq!(apply(selected.manifest()).await.unwrap(), 1);
         let surviving = engine.load_events(&stream, None).await.unwrap();
         assert_eq!(
             surviving
@@ -868,9 +885,9 @@ mod tests {
         assert!(matches!(
             crate::apply_compaction_archive(
                 &pool,
-                &batch.id,
+                batch.id(),
                 CompactionPolicy::CompactAfterSnapshot,
-                &batch.manifest,
+                batch.manifest(),
             )
             .await,
             Err(crate::ApplyCompactionArchiveError::ReplayRequired)
