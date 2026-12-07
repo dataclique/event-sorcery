@@ -633,6 +633,7 @@ mod tests {
     #[test]
     fn stored_decoder_applies_cqrs_upcasters_in_order() {
         struct UpgradeBorn;
+
         struct RenameBorn;
 
         impl EventUpcaster for RenameBorn {
@@ -640,10 +641,9 @@ mod tests {
                 (event_type, version) == ("LegacyBorn", "0")
             }
 
-            fn upcast(
-                &self,
-                mut event: cqrs_es::persist::SerializedEvent,
-            ) -> cqrs_es::persist::SerializedEvent {
+            fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
+                assert_eq!(event.event_type, "LegacyBorn");
+                assert_eq!(event.event_version, "0");
                 event.event_type = "AlphaBorn".into();
                 event
             }
@@ -654,10 +654,7 @@ mod tests {
                 (event_type, version) == ("AlphaBorn", "0")
             }
 
-            fn upcast(
-                &self,
-                mut event: cqrs_es::persist::SerializedEvent,
-            ) -> cqrs_es::persist::SerializedEvent {
+            fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
                 event.event_version = "1".into();
                 event.payload = serde_json::json!("Born");
                 event
@@ -675,7 +672,7 @@ mod tests {
             },
         ])
         .unwrap();
-        let stored = cqrs_es::persist::SerializedEvent::new(
+        let stored = SerializedEvent::new(
             "a1".into(),
             1,
             "Alpha".into(),
@@ -684,8 +681,26 @@ mod tests {
             serde_json::json!({"legacy": true}),
             serde_json::json!({}),
         );
+        let current = SerializedEvent::new(
+            "a1".into(),
+            1,
+            "Alpha".into(),
+            "AlphaBorn".into(),
+            "1".into(),
+            serde_json::json!("Born"),
+            serde_json::json!({}),
+        );
         let event = decoder.decode(stored).unwrap();
         assert!(matches!(event, Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1"));
+        let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![crate::ScopedUpcaster {
+            aggregate_type: Alpha::AGGREGATE_TYPE,
+            upcaster: Box::new(RenameBorn),
+        }])
+        .unwrap();
+        assert!(matches!(
+            decoder.decode(current).unwrap(),
+            Some(OneOf::Here((id, AlphaEvent::Born))) if id == "a1"
+        ));
     }
 
     #[test]
@@ -725,12 +740,21 @@ mod tests {
         ];
         let original_stream = crate::StreamIdentity::new("Alpha", "a1");
         for (field, change) in changes {
-            let decoder =
-                crate::DependencyDecoder::<TwoEntityList>::new(vec![crate::ScopedUpcaster {
+            let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![
+                crate::ScopedUpcaster {
                     aggregate_type: Alpha::AGGREGATE_TYPE,
                     upcaster: Box::new(change),
-                }])
-                .unwrap();
+                },
+                crate::ScopedUpcaster {
+                    aggregate_type: Alpha::AGGREGATE_TYPE,
+                    upcaster: Box::new(Redirect(|event| {
+                        event.aggregate_type = "Alpha".into();
+                        event.aggregate_id = "a1".into();
+                        event.sequence = 1;
+                    })),
+                },
+            ])
+            .unwrap();
             let beta = SerializedEvent::new(
                 "7".into(),
                 17,
