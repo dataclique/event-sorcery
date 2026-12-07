@@ -293,14 +293,17 @@ retention bounds, and registered replay requirements in the deletion
 transaction. It MUST delete only the verified selection and record completion
 atomically. After an uncertain commit, the caller MUST be able to read the
 outcome by batch ID. A stale batch MAY be abandoned without deleting any rows or
-reporting deletion success. Concurrent appends MUST NOT enlarge the selection.
-Unverified or ineligible rows MUST remain intact.
+reporting deletion success. Applied and abandoned batches retain their outcome,
+not copies of their envelopes. Concurrent appends MUST NOT enlarge the
+selection. Unverified or ineligible rows MUST remain intact.
 
 SQLite does not replay from the archive. A registered consumer's history
 requirement MUST block deletion of the history it needs. Registration MUST be
 serialized with deletion and MUST fail if the store cannot establish that the
-requested history is still available, including when legacy pruning cannot be
-ruled out.
+requested history is still available. The provisioner MUST establish that the
+aggregate type is new before registering it; SQLite records subsequent pruning
+and refuses registration when it finds existing state or evidence of deletion.
+An empty legacy database is not proof of an unpruned history.
 
 ### Durable jobs and Apalis
 

@@ -41,8 +41,9 @@ This delivery does not add archive-backed replay. If a declared consumer needs
 history that the batch would remove, SQLite keeps it. The durable replay
 requirement and deletion must be coordinated through the same store; a caller's
 transient observation is not a sufficient gate. Registration refuses a range
-when the store cannot establish its availability, including when legacy pruning
-cannot be ruled out.
+when the store finds existing state or evidence of prior deletion. The
+provisioner must establish that the type is new. SQLite records pruning after
+migration; it does not infer freshness from empty legacy tables.
 
 ## Alternatives considered
 
@@ -58,7 +59,8 @@ cannot be ruled out.
 ## Consequences
 
 Batches are recoverable across interruption before verification or after SQLite
-commit. Archive writers must tolerate retries with the same ID. An archive may
-exist without a matching deletion. Direct SQL and older binaries that do not
-observe the archive requirement must not perform compaction on an opted-in
-store. This change does not add a PostgreSQL or binding API.
+commit. SQLite retains the outcome but discards the manifest after applying or
+abandoning a batch. Archive writers must tolerate retries with the same ID. An
+archive may exist without a matching deletion. Direct SQL and older binaries
+that do not observe the archive requirement must not perform compaction on an
+opted-in store. This change does not add a PostgreSQL or binding API.

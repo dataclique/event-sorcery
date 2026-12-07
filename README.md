@@ -61,6 +61,15 @@ untouched. Projected entities retain all events. See
 [event compaction](docs/cqrs.md#event-compaction) for window semantics and
 snapshot-recovery requirements.
 
+SQLite callers can opt in with `sqlite_es::require_compaction_archive`, then use
+`prepare_compaction_archive` to get the same durable batch on retry and
+`publish_compaction_archive` to publish and read it back before deletion. The
+archive adapter owns its storage format and durability. Use
+`compaction_archive_status` to inspect the durable outcome after interruption.
+`protect_compaction_replay` keeps a fresh aggregate type's history in SQLite
+when consumers still need it; archive files are not a replay source for this
+API.
+
 ## Examples
 
 Runnable end-to-end examples live in [`examples/simple`](examples/simple/) and
