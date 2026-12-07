@@ -773,31 +773,6 @@ mod tests {
     use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
 
     #[sqlx::test(migrations = false)]
-    async fn writer_validation_requires_the_configured_login_to_be_effective(pool: PgPool) {
-        let login = "event_sorcery_feed_test";
-        let database = format!("feed_{}", JobId::new());
-        let owner = crate::provision_committed_feed(&pool, &database, login)
-            .await
-            .unwrap();
-        let options = owner.connect_options().as_ref().clone().username(login);
-        let runtime = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .unwrap();
-        super::verify_runtime_feed_access(&runtime).await.unwrap();
-        sqlx::query("SET ROLE event_sorcery_feed_test_reader")
-            .execute(&runtime)
-            .await
-            .unwrap();
-        let result = super::verify_runtime_feed_access(&runtime).await;
-        assert!(
-            matches!(result, Err(crate::OpenFeedError::IncompatibleWriter)),
-            "{result:?}"
-        );
-    }
-
-    #[sqlx::test(migrations = false)]
     async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
         let role = "event_sorcery_feed_test";
         let db = format!("feed_{}", JobId::new());
@@ -973,6 +948,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(anchors, 0);
+        let mut switched = reopened.acquire().await.unwrap();
+        sqlx::query("SET ROLE event_sorcery_feed_test_reader")
+            .execute(&mut *switched)
+            .await
+            .unwrap();
+        let switched_role = super::validate_runtime_feed_access(&mut switched).await;
+        drop(switched);
         reopened.close().await;
         owner.close().await;
         let quoted = indexed_query::quote_identifier(&db);
@@ -980,6 +962,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        assert!(
+            matches!(switched_role, Err(crate::OpenFeedError::IncompatibleWriter)),
+            "{switched_role:?}"
+        );
     }
 
     #[sqlx::test(migrations = false)]
