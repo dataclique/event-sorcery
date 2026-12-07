@@ -1136,13 +1136,41 @@ mod tests {
             .bind(sequence)
             .bind(version)
             .bind(json!({"sequence": sequence}))
-            .fetch_one(&pool)
+        };
+        let append = |sequence: i64| {
+            sqlx::query(
+                "SELECT public.append_committed_event(\
+                    'Counter', 'fixture', $1, 'Incremented', '1', '{}'::jsonb, '{}'::jsonb\
+                 )",
+            )
+            .bind(sequence)
         };
 
-        assert_eq!(write(3, 1).await.unwrap(), 1);
-        assert_eq!(write(4, 3).await.unwrap(), 0);
-        assert_eq!(write(2, 2).await.unwrap(), 0);
-        assert_eq!(write(5, 2).await.unwrap(), 1);
+        let error = write(3, 1).fetch_one(&pool).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22023")
+        );
+
+        let mut transaction = pool.begin().await.unwrap();
+        for sequence in 1..=3 {
+            append(sequence).execute(&mut *transaction).await.unwrap();
+        }
+        assert_eq!(write(3, 1).fetch_one(&mut *transaction).await.unwrap(), 1);
+        transaction.commit().await.unwrap();
+
+        let error = write(4, 2).fetch_one(&pool).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22023")
+        );
+        assert_eq!(write(3, 3).fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(write(2, 2).fetch_one(&pool).await.unwrap(), 0);
+
+        for sequence in 4..=5 {
+            append(sequence).execute(&pool).await.unwrap();
+        }
+        assert_eq!(write(5, 2).fetch_one(&pool).await.unwrap(), 1);
         let saved: (i64, i64, serde_json::Value) =
             sqlx::query_as("SELECT last_sequence, snapshot_version, payload FROM snapshots")
                 .fetch_one(&pool)
