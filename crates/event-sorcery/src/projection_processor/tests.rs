@@ -102,6 +102,7 @@ impl IrrelevantPage {
 struct GrowingFeed {
     references: [CommittedEventRef; 3],
     head_reads: AtomicUsize,
+    page_reads: Mutex<Vec<(Option<CommittedPosition>, NonZeroUsize)>>,
 }
 
 impl CommittedEventReader for GrowingFeed {
@@ -144,6 +145,7 @@ impl CommittedEventReader for GrowingFeed {
             self.references[2].position
         };
         assert_eq!(through, expected_boundary);
+        self.page_reads.lock().unwrap().push((after, limit));
         ready(Ok(self.references[start..end]
             .iter()
             .take(limit.get())
@@ -319,6 +321,7 @@ async fn catch_up_keeps_one_boundary_across_gaps_and_resumes_on_the_next_run() {
             sequence: NonZeroUsize::MIN,
         }),
         head_reads: AtomicUsize::new(0),
+        page_reads: Mutex::default(),
     };
     let token = RegistrationToken(Ulid::new());
     let store = MemoryRow {
@@ -426,16 +429,20 @@ async fn replay_preserves_fold_order_across_page_sizes() {
     let head = feed.references[1].position;
     let decoder = DependencyDecoder::new(vec![]).unwrap();
 
-    for (rebuilding, page_size, expected_version) in
-        [(false, 2, 1), (true, 2, 1), (false, 1, 2), (true, 1, 1)]
-    {
+    for (case, use_rebuild, page_size, expected_version) in [
+        ("catch up in one page", false, 2, 1),
+        ("rebuild in one page", true, 2, 1),
+        ("catch up across pages", false, 1, 2),
+        ("rebuild across pages", true, 1, 1),
+    ] {
         let limit = NonZeroUsize::new(page_size).unwrap();
         feed.head_reads.store(0, Ordering::Relaxed);
+        feed.page_reads.lock().unwrap().clear();
         let store = MemoryRow {
             token: RegistrationToken(Ulid::new()),
             row: Mutex::new(None),
         };
-        let published = if rebuilding {
+        let published = if use_rebuild {
             rebuild(
                 &feed,
                 &store,
@@ -456,14 +463,25 @@ async fn replay_preserves_fold_order_across_page_sizes() {
             )
             .await
         }
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+
+        let mut expected_reads = vec![(None, limit)];
+        if limit == NonZeroUsize::MIN {
+            expected_reads.push((Some(feed.references[0].position), limit));
+        }
+        assert_eq!(*feed.page_reads.lock().unwrap(), expected_reads, "{case}");
         assert_eq!(
             published.version,
-            WriteVersion(NonZeroU64::new(expected_version).unwrap())
+            WriteVersion(NonZeroU64::new(expected_version).unwrap()),
+            "{case}"
         );
-        assert_eq!(published.state.checkpoint, Some(head));
-        assert_eq!(published.state.payload, json!(["third", "first"]));
-        assert_eq!(store.load(store.token).await.unwrap(), Some(published));
+        assert_eq!(published.state.checkpoint, Some(head), "{case}");
+        assert_eq!(published.state.payload, json!(["third", "first"]), "{case}");
+        assert_eq!(
+            store.load(store.token).await.unwrap(),
+            Some(published),
+            "{case}"
+        );
     }
 }
 
@@ -702,6 +720,7 @@ fn rebuild_fixture() -> (GrowingFeed, MemoryRow, PublishedRow) {
             sequence: NonZeroUsize::MIN,
         }),
         head_reads: AtomicUsize::new(0),
+        page_reads: Mutex::default(),
     };
     let original = PublishedRow {
         version: WriteVersion(NonZeroU64::MIN),
@@ -849,6 +868,7 @@ async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
     let catch_up_reader = GrowingFeed {
         references: feed.references.clone(),
         head_reads: AtomicUsize::new(1),
+        page_reads: Mutex::default(),
     };
     let newer_position = catch_up_reader.references[2].position;
     let reader = LaterPage {
@@ -1483,15 +1503,23 @@ impl<'de> serde::Deserialize<'de> for OwnedString {
 }
 
 impl Dependent for OwnedStringDefault {
-    type Dependencies = Nil;
+    type Dependencies = crate::deps![Counter];
 }
 
 impl Projection for OwnedStringDefault {
     type Payload = OwnedString;
     type Error = Never;
 
-    fn apply(&self, _payload: &OwnedString, event: Never) -> Result<OwnedString, Never> {
-        match event {}
+    fn apply(
+        &self,
+        payload: &OwnedString,
+        event: <Self::Dependencies as crate::EntityList>::Event,
+    ) -> Result<OwnedString, Never> {
+        let OwnedString(saved) = payload;
+        event
+            .sync()
+            .on(|id, Counted| Ok(OwnedString(format!("{saved}/{id}"))))
+            .exhaustive()
     }
 }
 
@@ -1516,8 +1544,19 @@ async fn checkpoint_guard_accepts_the_same_owned_string_as_resume() {
     .await
     .unwrap();
     assert_eq!(published.state.payload, json!("ready"));
+    let saved = PublishedRow {
+        state: Candidate {
+            payload: json!("persisted"),
+            ..published.state
+        },
+        ..published
+    };
+    *store.row.lock().unwrap() = Some(saved);
+    let (mut feed, _, _) = rebuild_fixture();
+    feed.references[1].stream = StreamIdentity::new("Counter", "next");
+
     let resumed = catch_up(
-        &reader,
+        &feed,
         &store,
         store.token,
         &OwnedStringDefault,
@@ -1526,7 +1565,9 @@ async fn checkpoint_guard_accepts_the_same_owned_string_as_resume() {
     )
     .await
     .unwrap();
-    assert_eq!(resumed, published);
+    assert_eq!(resumed.state.payload, json!("persisted/next"));
+    assert_eq!(resumed.state.checkpoint, Some(feed.references[1].position));
+    assert_eq!(store.load(store.token).await.unwrap(), Some(resumed));
 }
 
 struct LossyDefault;
