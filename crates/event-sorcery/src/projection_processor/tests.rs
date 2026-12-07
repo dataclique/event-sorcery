@@ -605,6 +605,29 @@ async fn replay_keeps_only_completed_publications_after_fold_failure() {
     }
 }
 
+#[tokio::test]
+async fn catch_up_refuses_unreadable_saved_payload_without_publishing() {
+    let (feed, store, original) = rebuild_fixture();
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    let error = catch_up(
+        &feed,
+        &store,
+        store.token,
+        &OrderedCounters,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await
+    .unwrap_err();
+
+    let CatchUpError::DecodePayload(source) = error else {
+        panic!("expected an unreadable saved payload: {error:?}");
+    };
+    assert_eq!(source.classify(), serde_json::error::Category::Data);
+    assert_eq!(store.load(store.token).await.unwrap(), Some(original));
+}
+
 struct LaterPage<BeforeEnvelope> {
     feed: GrowingFeed,
     before_envelope: BeforeEnvelope,
