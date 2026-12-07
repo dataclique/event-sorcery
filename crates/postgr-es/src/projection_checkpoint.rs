@@ -144,8 +144,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns registration, replay, or publication failures. After an uncertain
-    /// commit, reread durable state before deciding whether to retry.
+    /// Returns registration, replay, or publication failures. If commit is unacknowledged
+    /// or this future is dropped during commit, use [`load_checkpoint_for_recovery`]
+    /// before deciding whether to retry. The row does not identify which attempt wrote it.
     pub async fn rebuild_in_store(
         pool: PgPool,
         projection_id: &str,
@@ -266,6 +267,28 @@ where
         )
         .await
     }
+}
+
+/// Read a durable checkpoint for recovery without deserializing the model payload.
+///
+/// This verifies the registration and configuration even when normal binding fails.
+/// A returned row describes durable state, not the outcome of a particular attempt.
+///
+/// # Errors
+///
+/// Returns a registration, configuration, row validation, or storage failure.
+pub async fn load_checkpoint_for_recovery(
+    pool: PgPool,
+    projection_id: &str,
+    token: RegistrationToken,
+    configuration: ProjectionConfiguration,
+) -> Result<Option<PublishedRow>, PublishError> {
+    let store = CheckpointStore {
+        pool,
+        projection_id: projection_id.to_owned(),
+        configuration,
+    };
+    store.load(token).await
 }
 
 /// Executable projection and decoder built together from durable inputs.
@@ -2237,6 +2260,20 @@ mod tests {
         assert!(
             matches!(bind().await, Err(PublishError::SavedPayload(source)) if source.is_data())
         );
+        let stale_token = super::RegistrationToken(ID.parse().unwrap());
+        assert!(matches!(
+            super::load_checkpoint_for_recovery(pool.clone(), ID, stale_token, configuration())
+                .await,
+            Err(PublishError::Stale)
+        ));
+        let raw = super::load_checkpoint_for_recovery(pool.clone(), ID, token, configuration())
+            .await
+            .unwrap()
+            .expect("recovery can read the existing row even when normal binding refuses it");
+        assert_eq!(raw.version.0.get(), 1);
+        assert_eq!(raw.state.generation, generation);
+        assert_eq!(raw.state.checkpoint, None);
+        assert_eq!(raw.state.payload, json!("invalid"));
         let rebuilt = super::PostgresProjectionAdapter::rebuild_in_store(
             pool.clone(),
             ID,
