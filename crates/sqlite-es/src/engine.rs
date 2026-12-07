@@ -798,7 +798,19 @@ mod tests {
             Err(crate::ApplyCompactionArchiveError::ReadbackMismatch)
         ));
         assert_eq!(engine.load_events(&stream, None).await.unwrap().len(), 3);
+        assert_eq!(
+            crate::compaction_archive_status(&pool, &selected.id)
+                .await
+                .unwrap(),
+            Some(crate::CompactionArchiveStatus::Pending)
+        );
         assert_eq!(apply(&selected.manifest).await.unwrap(), 1);
+        assert_eq!(
+            crate::compaction_archive_status(&pool, &selected.id)
+                .await
+                .unwrap(),
+            Some(crate::CompactionArchiveStatus::Applied(1))
+        );
         assert_eq!(apply(&selected.manifest).await.unwrap(), 1);
         let surviving = engine.load_events(&stream, None).await.unwrap();
         assert_eq!(

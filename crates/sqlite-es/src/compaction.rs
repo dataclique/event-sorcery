@@ -170,6 +170,32 @@ pub enum CompactionArchiveStatus {
     Abandoned,
 }
 
+/// Read the durable outcome of a batch, including after an unacknowledged commit.
+///
+/// # Errors
+///
+/// Returns a storage error if the outcome cannot be loaded.
+pub async fn compaction_archive_status(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<CompactionArchiveStatus>, ApplyCompactionArchiveError> {
+    let row: Option<(Option<i64>, bool)> = sqlx::query_as(
+        "SELECT deleted_count, abandoned FROM compaction_archive_batches WHERE batch_id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|(count, abandoned)| match (count, abandoned) {
+        (None, false) => Ok(CompactionArchiveStatus::Pending),
+        (None, true) => Ok(CompactionArchiveStatus::Abandoned),
+        (Some(count), false) if count > 0 => {
+            Ok(CompactionArchiveStatus::Applied(u64::try_from(count)?))
+        }
+        (Some(_), _) => Err(ApplyCompactionArchiveError::Stale),
+    })
+    .transpose()
+}
+
 /// Failure to verify or apply archive-backed deletion.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

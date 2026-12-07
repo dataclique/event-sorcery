@@ -87,7 +87,8 @@ pub(crate) use compaction::apply_compaction_archive;
 pub use compaction::{
     ApplyCompactionArchiveError, CompactionArchiveBatch, CompactionArchiveStatus,
     PrepareCompactionArchiveError, PublishCompactionArchiveError, compact_events,
-    prepare_compaction_archive, publish_compaction_archive, require_compaction_archive,
+    compaction_archive_status, prepare_compaction_archive, publish_compaction_archive,
+    require_compaction_archive,
 };
 pub use contention::is_retryable_sqlite_busy;
 pub use cqrs::{SqliteCqrs, sqlite_cqrs};
