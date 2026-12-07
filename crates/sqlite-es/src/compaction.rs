@@ -218,7 +218,7 @@ pub async fn abandon_compaction_archive(
     id: &str,
 ) -> Result<(), ApplyCompactionArchiveError> {
     let changed = sqlx::query(
-        "UPDATE compaction_archive_batches SET abandoned = 1
+        "UPDATE compaction_archive_batches SET abandoned = 1, manifest = X''
          WHERE batch_id = ?1 AND deleted_count IS NULL",
     )
     .bind(id)
@@ -340,19 +340,22 @@ pub async fn publish_compaction_archive<ArchiveError>(
     policy: CompactionPolicy,
     publish_and_read: impl AsyncFnOnce(&CompactionArchiveBatch) -> Result<Vec<u8>, ArchiveError>,
 ) -> Result<u64, PublishCompactionArchiveError<ArchiveError>> {
-    verify_archive_batch_before_publication(pool, batch).await?;
+    if let Some(deleted) = completed_archive_or_verify_pending(pool, batch).await? {
+        return Ok(deleted);
+    }
     let readback = publish_and_read(batch)
         .await
         .map_err(PublishCompactionArchiveError::Archive)?;
     Ok(apply_compaction_archive(pool, &batch.id, policy, &readback).await?)
 }
 
-async fn verify_archive_batch_before_publication(
+async fn completed_archive_or_verify_pending(
     pool: &SqlitePool,
     batch: &CompactionArchiveBatch,
-) -> Result<(), ApplyCompactionArchiveError> {
-    let (matches, abandoned): (bool, bool) = sqlx::query_as(
-        "SELECT manifest = ?2, abandoned FROM compaction_archive_batches WHERE batch_id = ?1",
+) -> Result<Option<u64>, ApplyCompactionArchiveError> {
+    let (matches, deleted, abandoned): (bool, Option<i64>, bool) = sqlx::query_as(
+        "SELECT manifest = ?2, deleted_count, abandoned
+         FROM compaction_archive_batches WHERE batch_id = ?1",
     )
     .bind(batch.id())
     .bind(batch.manifest())
@@ -362,10 +365,13 @@ async fn verify_archive_batch_before_publication(
     if abandoned {
         return Err(ApplyCompactionArchiveError::Abandoned);
     }
+    if let Some(count) = deleted {
+        return Ok(Some(u64::try_from(count)?));
+    }
     if !matches {
         return Err(ApplyCompactionArchiveError::ReadbackMismatch);
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) async fn apply_compaction_archive(
@@ -392,11 +398,11 @@ pub(crate) async fn apply_compaction_archive(
     if abandoned {
         return Err(Abandoned);
     }
-    if !matches {
-        return Err(ReadbackMismatch);
-    }
     if let Some(count) = deleted {
         return Ok(u64::try_from(count)?);
+    }
+    if !matches {
+        return Err(ReadbackMismatch);
     }
 
     let window = match policy {
@@ -466,13 +472,15 @@ async fn delete_archived_selection(
             return Err(ApplyCompactionArchiveError::Stale);
         }
     }
-    let updated =
-        sqlx::query("UPDATE compaction_archive_batches SET deleted_count = ?2 WHERE batch_id = ?1")
-            .bind(id)
-            .bind(expected)
-            .execute(connection)
-            .await?
-            .rows_affected();
+    let updated = sqlx::query(
+        "UPDATE compaction_archive_batches SET deleted_count = ?2, manifest = X''
+             WHERE batch_id = ?1",
+    )
+    .bind(id)
+    .bind(expected)
+    .execute(connection)
+    .await?
+    .rows_affected();
     if updated != 1 {
         return Err(ApplyCompactionArchiveError::Stale);
     }

@@ -864,6 +864,21 @@ mod tests {
             Some(crate::CompactionArchiveStatus::Applied(1))
         );
         assert_eq!(apply(selected.manifest()).await.unwrap(), 1);
+        let repeated = crate::publish_compaction_archive(
+            &pool,
+            &selected,
+            CompactionPolicy::CompactAfterSnapshot,
+            async |_| -> Result<Vec<u8>, std::io::Error> {
+                panic!("an applied batch must not publish again");
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(repeated, 1);
+        let retained_manifest_bytes: i64 = sqlx::query_scalar(
+            "SELECT sum(length(manifest)) FROM compaction_archive_batches WHERE batch_id IN (?1, ?2)",
+        ).bind(abandoned.id()).bind(selected.id()).fetch_one(&pool).await.unwrap();
+        assert_eq!(retained_manifest_bytes, 0);
         let surviving = engine.load_events(&stream, None).await.unwrap();
         assert_eq!(
             surviving
