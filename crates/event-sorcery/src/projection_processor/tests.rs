@@ -862,59 +862,72 @@ async fn cancelling_pending_publication_keeps_only_completed_pages() {
 
 #[tokio::test]
 async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
-    let (feed, store, original) = rebuild_fixture();
-    let waiting = Notify::new();
-    let resume = Notify::new();
-    let catch_up_reader = GrowingFeed {
-        references: feed.references.clone(),
-        head_reads: AtomicUsize::new(1),
-        page_reads: Mutex::default(),
-    };
-    let newer_position = catch_up_reader.references[2].position;
-    let reader = LaterPage {
-        feed,
-        before_envelope: |_| async {
-            waiting.notify_one();
-            resume.notified().await;
-            Ok(())
-        },
-    };
-    let decoder = DependencyDecoder::new(vec![]).unwrap();
-    let (rebuild_result, newer) = tokio::join!(
-        rebuild(
-            &reader,
-            &store,
-            store.token,
-            &NoDependencies,
-            &decoder,
-            NonZeroUsize::MIN,
-        ),
-        async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
-                .await
-                .expect("rebuild did not reach the second envelope");
-            assert_eq!(store.load(store.token).await.unwrap(), Some(original));
-            let newer = catch_up(
-                &catch_up_reader,
+    for (case, has_row) in [("first publication", false), ("existing row", true)] {
+        let (feed, store, original) = rebuild_fixture();
+        let original_row = has_row.then_some(original);
+        if !has_row {
+            *store.row.lock().unwrap() = None;
+        }
+        let waiting = Notify::new();
+        let resume = Notify::new();
+        let catch_up_reader = GrowingFeed {
+            references: feed.references.clone(),
+            head_reads: AtomicUsize::new(1),
+            page_reads: Mutex::default(),
+        };
+        let newer_position = catch_up_reader.references[2].position;
+        let reader = LaterPage {
+            feed,
+            before_envelope: |_| async {
+                waiting.notify_one();
+                resume.notified().await;
+                Ok(())
+            },
+        };
+        let decoder = DependencyDecoder::new(vec![]).unwrap();
+        let (rebuild_result, newer) = tokio::join!(
+            rebuild(
+                &reader,
                 &store,
                 store.token,
                 &NoDependencies,
                 &decoder,
                 NonZeroUsize::MIN,
-            )
-            .await
-            .unwrap();
-            resume.notify_one();
-            newer
-        }
-    );
+            ),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+                    .await
+                    .expect("rebuild did not reach the second envelope");
+                assert_eq!(store.load(store.token).await.unwrap(), original_row);
+                let newer = catch_up(
+                    &catch_up_reader,
+                    &store,
+                    store.token,
+                    &NoDependencies,
+                    &decoder,
+                    NonZeroUsize::MIN,
+                )
+                .await
+                .unwrap();
+                resume.notify_one();
+                newer
+            }
+        );
 
-    assert!(matches!(
-        rebuild_result.unwrap_err(),
-        CatchUpError::Publish(MemoryError::Conflict)
-    ));
-    assert_eq!(newer.state.checkpoint, Some(newer_position));
-    assert_eq!(store.load(store.token).await.unwrap(), Some(newer));
+        assert!(
+            matches!(
+                rebuild_result,
+                Err(CatchUpError::Publish(MemoryError::Conflict))
+            ),
+            "{case}: {rebuild_result:?}"
+        );
+        assert_eq!(newer.state.checkpoint, Some(newer_position), "{case}");
+        assert_eq!(
+            store.load(store.token).await.unwrap(),
+            Some(newer),
+            "{case}"
+        );
+    }
 }
 
 struct ReplaceableRegistration(tokio::sync::Mutex<MemoryRow>);
