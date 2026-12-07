@@ -1766,28 +1766,48 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert!(matches!(
-            adapter.rebuild().await.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Publish(
-                PublishError::UnknownCommit(_)
-            )
-        ));
-        let attempts: (i64, bool) =
-            sqlx::query_as("SELECT last_value, is_called FROM rebuild_commit_attempts")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(attempts, (1, true));
-        assert_eq!(adapter.load().await.unwrap(), Some(original.clone()));
-
-        sqlx::query("DROP TRIGGER disconnect_rebuild ON public.totals_projection")
-            .execute(&pool)
+        let deadline = std::time::Duration::from_secs(5);
+        let error = tokio::time::timeout(deadline, Box::pin(adapter.rebuild()))
             .await
-            .unwrap();
-        let published = adapter.rebuild().await.unwrap();
-        assert_eq!(published.version.0.get(), 2);
-        assert_eq!(published.state, original.state);
-        assert_eq!(adapter.load().await.unwrap(), Some(published));
+            .expect("the interrupted commit must return")
+            .unwrap_err();
+        let super::CatchUpError::Publish(PublishError::UnknownCommit(unknown)) = error else {
+            panic!("expected an unknown commit after backend termination: {error:?}");
+        };
+        let driver = std::error::Error::source(&unknown)
+            .and_then(|source| source.downcast_ref::<sqlx::Error>())
+            .expect("preserve the driver error from the interrupted commit");
+        assert_eq!(
+            driver
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref(),
+            Some("57P01"),
+        );
+
+        tokio::time::timeout(
+            deadline,
+            Box::pin(async {
+                let attempts: (i64, bool) =
+                    sqlx::query_as("SELECT last_value, is_called FROM rebuild_commit_attempts")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(attempts, (1, true));
+                assert_eq!(adapter.load().await.unwrap(), Some(original.clone()));
+
+                sqlx::query("DROP TRIGGER disconnect_rebuild ON public.totals_projection")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let published = adapter.rebuild().await.unwrap();
+                assert_eq!(published.version.0.get(), 2);
+                assert_eq!(published.state, original.state);
+                assert_eq!(adapter.load().await.unwrap(), Some(published));
+            }),
+        )
+        .await
+        .expect("rollback inspection and retry must complete");
     }
 
     #[sqlx::test(migrations = false)]
