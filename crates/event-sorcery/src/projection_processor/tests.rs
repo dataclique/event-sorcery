@@ -413,16 +413,18 @@ impl Projection for OrderedCounters {
 }
 
 #[tokio::test]
-async fn replay_folds_multiple_events_in_one_page_in_feed_order() {
+async fn replay_preserves_fold_order_across_page_sizes() {
     let (mut feed, _, _) = rebuild_fixture();
     for (reference, id) in feed.references.iter_mut().zip(["third", "first", "last"]) {
         reference.stream = StreamIdentity::new("Counter", id);
     }
     let head = feed.references[1].position;
-    let limit = NonZeroUsize::new(2).unwrap();
     let decoder = DependencyDecoder::new(vec![]).unwrap();
 
-    for rebuilding in [false, true] {
+    for (rebuilding, page_size, expected_version) in
+        [(false, 2, 1), (true, 2, 1), (false, 1, 2), (true, 1, 1)]
+    {
+        let limit = NonZeroUsize::new(page_size).unwrap();
         feed.head_reads.store(0, Ordering::Relaxed);
         let store = MemoryRow {
             token: RegistrationToken(Ulid::new()),
@@ -450,7 +452,10 @@ async fn replay_folds_multiple_events_in_one_page_in_feed_order() {
             .await
         }
         .unwrap();
-        assert_eq!(published.version, WriteVersion(NonZeroU64::MIN));
+        assert_eq!(
+            published.version,
+            WriteVersion(NonZeroU64::new(expected_version).unwrap())
+        );
         assert_eq!(published.state.checkpoint, Some(head));
         assert_eq!(published.state.payload, json!(["third", "first"]));
         assert_eq!(store.load(store.token).await.unwrap(), Some(published));
