@@ -4,7 +4,8 @@ This contract follows
 [ADR 0014](../adrs/0014-replayable-multi-aggregate-projections.md) and consumes
 the [committed-event reader](committed-event-reader.md) from #134. It does not
 create a second feed or change activation, retention or restore policy.
-PostgreSQL delivery does not depend on SQLite.
+PostgreSQL delivery does not depend on SQLite. The signatures below specify the
+multi-aggregate projection API, not the existing aggregate-state API.
 
 ## Fold and decoding
 
@@ -44,11 +45,15 @@ Bind each adapter handle to one event store and one registered instance.
 Deployment proposes bindings, but a framework-owned registry in the event store
 database is authoritative. It uniquely reserves the application routing key and
 opaque `ProjectionId` (ULID), and binds them to an immutable projection kind and
-qualified caller-owned table. Restart resolves the same key to the same ID.
-Registration does not insert a projection row. Manifest removal does not delete
-a binding. Explicit retirement prevents publication and reserves both
-identifiers permanently. Only schema and configuration can change on an active
-binding.
+qualified caller-owned table. Restart resolves the same key to the same ID. Only
+explicit registration can reserve a new key and ID; it does not insert a
+projection row. Reopen requires an existing active binding, validates
+compatibility, and never creates or changes a binding. A missing or retired
+binding is an error; an active binding without a row is valid. Conflicting
+registration proposals cannot replace the binding that wins. Manifest removal
+does not delete a binding. Explicit retirement prevents publication and reserves
+both identifiers in the retained registry history. Only schema and configuration
+can change on an active binding.
 
 The caller owns table creation and migrations. The framework validates table
 identifiers before generating SQL: an unqualified name must match
@@ -68,9 +73,12 @@ storage-only and within one generation. Restore follows #134's provenance rules;
 a matching generation does not validate an external checkpoint. When restoring
 without projection rows, preserve the registry (including retired routing keys
 and IDs) and required immutable configuration inputs at the same restore point
-as the feed. Only the derived rows are discarded. Resolve instances and replay
-inputs from the restored data, not the current deployment manifest. Missing
-required data must not be treated as a new registration or default inputs.
+as the feed. Only the derived rows are discarded. A consistent restore brings
+back the registry as of that point: a backup before registration has no binding,
+and a backup before retirement can contain the active binding. Resolve instances
+and replay inputs from the restored data, not the current deployment manifest.
+Missing required data must not be treated as a new registration or default
+inputs.
 
 Before resuming processing, the restore procedure must ensure that pre-restore
 operations cannot continue or publish to the restored store, even if their
@@ -94,19 +102,25 @@ revision. If configuration changes over event time, record those changes as
 events rather than consulting current settings. On open or reopen, select the
 fold, dependency set and ordered decoder/upcasters for the registered kind and
 schema version, and construct them from the inputs resolved by the registered
-configuration revision. The caller must supply that executable definition;
-matching metadata alone does not establish that a fold or decoder was built from
-those inputs. Do not change replay behavior behind the same kind, schema and
-configuration identity. Before replay, check the definition's identity and
-required inputs against the registry and reject missing inputs or incompatible
-state. Catch-up cannot mix interpretations. To change schema or configuration,
-rebuild from genesis using the proposed interpretation while the old
-registration and row remain public. The cutover transaction installs both the
-new active registration and replacement row, or neither. Rebuild validates old
-row metadata without decoding its old payload. Each active registration has a
-non-reusable token, distinct from configuration and write versions. Use a new
-token at cutover even when returning to a previous configuration. Retirement
-invalidates the token. Reject schema downgrades.
+configuration revision. The caller must construct the supplied fold and decoder
+from those resolved inputs, including when reopening after restore or preparing
+a cutover. The framework checks definition identity, required inputs and state
+compatibility; matching labels do not prove how the executable was constructed.
+Do not change replay behavior behind the same kind, schema and configuration
+identity. Before replay, check the definition's identity and required inputs
+against the registry and reject missing inputs or incompatible state. Catch-up
+cannot mix interpretations. To change schema or configuration, rebuild from
+genesis using the proposed interpretation while the old registration and row
+remain public. The cutover transaction installs both the new active registration
+and replacement row, or neither. Rebuild validates old row metadata without
+decoding its old payload. Each active registration has a non-reusable token,
+distinct from configuration and write versions. Use a new token at cutover even
+when returning to a previous configuration. Retirement invalidates the token.
+Reject schema downgrades. Changing the persisted interpretation requires a
+higher schema version, even if the configuration also changes. A
+configuration-only change can retain the schema version and still change replay
+results. A different Rust payload type does not by itself change the persisted
+interpretation.
 
 ### Configuration cutover
 
@@ -195,7 +209,8 @@ pub struct ProjectionState<Payload> {
     pub write_version: ProjectionWriteVersion,
     /// Active feed generation, including when no entry has been consumed.
     pub generation: FeedGeneration,
-    /// Last validated entry, including irrelevant entries; None means genesis.
+    /// Last feed entry covered by this published state, including irrelevant entries.
+    /// None means genesis.
     pub checkpoint: Option<CommittedPosition>,
     /// Published read model at the checkpoint.
     pub payload: Payload,
@@ -246,9 +261,13 @@ configuration, incompatible state, reader/history failure, envelope or
 dependency decoding, fold failure, payload encoding or decoding, numeric
 exhaustion, conflict and unknown commit outcome. Preserve source errors and
 identify the instance and, for event-specific failures, the position. Missing
-history never becomes an empty feed or no-op. As required by the reader
-contract, known history loss stops consumption of that generation until it is
-restored and verified, even if a suffix read would still pass.
+history never becomes an empty feed or no-op. The reader contract requires
+consumption to stop on a generation with known history loss until restoration
+and verification. Once that stop takes effect, catch-up, rebuild and cutover
+must not publish on that generation, including candidates folded before the
+stop. A different instance, a reopened handle or a valid suffix does not lift
+the stop. Published-state reads and the rules for uncertain commits are
+unchanged.
 
 ## Catch-up and rebuild
 
@@ -263,8 +282,12 @@ complete nonempty page atomically with its last position. A page containing only
 irrelevant events still advances the checkpoint and write version. On an empty
 feed with no row, publish `Default` at genesis with the captured generation. A
 compatible row already at the head is returned unchanged, without a version
-bump. A failed page leaves that page unpublished; earlier committed pages remain
-visible and restart resumes after their checkpoint.
+bump. Each page uses the fence for the exact state it extends: the initially
+loaded row (or `Absent`), then the state and write version from the preceding
+confirmed publication. An intervening write invalidates that fence even at the
+same checkpoint. Discard the candidate rather than refreshing its fence.
+Confirmed nonpublication leaves that page unpublished and earlier committed
+pages intact. An unknown outcome requires the durable reread described below.
 
 Rebuild folds privately from `Default` and genesis, using the same captured
 head, and publishes once. On an empty feed it publishes the default, subject to
@@ -289,6 +312,13 @@ next operation must perform the same durable reread. #134 governs uncertainty of
 event-writer commits separately.
 
 ## Conformance obligations
+
+Verify that only explicit registration creates a binding, that conflicting first
+proposals cannot replace the winning binding, and that reopening missing or
+retired keys never creates a row or binding. Race an equal-checkpoint rebuild
+between two catch-up publications: the next page must lose its old fence. Verify
+that an in-flight candidate cannot publish after the history-loss stop has taken
+effect, even if another handle or instance can read a valid suffix.
 
 Exercise a reread that sees old state before the original uncertain publication
 wins; the new candidate must lose its fence. Race cutover against old catch-up,
