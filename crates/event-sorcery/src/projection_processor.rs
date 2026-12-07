@@ -361,6 +361,7 @@ where
         .read_committed(after, through, limit)
         .await
         .map_err(|source| ReplayError::Page { through, source })?;
+
     let Some(last) = page.last() else {
         return if after == Some(through) {
             Ok(None)

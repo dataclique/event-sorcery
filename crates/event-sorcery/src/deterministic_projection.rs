@@ -23,9 +23,11 @@ pub trait Projection: Dependent {
     /// struct Payload;
     ///
     /// struct Fold;
+    ///
     /// impl Dependent for Fold {
     ///     type Dependencies = Nil;
     /// }
+    ///
     /// impl Projection for Fold {
     ///     type Payload = Payload;
     ///     type Error = Never;
