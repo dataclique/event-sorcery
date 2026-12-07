@@ -1184,7 +1184,9 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let is_private: Option<bool> = sqlx::query_scalar(
             "SELECT routine.prosecdef AND NOT EXISTS (
-                 SELECT 1 FROM pg_catalog.aclexplode(routine.proacl) acl
+                 SELECT 1 FROM pg_catalog.aclexplode(COALESCE(
+                     routine.proacl, pg_catalog.acldefault('f', routine.proowner)
+                 )) acl
                  WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
              )
              FROM pg_catalog.pg_proc routine
@@ -1203,7 +1205,9 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let lock: (bool, String, bool) = sqlx::query_as(
             "SELECT routine.prosecdef, routine.proconfig[1], EXISTS (
-                 SELECT 1 FROM pg_catalog.aclexplode(routine.proacl) acl
+                 SELECT 1 FROM pg_catalog.aclexplode(COALESCE(
+                     routine.proacl, pg_catalog.acldefault('f', routine.proowner)
+                 )) acl
                  WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
              )
              FROM pg_catalog.pg_proc routine
