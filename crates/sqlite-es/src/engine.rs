@@ -754,7 +754,19 @@ mod tests {
                 std::num::NonZeroUsize::new(4096).unwrap(),
             )
         };
+        let abandoned = prepare().await.unwrap().unwrap();
+        crate::abandon_compaction_archive(&pool, &abandoned.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::compaction_archive_status(&pool, &abandoned.id)
+                .await
+                .unwrap(),
+            Some(crate::CompactionArchiveStatus::Abandoned)
+        );
         let selected = prepare().await.unwrap().unwrap();
+        assert_ne!(abandoned.id, selected.id);
+        assert_eq!(abandoned.manifest, selected.manifest);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&selected.manifest).unwrap(),
             serde_json::json!({"version": 1, "events": [{

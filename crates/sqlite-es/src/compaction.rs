@@ -196,6 +196,36 @@ pub async fn compaction_archive_status(
     .transpose()
 }
 
+/// Retire a pending batch without deleting any source events.
+///
+/// # Errors
+///
+/// Returns an error if the batch does not exist or cannot be retired.
+pub async fn abandon_compaction_archive(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<(), ApplyCompactionArchiveError> {
+    let changed = sqlx::query(
+        "UPDATE compaction_archive_batches SET abandoned = 1
+         WHERE batch_id = ?1 AND deleted_count IS NULL",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 1 {
+        return Ok(());
+    }
+    match compaction_archive_status(pool, id).await? {
+        None => Err(ApplyCompactionArchiveError::Missing),
+        Some(CompactionArchiveStatus::Applied(_)) => {
+            Err(ApplyCompactionArchiveError::AlreadyApplied)
+        }
+        Some(CompactionArchiveStatus::Abandoned) => Ok(()),
+        Some(CompactionArchiveStatus::Pending) => Err(ApplyCompactionArchiveError::Stale),
+    }
+}
+
 /// Failure to verify or apply archive-backed deletion.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -206,6 +236,9 @@ pub enum ApplyCompactionArchiveError {
     /// The batch was retired without deletion.
     #[error("compaction archive batch was abandoned")]
     Abandoned,
+    /// The batch already deleted its selected events and cannot be abandoned.
+    #[error("compaction archive batch was already applied")]
+    AlreadyApplied,
     /// The complete archive readback did not match the persisted batch.
     #[error("compaction archive readback does not match the selected events")]
     ReadbackMismatch,
