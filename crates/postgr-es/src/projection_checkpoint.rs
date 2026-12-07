@@ -164,10 +164,7 @@ where
             projection_id: projection_id.to_owned(),
             configuration,
         };
-        let (inputs, _) = store
-            .load_verified(token)
-            .await
-            .map_err(CatchUpError::Load)?;
+        let inputs = store.load_inputs(token).await.map_err(CatchUpError::Load)?;
         let RecoveredDefinition { model, decoder } =
             (definition.recover)(inputs).map_err(CatchUpError::Load)?;
         projection_processor::rebuild(&reader, &store, token, &model, &decoder, limit).await
@@ -306,6 +303,17 @@ struct CheckpointStore {
 }
 
 impl CheckpointStore {
+    async fn load_inputs(&self, token: RegistrationToken) -> Result<Value, PublishError> {
+        let mut transaction = self.pool.begin().await?;
+        let binding = lock_registration(&mut transaction, &self.projection_id).await?;
+        binding.qualified_table(&token.0.to_string())?;
+        let inputs = binding
+            .check_configuration(&mut transaction, &self.configuration)
+            .await?;
+        transaction.commit().await?;
+        Ok(inputs)
+    }
+
     async fn load_verified(
         &self,
         token: RegistrationToken,
