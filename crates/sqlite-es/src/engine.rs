@@ -1003,6 +1003,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn archive_outcome_migration_clears_only_terminal_manifests() {
+        let pool = create_test_pool().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO archive_required_compaction VALUES ('fixture');
+             INSERT INTO compaction_archive_batches
+                 (batch_id, aggregate_type, manifest, deleted_count, abandoned) VALUES
+                 ('applied', 'fixture', X'01', 2, 0),
+                 ('abandoned', 'fixture', X'02', NULL, 1),
+                 ('pending', 'fixture', X'03', NULL, 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261207233139_clear_terminal_compaction_manifests.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let rows: Vec<(String, i64, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT batch_id, length(manifest), deleted_count, abandoned
+             FROM compaction_archive_batches ORDER BY batch_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("abandoned".to_owned(), 0, None, true),
+                ("applied".to_owned(), 0, Some(2), false),
+                ("pending".to_owned(), 1, None, false),
+            ]
+        );
+    }
+
     async fn prepare_all_archive_events(
         pool: &SqlitePool,
         stream: &StreamIdentity,
