@@ -192,6 +192,8 @@ enum MemoryError {
     Conflict,
     #[error("publication outcome is unknown")]
     UnknownCommit,
+    #[error("storage rejected the publication")]
+    Rejected,
 }
 
 impl CatchUpStorage for MemoryRow {
@@ -928,6 +930,78 @@ async fn rebuild_loses_its_original_fence_when_catch_up_publishes_first() {
             "{case}"
         );
     }
+}
+
+struct RejectSecondPublication<'fixture> {
+    store: &'fixture MemoryRow,
+    attempts: AtomicUsize,
+}
+
+impl CatchUpStorage for RejectSecondPublication<'_> {
+    type Error = MemoryError;
+
+    async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, MemoryError> {
+        self.store.load(token).await
+    }
+
+    async fn publish(
+        &self,
+        token: RegistrationToken,
+        fence: RowFence,
+        candidate: Candidate,
+    ) -> Result<WriteVersion, MemoryError> {
+        if self.attempts.fetch_add(1, Ordering::Relaxed) == 1 {
+            return Err(MemoryError::Rejected);
+        }
+        self.store.publish(token, fence, candidate).await
+    }
+}
+
+#[tokio::test]
+async fn catch_up_stops_after_a_definitive_publication_rejection() {
+    let (mut feed, store, original) = rebuild_fixture();
+    for (reference, id) in feed.references.iter_mut().zip(["first", "second", "third"]) {
+        reference.stream = StreamIdentity::new("Counter", id);
+    }
+    feed.head_reads.store(1, Ordering::Relaxed);
+    *store.row.lock().unwrap() = None;
+    let storage = RejectSecondPublication {
+        store: &store,
+        attempts: AtomicUsize::new(0),
+    };
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    let result = catch_up(
+        &feed,
+        &storage,
+        store.token,
+        &OrderedCounters,
+        &decoder,
+        NonZeroUsize::MIN,
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(CatchUpError::Publish(MemoryError::Rejected))
+    ));
+    assert_eq!(storage.attempts.load(Ordering::Relaxed), 2);
+    let first = feed.references[0].position;
+    assert_eq!(
+        *feed.page_reads.lock().unwrap(),
+        [(None, NonZeroUsize::MIN), (Some(first), NonZeroUsize::MIN)]
+    );
+    assert_eq!(
+        store.load(store.token).await.unwrap(),
+        Some(PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: Some(first),
+                payload: json!(["first"]),
+                ..original.state
+            },
+        })
+    );
 }
 
 struct ReplaceableRegistration(tokio::sync::Mutex<MemoryRow>);
