@@ -5,6 +5,7 @@ use cqrs_es::persist::{
     PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent, SerializedSnapshot,
 };
 use serde_json::Value;
+use sqlx::AssertSqlSafe;
 
 use event_sorcery::{
     ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, JobSeed, JobSettlement,
@@ -13,7 +14,7 @@ use event_sorcery::{
 };
 
 use crate::UnknownCommitOutcome;
-use crate::committed_feed::FeedAppend;
+use crate::committed_feed::{FeedAppend, storage_schema};
 
 /// Pool-backed PostgreSQL repository for the CQRS persistence contract.
 ///
@@ -24,18 +25,31 @@ pub struct PostgresEventRepository {
     pub pool: sqlx::PgPool,
 }
 
+pub(crate) const LEGACY_BOOTSTRAP_VERSION: i64 = 20_261_112_032_541;
+
 /// Framework-owned PostgreSQL schema migrations.
 ///
 /// Applications apply these migrations to their PostgreSQL pool before using
 /// framework persistence. Existing SQLite migrations remain in `sqlite-es`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+pub(crate) fn storage_table(schema: &str, table: &str) -> String {
+    if schema == "public" {
+        return format!("public.{table}");
+    }
+    let schema = indexed_query::quote_identifier(schema);
+    format!("{schema}.{table}")
+}
+
 impl PersistedEventRepository for PostgresEventRepository {
     async fn get_events<A: Aggregate>(
         &self,
         aggregate_id: &str,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        self.official().get_events::<A>(aggregate_id).await
+        self.read_repository()
+            .await?
+            .get_events::<A>(aggregate_id)
+            .await
     }
 
     async fn get_last_events<A: Aggregate>(
@@ -43,7 +57,8 @@ impl PersistedEventRepository for PostgresEventRepository {
         aggregate_id: &str,
         last_sequence: usize,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        self.official()
+        self.read_repository()
+            .await?
             .get_last_events::<A>(aggregate_id, last_sequence)
             .await
     }
@@ -52,7 +67,10 @@ impl PersistedEventRepository for PostgresEventRepository {
         &self,
         aggregate_id: &str,
     ) -> Result<Option<SerializedSnapshot>, PersistenceError> {
-        self.official().get_snapshot::<A>(aggregate_id).await
+        self.read_repository()
+            .await?
+            .get_snapshot::<A>(aggregate_id)
+            .await
     }
 
     async fn persist<A: Aggregate>(
@@ -82,20 +100,45 @@ impl PersistedEventRepository for PostgresEventRepository {
         &self,
         aggregate_id: &str,
     ) -> Result<ReplayStream, PersistenceError> {
-        self.official().stream_events::<A>(aggregate_id).await
+        match self.read_repository().await {
+            Ok(repository) => repository.stream_events::<A>(aggregate_id).await,
+            Err(error) => Ok(replay_read_error(error).await),
+        }
     }
 
     async fn stream_all_events<A: Aggregate>(&self) -> Result<ReplayStream, PersistenceError> {
-        self.official().stream_all_events::<A>().await
+        match self.read_repository().await {
+            Ok(repository) => repository.stream_all_events::<A>().await,
+            Err(error) => Ok(replay_read_error(error).await),
+        }
     }
 }
 
+async fn replay_read_error(error: PersistenceError) -> ReplayStream {
+    let (mut feed, stream) = ReplayStream::new(1);
+    let _ = feed.push(Err(error)).await;
+    stream
+}
+
 impl PostgresEventRepository {
+    #[cfg(test)]
     pub(crate) fn official(&self) -> postgres_es::PostgresEventRepository {
+        self.repository_for("public")
+    }
+
+    async fn read_repository(
+        &self,
+    ) -> Result<postgres_es::PostgresEventRepository, PersistenceError> {
+        let mut connection = self.pool.acquire().await.map_err(write_error)?;
+        let schema = storage_schema(&mut connection).await.map_err(write_error)?;
+        Ok(self.repository_for(&schema))
+    }
+
+    pub(crate) fn repository_for(&self, schema: &str) -> postgres_es::PostgresEventRepository {
         let repository = postgres_es::PostgresEventRepository::new(self.pool.clone());
         repository.with_tables_and_snapshot_counter(
-            "public.events",
-            "public.snapshots",
+            AssertSqlSafe(storage_table(schema, "events")),
+            AssertSqlSafe(storage_table(schema, "snapshots")),
             "snapshot_version",
         )
     }
@@ -111,16 +154,21 @@ impl PostgresEventRepository {
     {
         let mut transaction = self.pool.begin().await?;
         // Match settlement and recovery: feed fence, then queue table, then queue row.
-        let mut feed = FeedAppend::lock(&mut transaction, WriteContext::Ordinary).await?;
+        let schema = storage_schema(&mut transaction).await?;
+        let mut feed =
+            FeedAppend::lock_in(&mut transaction, &schema, WriteContext::Ordinary).await?;
+        let queue = storage_table(&schema, "job_queue_projection");
         // Rebuild takes its table lock before touching rows. Avoid a lock upgrade
         // after acquiring a row that rebuild may need to delete.
-        sqlx::query("LOCK TABLE public.job_queue_projection IN ROW EXCLUSIVE MODE")
-            .execute(&mut *transaction)
-            .await?;
-        let row = sqlx::query_as::<_, (i64, String, Option<i64>)>(
+        sqlx::query(AssertSqlSafe(format!(
+            "LOCK TABLE {queue} IN ROW EXCLUSIVE MODE"
+        )))
+        .execute(&mut *transaction)
+        .await?;
+        let row = sqlx::query_as::<_, (i64, String, Option<i64>)>(AssertSqlSafe(format!(
             "SELECT version, payload::text, lease_until
-             FROM public.job_queue_projection WHERE view_id = $1 FOR UPDATE",
-        )
+             FROM {queue} WHERE view_id = $1 FOR UPDATE",
+        )))
         .bind(job_id)
         .fetch_optional(&mut *transaction)
         .await?
@@ -154,7 +202,7 @@ impl PostgresEventRepository {
         }
 
         let append = append_events(
-            &self.official(),
+            &self.repository_for(&schema),
             &mut transaction,
             feed.as_mut(),
             "job",
@@ -171,10 +219,10 @@ impl PostgresEventRepository {
                 other => return Err(other.into()),
             },
         }
-        let updated = sqlx::query(
-            "UPDATE public.job_queue_projection SET version = $2, payload = $3::jsonb, lease_until = $4
-             WHERE view_id = $1",
-        )
+        let updated = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {queue} SET version = $2, payload = $3::jsonb, lease_until = $4
+             WHERE view_id = $1"
+        )))
         .bind(job_id)
         .bind(sequence)
         .bind(payload)
@@ -197,19 +245,23 @@ impl PostgresEventRepository {
         claim_seq: i64,
         new_lease_until_ms: i64,
     ) -> Result<LeaseRenewal, sqlx::Error> {
-        let updated = sqlx::query(
-            "UPDATE public.job_queue_projection SET lease_until = GREATEST(lease_until, $3)
+        let mut connection = self.pool.acquire().await?;
+        let schema = storage_schema(&mut connection).await?;
+        let queue = storage_table(&schema, "job_queue_projection");
+        let events = storage_table(&schema, "events");
+        let updated = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {queue} SET lease_until = GREATEST(lease_until, $3)
              WHERE view_id = $1 AND version = $2 AND status = 'claimed'
                AND lease_until IS NOT NULL
                AND NOT EXISTS (
-                   SELECT 1 FROM public.events
+                   SELECT 1 FROM {events}
                    WHERE aggregate_type = 'job' AND aggregate_id = $1 AND sequence > $2
-               )",
-        )
+               )"
+        )))
         .bind(job_id)
         .bind(claim_seq)
         .bind(new_lease_until_ms)
-        .execute(&self.pool)
+        .execute(&mut *connection)
         .await?;
         if updated.rows_affected() == 0 {
             Ok(LeaseRenewal::Lost)
@@ -235,9 +287,14 @@ impl PostgresEventRepository {
         payload: String,
     ) -> Result<(), PersistenceError> {
         let mut transaction = self.pool.begin().await.map_err(write_error)?;
-        let mut feed = FeedAppend::lock(&mut transaction, WriteContext::Ordinary).await?;
+        let schema = storage_schema(&mut transaction)
+            .await
+            .map_err(write_error)?;
+        let mut feed =
+            FeedAppend::lock_in(&mut transaction, &schema, WriteContext::Ordinary).await?;
         append_and_seed_job(
-            &self.official(),
+            &self.repository_for(&schema),
+            &schema,
             &mut transaction,
             feed.as_mut(),
             &event,
@@ -274,26 +331,28 @@ impl PostgresEventRepository {
         } else {
             WriteContext::Ordinary
         };
-        let (mut transaction, mut feed) =
+        let (mut transaction, schema, mut feed) =
             begin_serializable_write(&self.pool, write_context).await?;
+        let events_table = storage_table(&schema, "events");
+        let snapshots = storage_table(&schema, "snapshots");
         let locked_settlement = if let Some(settlement) = settlement {
-            let row = lock_settlement_checkpoint(&mut transaction, &aggregate_id).await?;
+            let row = lock_settlement_checkpoint(&mut transaction, &schema, &aggregate_id).await?;
             Some((settlement, row))
         } else {
             None
         };
 
         if let Some(expected_version) = expected_version {
-            let actual = match sqlx::query_scalar::<_, i64>(
+            let actual = match sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
                 r"
                 SELECT GREATEST(
-                    COALESCE((SELECT MAX(sequence) FROM public.events
+                    COALESCE((SELECT MAX(sequence) FROM {events_table}
                               WHERE aggregate_type = $1 AND aggregate_id = $2), 0),
-                    COALESCE((SELECT last_sequence FROM public.snapshots
+                    COALESCE((SELECT last_sequence FROM {snapshots}
                               WHERE aggregate_type = $1 AND aggregate_id = $2), 0)
                 )
                 ",
-            )
+            )))
             .bind(&aggregate_type)
             .bind(&aggregate_id)
             .fetch_one(&mut *transaction)
@@ -315,7 +374,7 @@ impl PostgresEventRepository {
             None
         };
 
-        let repository = self.official();
+        let repository = self.repository_for(&schema);
         append_events(
             &repository,
             &mut transaction,
@@ -342,6 +401,7 @@ impl PostgresEventRepository {
             };
             persist_snapshot(
                 &repository,
+                &snapshots,
                 &mut transaction,
                 feed.as_ref(),
                 &aggregate_type,
@@ -352,14 +412,19 @@ impl PostgresEventRepository {
         }
 
         if let Some(payload) = settlement_payload {
-            update_settlement_checkpoint(&mut transaction, &aggregate_id, payload).await?;
+            update_settlement_checkpoint(&mut transaction, &schema, &aggregate_id, payload).await?;
         }
 
         for job in jobs {
             let event = job.event().map_err(EngineError::from)?;
-            append_and_seed_job(&repository, &mut transaction, feed.as_mut(), &event, || {
-                Ok(job.queue_payload().map_err(EngineError::from)?)
-            })
+            append_and_seed_job(
+                &repository,
+                &schema,
+                &mut transaction,
+                feed.as_mut(),
+                &event,
+                || Ok(job.queue_payload().map_err(EngineError::from)?),
+            )
             .await?;
         }
 
@@ -378,6 +443,7 @@ async fn begin_serializable_write(
 ) -> Result<
     (
         sqlx::Transaction<'static, sqlx::Postgres>,
+        String,
         Option<FeedAppend>,
     ),
     PersistenceError,
@@ -394,10 +460,13 @@ async fn begin_serializable_write(
 
         // Only the initial fence query is retried. No domain writes or COMMIT
         // have been attempted, and each retry takes a new transaction snapshot.
-        match FeedAppend::lock_metadata(&mut transaction).await {
+        let schema = storage_schema(&mut transaction)
+            .await
+            .map_err(|error| context.persistence_error(error))?;
+        match FeedAppend::lock_metadata_in(&mut transaction, &schema).await {
             Ok(generation) => {
                 let feed = FeedAppend::read_locked(&mut transaction, generation, context).await?;
-                return Ok((transaction, feed));
+                return Ok((transaction, schema, feed));
             }
             Err(error)
                 if matches!(context, WriteContext::Ordinary)
@@ -420,6 +489,7 @@ async fn begin_serializable_write(
 
 async fn persist_snapshot(
     repository: &postgres_es::PostgresEventRepository,
+    snapshots: &str,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     feed: Option<&FeedAppend>,
     aggregate_type: &str,
@@ -448,10 +518,10 @@ async fn persist_snapshot(
         if rows != 1 {
             return Err(EngineError::OptimisticLock.into());
         }
-        sqlx::query(
-            "UPDATE public.snapshots SET timestamp = CURRENT_TIMESTAMP \
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {snapshots} SET timestamp = CURRENT_TIMESTAMP \
                 WHERE aggregate_type = $1 AND aggregate_id = $2",
-        )
+        )))
         .bind(aggregate_type)
         .bind(&snapshot.aggregate_id)
         .execute(&mut **transaction)
@@ -463,15 +533,19 @@ async fn persist_snapshot(
 
 async fn lock_settlement_checkpoint(
     transaction: &mut sqlx::PgConnection,
+    schema: &str,
     job_id: &str,
 ) -> Result<Option<(i64, String)>, SettlementCheckpointError> {
+    let queue = storage_table(schema, "job_queue_projection");
     // Follow claim and recovery's table-before-row order before appending.
-    sqlx::query("LOCK TABLE public.job_queue_projection IN ROW EXCLUSIVE MODE")
-        .execute(&mut *transaction)
-        .await?;
-    let row = sqlx::query_as(
-        "SELECT version, payload::text FROM public.job_queue_projection WHERE view_id = $1 FOR UPDATE",
-    )
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE {queue} IN ROW EXCLUSIVE MODE"
+    )))
+    .execute(&mut *transaction)
+    .await?;
+    let row = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT version, payload::text FROM {queue} WHERE view_id = $1 FOR UPDATE"
+    )))
     .bind(job_id)
     .fetch_optional(transaction)
     .await?;
@@ -493,14 +567,16 @@ fn prepare_settlement_checkpoint(
 
 async fn update_settlement_checkpoint(
     transaction: &mut sqlx::PgConnection,
+    schema: &str,
     job_id: &str,
     payload: String,
 ) -> Result<(), SettlementCheckpointError> {
-    let updated = sqlx::query(
-        "UPDATE public.job_queue_projection
+    let queue = storage_table(schema, "job_queue_projection");
+    let updated = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {queue}
          SET version = version + 1, payload = $2::jsonb, lease_until = NULL
-         WHERE view_id = $1",
-    )
+         WHERE view_id = $1"
+    )))
     .bind(job_id)
     .bind(payload)
     .execute(transaction)
@@ -565,6 +641,7 @@ pub(crate) async fn append_events(
 
 async fn append_and_seed_job(
     repository: &postgres_es::PostgresEventRepository,
+    schema: &str,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     feed: Option<&mut FeedAppend>,
     event: &SerializedEvent,
@@ -579,10 +656,11 @@ async fn append_and_seed_job(
     )
     .await
     .map_err(adapter_error)?;
-    let inserted = sqlx::query(
-        "INSERT INTO public.job_queue_projection (view_id, version, payload, lease_until)
-         VALUES ($1, 1, $2::JSONB, NULL)",
-    )
+    let queue = storage_table(schema, "job_queue_projection");
+    let inserted = sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {queue} (view_id, version, payload, lease_until)
+         VALUES ($1, 1, $2::JSONB, NULL)"
+    )))
     .bind(&event.aggregate_id)
     .bind(encode_queue_payload()?)
     .execute(&mut **transaction)
@@ -798,6 +876,85 @@ mod tests {
         async fn transition(&self, value: String) -> Result<Effect<Self>, Never> {
             Self::initialize(value).await
         }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn non_feed_store_preserves_the_configured_schema(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("CREATE SCHEMA tenant_fixture")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", "tenant_fixture,public")]);
+        let tenant = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        let backend = PostgresBackend {
+            pool: tenant.clone(),
+        };
+        backend.bootstrap_persistence().await.unwrap();
+        let tenant_versions: Vec<i64> = sqlx::query_scalar(
+            "SELECT version FROM tenant_fixture._sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tenant_versions, [super::LEGACY_BOOTSTRAP_VERSION]);
+        let public_versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM public._sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            public_versions,
+            MIGRATOR
+                .iter()
+                .map(|migration| migration.version)
+                .collect::<Vec<_>>()
+        );
+        let store = StoreBuilder::<RecordedValues, PostgresBackend>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+        let id = "schema-bound".to_owned();
+        store
+            .send(&id, "stored in tenant".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load(&id).await.unwrap().unwrap().values,
+            ["stored in tenant"]
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM tenant_fixture.events WHERE aggregate_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        let repository = PostgresEventRepository {
+            pool: tenant.clone(),
+        };
+        let job = JobId::new();
+        repository
+            .enqueue(JobSeed::new(job, "tenant-job", json!({}), 0))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar(
+            "SELECT version FROM tenant_fixture.job_queue_projection WHERE view_id = $1",
+        )
+        .bind(job.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(version, 1);
+        tenant.close().await;
     }
 
     #[sqlx::test(migrations = false)]

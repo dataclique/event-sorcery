@@ -15,6 +15,7 @@ use event_sorcery::{
     UnmaterializedStoreBackend, guard_snapshot,
 };
 
+use crate::event_repository::LEGACY_BOOTSTRAP_VERSION;
 use crate::recovery::PostgresRecovery;
 use crate::{MIGRATOR, PostgresBackendError, PostgresEventRepository, PostgresViewBackend};
 
@@ -90,7 +91,24 @@ impl EventBackend for PostgresBackend {
             Err(error) => return Err(MigrateError::from(error).into()),
         };
         connection.close_on_drop();
-        MIGRATOR.run_direct(None, &mut *connection, false).await?;
+        let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(MigrateError::from)?;
+        // Only public stores install committed-feed routines. Keep the original
+        // bootstrap migration and its checksum for ordinary tenant schemas.
+        let target = if schema == "public" {
+            None
+        } else {
+            let path = indexed_query::quote_identifier(&schema);
+            sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
+                .bind(path)
+                .execute(&mut *connection)
+                .await
+                .map_err(MigrateError::from)?;
+            Some(LEGACY_BOOTSTRAP_VERSION)
+        };
+        MIGRATOR.run_direct(target, &mut *connection, false).await?;
         Ok(())
     }
 
@@ -462,6 +480,60 @@ pub(crate) mod tests {
         .await
         .unwrap();
         pool
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn tenant_projection_rebuild_replays_the_tenant_stream(pool: PgPool) {
+        sqlx::query("CREATE SCHEMA tenant_projection")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tenant = PgPoolOptions::new()
+            .connect_with(
+                pool.connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("search_path", "tenant_projection")]),
+            )
+            .await
+            .unwrap();
+        let backend = PostgresBackend {
+            pool: tenant.clone(),
+        };
+        backend.bootstrap_persistence().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE note_projection (
+                view_id TEXT PRIMARY KEY, version BIGINT NOT NULL, payload JSONB NOT NULL
+            )",
+        )
+        .execute(&tenant)
+        .await
+        .unwrap();
+        let (store, projection) =
+            StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend.clone())
+                .build()
+                .await
+                .unwrap();
+        let id = "tenant-note".to_owned();
+        store.send(&id, "first".to_owned()).await.unwrap();
+        sqlx::query("DELETE FROM note_projection")
+            .execute(&tenant)
+            .await
+            .unwrap();
+        let (_, restarted) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted.load(&id).await.unwrap().unwrap().history,
+            ["first"]
+        );
+        projection.rebuild(&id).await.unwrap();
+        assert_eq!(
+            projection.load(&id).await.unwrap().unwrap().history,
+            ["first"]
+        );
+        tenant.close().await;
     }
 
     #[sqlx::test(migrations = false)]
@@ -1212,6 +1284,7 @@ pub(crate) mod tests {
         event_sorcery::recover_materialized_view::<ProjectedNote<1>>(
             &mut crate::projection_recovery::PostgresMaterializedViewRecovery {
                 connection: &mut recovery,
+                schema: "public",
             },
             &event_sorcery::MaterializedViewRecoveryMode::RebuildAll,
         )

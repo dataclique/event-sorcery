@@ -341,6 +341,7 @@ async fn has_restricted_feed_access(
         ), routines AS (
             SELECT pg_catalog.to_regprocedure(signature) AS oid
             FROM unnest(ARRAY[
+                'public.has_committed_feed_metadata()',
                 'public.lock_committed_feed()',
                 'public.append_committed_event(text,text,bigint,text,text,jsonb,jsonb)',
                 'public.write_committed_snapshot(text,text,bigint,bigint,jsonb)',
@@ -401,20 +402,53 @@ pub(crate) enum FeedWriteMode {
     Marked(Option<String>),
 }
 
+/// Select ordinary storage without letting a feed pool's search path redirect history.
+pub(crate) async fn storage_schema(connection: &mut PgConnection) -> Result<String, sqlx::Error> {
+    let (schema, public_feed_objects): (Option<String>, bool) = sqlx::query_as(
+        "SELECT pg_catalog.current_schema()::text,
+                pg_catalog.to_regclass('public.committed_feed_lifecycle') IS NOT NULL
+                OR pg_catalog.to_regclass('public.committed_feed_anchor') IS NOT NULL
+                OR pg_catalog.to_regclass('public.committed_events') IS NOT NULL
+                OR pg_catalog.to_regprocedure('public.has_committed_feed_metadata()') IS NOT NULL",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if schema.as_deref() == Some("public") {
+        return Ok("public".to_owned());
+    }
+    if public_feed_objects
+        && sqlx::query_scalar::<_, bool>("SELECT public.has_committed_feed_metadata()")
+            .fetch_one(connection)
+            .await?
+    {
+        return Ok("public".to_owned());
+    }
+    schema.ok_or_else(|| sqlx::Error::Configuration(Box::new(MissingStorageSchema)))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("PostgreSQL search path has no usable storage schema")]
+struct MissingStorageSchema;
+
 impl FeedAppend {
-    pub(crate) async fn lock(
+    pub(crate) async fn lock_in(
         connection: &mut PgConnection,
-        write_context: WriteContext,
+        schema: &str,
+        context: WriteContext,
     ) -> Result<Option<Self>, PersistenceError> {
-        let mode = Self::lock_metadata(connection)
+        let mode = Self::lock_metadata_in(connection, schema)
             .await
-            .map_err(|error| write_context.persistence_error(error))?;
-        Self::read_locked(connection, mode, write_context).await
+            .map_err(|error| context.persistence_error(error))?;
+        Self::read_locked(connection, mode, context).await
     }
 
-    pub(crate) async fn lock_metadata(
+    pub(crate) async fn lock_metadata_in(
         connection: &mut PgConnection,
+        schema: &str,
     ) -> Result<FeedWriteMode, sqlx::Error> {
+        if schema != "public" {
+            return Ok(FeedWriteMode::Unmarked);
+        }
         let has_metadata: bool = sqlx::query_scalar("SELECT public.has_committed_feed_metadata()")
             .fetch_one(&mut *connection)
             .await?;
@@ -850,6 +884,21 @@ mod tests {
         ));
 
         let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
+        let mut missing_probe = owner.begin().await.unwrap();
+        sqlx::query("SET LOCAL search_path = pg_catalog")
+            .execute(&mut *missing_probe)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION public.has_committed_feed_metadata()")
+            .execute(&mut *missing_probe)
+            .await
+            .unwrap();
+        let error = super::storage_schema(&mut missing_probe).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("42883")
+        );
+        missing_probe.rollback().await.unwrap();
         sqlx::query("REVOKE USAGE ON SCHEMA public FROM PUBLIC, event_sorcery_feed_test")
             .execute(&owner)
             .await
@@ -891,7 +940,17 @@ mod tests {
             panic!("enqueue must publish a position")
         };
         runtime.close().await;
-        let reopened = PgPoolOptions::new().connect_with(options).await.unwrap();
+        let reopened = PgPoolOptions::new()
+            .connect_with(options.options([("search_path", "missing_feed_schema")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<String>>("SELECT current_schema()::text")
+                .fetch_one(&reopened)
+                .await
+                .unwrap(),
+            None
+        );
         let reader = PostgresEventRepository {
             pool: reopened.clone(),
         };
@@ -907,6 +966,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(restarted.verify_committed_feed().await.unwrap(), head);
+        let jobs = event_sorcery::JobRuntime::build(restarted.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            jobs.poll_jobs("fixture", 0, 10).await.unwrap(),
+            [job.to_string()]
+        );
         let protected: bool = sqlx::query_scalar(
             "SELECT NOT has_table_privilege(current_user, 'public.snapshots', 'INSERT,UPDATE,DELETE,TRUNCATE')
                 AND NOT has_table_privilege(current_user, 'public.committed_events', 'INSERT,UPDATE,DELETE,TRUNCATE')",
@@ -945,7 +1011,15 @@ mod tests {
             .iter()
             .map(|entry| entry.stream.aggregate_type.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(event_types, ["SchemaRegistry", "NativeNote", "NativeNote"]);
+        assert_eq!(
+            event_types,
+            [
+                "SchemaRegistry",
+                "SchemaRegistry",
+                "NativeNote",
+                "NativeNote"
+            ]
+        );
         drop(store);
 
         sqlx::query("DELETE FROM public.committed_feed_anchor")
@@ -1160,7 +1234,9 @@ mod tests {
             .await
             .unwrap();
         let mut write = pool.begin().await.unwrap();
-        let mode = super::FeedAppend::lock_metadata(&mut write).await.unwrap();
+        let mode = super::FeedAppend::lock_metadata_in(&mut write, "public")
+            .await
+            .unwrap();
         assert!(matches!(mode, super::FeedWriteMode::Unmarked));
         let result =
             crate::provision_committed_feed(&pool, &database, "event_sorcery_feed_test").await;

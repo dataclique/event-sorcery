@@ -252,8 +252,14 @@ match backend.bootstrap_persistence().await {
 }
 ```
 
-Apply the complete migration set from this crate's `migrations/` directory, as
-well as your application's migrations. If one application migrator includes both
+Use one storage schema consistently across all connections in a pool. Ordinary
+non-feed stores can use a nonpublic schema: `bootstrap_persistence` installs the
+original framework bootstrap migration there and keeps its migration ledger
+separate from `public`. Committed feeds always use `public`, regardless of the
+runtime pool's search path; provision them with `provision_committed_feed`.
+
+For public storage, apply the complete migration set from this crate's
+`migrations/` directory, as well as your application's migrations. If one application migrator includes both
 sets, run it instead of library bootstrap. If the library and application run
 separate migrators on the same database, give them distinct migration history
 tables from the first run. For example, leave the library on `_sqlx_migrations`
