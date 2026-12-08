@@ -4,8 +4,8 @@ This document specifies the 0.4.0 monorepo migration. It replaces the previous
 `SPEC.md` in full. The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are
 to be interpreted as described in RFC 2119.
 
-Where the existing implementation, `docs/domain.md`, `docs/cqrs.md`, or the ADRs
-conflict with this document, this document wins. Existing behavior that is not
+This specification takes precedence over conflicting implementation,
+documentation, and architectural decisions. Existing behavior that is not
 changed here remains the compatibility authority and MUST be captured by tests
 before it is moved.
 
@@ -131,9 +131,9 @@ explicitly and MUST NOT satisfy contracts with success-returning stubs. Existing
 `EventBackend` implementations MUST retain their method contracts. Applications
 MUST resolve the framework and backend to one compatible CQRS package source; a
 matching version number alone does not unify registry and Git identities. For
-registry-based 0.5.0 backends, the pinned checkpoint dependency requires the
-[root Cargo patch migration](docs/cqrs.md#cqrs-dependency-for-external-backends).
-With that dependency alignment, existing backend source remains compatible.
+registry-based 0.5.0 backends, apply the framework’s pinned CQRS patch at the
+application workspace root. With that dependency alignment, existing backend
+source remains compatible.
 
 Each backend's tests MUST use its real storage implementation to prove event and
 snapshot reload, optimistic conflict, atomic command/enqueue success, rollback
@@ -163,9 +163,7 @@ MUST prevent a consumer from checkpointing beyond an earlier event that can
 still commit. Timestamps and uncoordinated sequence allocation are insufficient.
 Feed order MUST preserve each aggregate stream's sequence, including events
 written in the same transaction. Ordering metadata is authoritative, not a
-disposable projection. The
-[committed-event reader contract](docs/committed-event-reader.md) defines the
-shared reader, activation, and history validation rules.
+disposable projection.
 
 Projection storage MUST atomically persist its JSON payload, optimistic version
 and consumed feed position, with a distinct projection schema version. Failure,
@@ -174,17 +172,659 @@ corresponding state. Rebuilds MUST use retained history through a captured
 committed boundary and MUST NOT expose incomplete state as successfully rebuilt.
 Publication MUST use the same competing-processor fence as live processing and
 MUST NOT replace a newer consumed position with an older one. A stale rebuild
-must catch up or retry before publication rather than regress visible state. The
-[projection persistence contract](docs/projection-persistence.md) specifies
-instance registration, decoding, publication units and conflict recovery.
+must catch up or retry before publication rather than regress visible state.
 Activation over historical events requires an explicit bootstrap policy; missing
 historical cross-stream order MUST NOT be silently fabricated.
 
 Applications MAY create additional derived tables. Such tables MUST remain
 reconstructible from durable inputs: required observations, adjustments and
 configuration must be recorded, and required history must survive compaction.
-Ordinary effectful reactors MUST NOT be replayed during reconstruction. See
-[ADR 0014](adrs/0014-replayable-multi-aggregate-projections.md).
+Ordinary effectful reactors MUST NOT be replayed during reconstruction.
+
+### Committed-event reader
+
+#### Reader interface
+
+```rust,ignore
+pub trait CommittedEventReader {
+    /// Backend-specific storage failure, preserved as a source error.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Self::Error>>> + Send;
+
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>>> + Send;
+
+    fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Self::Error>>> + Send;
+}
+
+pub enum CommittedHead {
+    /// The active generation has no committed events.
+    Empty { generation: FeedGeneration },
+    /// The last position committed in the active generation.
+    At(CommittedPosition),
+}
+
+impl CommittedHead {
+    /// The generation of this head, whether empty or nonempty.
+    pub fn generation(&self) -> FeedGeneration;
+}
+
+pub struct CommittedPosition {
+    generation: FeedGeneration,
+    position: NonZeroU64,
+}
+
+pub struct CommittedEventRef {
+    /// Resume cursor in the committed feed, not an aggregate sequence.
+    pub position: CommittedPosition,
+    /// Existing aggregate type and ID identifying the event stream.
+    pub stream: StreamIdentity,
+    /// Sequence of the referenced event within that stream.
+    pub sequence: NonZeroUsize,
+}
+
+pub enum CommittedReadError<StorageError> {
+    Inactive,
+    ForeignGeneration,
+    InvalidRange,
+    InvalidLimit,
+    IncompleteHistory(HistoryFault),
+    Storage(StorageError),
+}
+
+pub enum HistoryFault {
+    MissingAnchor,
+    InvalidMetadata,
+    MissingBoundary(CommittedPosition),
+    BrokenPredecessor { expected: Option<CommittedPosition>, next: CommittedPosition },
+    MissingReference(CommittedPosition),
+    ReferenceMismatch(CommittedPosition),
+    MissingEnvelope(CommittedPosition),
+    InvalidEnvelope {
+        position: CommittedPosition,
+        source: EnvelopeDecodeError,
+    },
+}
+```
+
+The types and signatures above are the Rust contract, not new backend code in
+this delivery. `FeedGeneration` is an opaque, durably stored UUID. A position is
+generation-scoped, persistable and comparable for equality; callers cannot
+construct one from an offset or use arithmetic to infer coverage. Its storage
+number is positive and bounded by `i64::MAX` on both backends. Check all numeric
+conversions, including the page limit; reject out-of-range values without
+truncation. Use the existing `StreamIdentity` and `SerializedEvent`. Typed
+history faults identify the location of the failed check. `EnvelopeDecodeError`
+is a typed wrapper for the validation or decoding cause, not a string message.
+
+#### Persistence and writer contract
+
+Use a singleton active feed state (generation and nullable committed anchor) and
+`committed_events` in the same database as `events`. Each feed row stores its
+generation, positive position, optional predecessor position, and the existing
+`(aggregate_type, aggregate_id, sequence)` key. `NULL` predecessor means
+genesis. Enforce unique positions and unique referenced event identities, and
+allow only one successor per predecessor (including genesis). Protect
+references, anchor state, and event targets from deletion or mutation. No event
+envelope is copied and the existing `events` schema is unchanged.
+
+Acquire the common database-wide append lock before allocating any position and
+hold it until transaction completion. Coordinate the lock order with other
+existing locks so all writers take them in the same order. In SQLite use the
+serialized writer transaction; in PostgreSQL use a transaction-scoped lock
+shared by all writers. Under that lock, link the first new reference to the old
+anchor and each subsequent reference to the preceding new one. Positions must
+increase, but may have gaps. Preserve stream-local sequence order, including
+across chunks within one transaction. Each appended event gets exactly one
+reference; commit the new anchor with all event, snapshot, and job queue writes
+in that transaction. A transaction with no events does not advance the anchor.
+Exhausted position space fails the append without any partial write.
+
+Coverage includes PostgreSQL repository writes, native commands, transactional
+job seeds from dispatch and standalone enqueue (including encoded enqueue),
+direct job claim and abandon, and schema registry events appended in the startup
+recovery transaction. PostgreSQL job writers acquire the feed fence before
+taking queue locks; claims take the queue table lock before the row lock. The
+registry append uses a separate transaction-bound repository path and must join
+the same append-lock protocol without opening a second transaction. If the
+initial registry check finds a matching version, startup holds the registry lock
+through materialized-view catch-up but takes no feed lock and appends nothing.
+If the version differs, startup releases the initial registry lock before taking
+the feed lock, then reads the registry again under both locks before making
+changes.
+
+SQLite covers CQRS repository and native/binding commands, dispatch and
+standalone job writes, and direct claim/abandon writers. Any additional job
+event writer present when an adapter integrates the feed must also participate.
+Custom event tables are outside the first feed contract; refuse activation if a
+writer in the store's replay scope can route to an uncovered table. Snapshots
+and projection updates are not feed entries. Before activation each adapter must
+enumerate the inserting routes and covered tables and verify an enforceable
+fence against older writers and uncovered table configurations. The fence must
+remain in effect on reopen. The append lock does not fence a writer that never
+takes it.
+
+##### Uncertain writer commits
+
+The feed does not identify write attempts. After losing a commit
+acknowledgement, report a typed unknown commit outcome and do not automatically
+retry the write. The presence of the expected event key, even with an identical
+envelope and feed reference, proves that an event committed, not which attempt
+committed it. Its absence does not prove rollback while the original transaction
+could still commit. Confirm rollback only with definitive evidence from the
+transaction, not by reading an empty range. Resume reading from durable state
+without attributing any matching event to the uncertain attempt.
+
+Apply the same rule to an independent snapshot write: matching coverage,
+snapshot version and payload do not identify the writer, and the write has no
+feed entry. This contract neither adds durable attempt receipts nor guarantees
+that an uncertain outcome can be resolved. A caller that requires definitive
+attribution needs a separate attempt-identity contract before allowing retries
+based on that attribution.
+
+#### Activation and retention
+
+Activation is explicit and serialized with writes. It succeeds only for a
+provably fresh store: trusted provisioning creates the event schema in a new
+database before granting writer access and records an inactive feed lifecycle
+marker there. Do not create this marker retroactively on an existing store.
+Check for legacy events, snapshots, or other durable evidence of prior history
+under the append lock. An empty `events` table alone does not establish
+freshness. Exclude legacy writers before activation and ensure they cannot write
+afterward. Refuse with a typed activation error distinguishing legacy history,
+unknown provenance or incompatible writers.
+
+Commit the marker's transition to active with initialization of the separate
+anchor record for the same generation. Failure or cancellation before commit
+leaves activation unchanged. Reopen an intact active generation without
+reinitializing it. Active marker with missing anchor is `MissingAnchor`; absent
+or inconsistent lifecycle metadata on reopen is `InvalidMetadata`. Do not invent
+a new generation for a damaged store.
+
+Retain every reference and its envelope for the active generation. Reject a
+compaction or deletion policy that would remove either; snapshots and consumer
+progress do not authorize pruning. The adapter must reject supported deletion or
+mutation paths even for references already consumed. Protecting the full feed is
+a storage invariant, not a promise that each page scans previously consumed
+history. Backup and restore must preserve events, snapshots, generation, anchor,
+references, and projection state from one consistent database point, or discard
+the projection state and rebuild from a verified complete restored feed.
+Invalidate all external checkpoints unless the restore procedure can verify they
+belong to the same consistent backup. A matching generation UUID alone is not
+proof. Never combine components from separate restore points. This detects
+broken links, missing anchors and missing required data; it is not a
+tamper-proof log or a detector of a coherent rollback of the entire store.
+
+#### Bounded replay and failure
+
+Decode durable cursors before seeking: reject malformed generations, zero and
+out-of-range positions. Within one consistent storage read per call, validate
+lifecycle metadata and the live anchor first, then input generations, then range
+and limit, then endpoint/reference rows and contents. Use `MissingAnchor` for an
+absent anchor record or anchor target, `InvalidMetadata` for malformed stored
+feed data, `InvalidRange` for reversed bounds or a boundary beyond the live
+anchor, and `MissingBoundary` for an absent in-range endpoint. Use
+`InvalidLimit` only for an unrepresentable requested page size. A foreign
+reference fails with `ForeignGeneration` before its row is looked up.
+
+- `committed_head` reads the independent anchor, never `MAX(position)`. Return
+  `Empty` only for an active generation with a valid empty anchor and no feed
+  entries. An inactive or damaged feed is not empty. A nonempty anchor must
+  identify an existing reference. A reference beyond the live anchor is
+  inconsistent metadata, not additional committed history.
+- `read_committed` returns at most `limit` references in `(after, through]`.
+  `None` means genesis. Reject a foreign generation, reversed bounds, a boundary
+  beyond the live anchor, or a missing endpoint. Validate the live anchor and
+  both endpoints even for a full page or equal bounds. Equal validated bounds
+  return an empty page. In a consistent read, check each predecessor against the
+  preceding position (initially `after`, or genesis) and ensure the page reaches
+  `through` unless it is full. An empty page before `through` is incomplete
+  history. A page never includes later appends. Do not filter by dependency
+  here.
+- `load_committed` rechecks the stored reference against the supplied position,
+  generation and event key, and loads the matching envelope in one consistent
+  read. Missing or changed references and missing or invalid envelopes fail;
+  they are not skipped. Load every reference before applying dependency filters,
+  so missing history outside a projection's dependencies still fails replay.
+  Validate the serialized storage envelope here; decoding a relevant event's
+  domain payload is the consumer's responsibility.
+- With append-only retention, separate reader calls need no pinned database
+  snapshot. Each call detects loss in the boundaries, links, references and
+  envelopes it is required to validate, not arbitrary corruption outside that
+  scope. For example, after consuming through position 3, a read from 3 through
+  4 does not revalidate position 2. A full rebuild or restore verification must
+  traverse from genesis to the captured anchor and load every envelope; it must
+  detect that missing reference or envelope. Once history loss is known, stop
+  consuming the damaged generation until it is restored and verified. Do not
+  return successful partial pages on a validation or storage failure.
+
+The consumer captures one head per catch-up or rebuild. It loads references in
+order and advances progress past irrelevant events only after validating them.
+It publishes state and checkpoint atomically; a rebuild publishes nothing until
+it reaches the captured boundary. A stale rebuild cannot replace a newer
+checkpoint. On a write failure or cancellation before commit neither state nor
+checkpoint advances. After an uncertain commit acknowledgement, reread durable
+state before retrying; neither success nor failure may be inferred from the lost
+acknowledgement.
+
+The consumer must not reapply a durable checkpoint, publish incomplete rebuilds,
+or retry uncertain writes blindly. Test reconciliation for both
+committed-with-lost-acknowledgement and aborted outcomes.
+
+#### Storage acceptance cases
+
+Run these cases against each adapter’s real storage:
+
+- Reopen an intact feed with its original generation, then fault-inject loss of
+  the separate anchor record and verify `MissingAnchor`.
+- Race an incompatible writer with activation and try that writer again after
+  activation. Refuse activation or reject the incompatible append; no active
+  feed may coexist with an unreferenced committed event.
+- Capture a head, append another event, then remove the live anchor's target.
+  Paging through the older head must fail even if both requested endpoints still
+  exist.
+- Restore a consistent backup and present a later external checkpoint from the
+  same generation. The restore procedure must reject that checkpoint.
+- Run PostgreSQL startup recovery that records a schema registry event. Its
+  event, reference and anchor update must commit with recovery. Force recovery's
+  transaction to roll back and verify none of those writes become visible.
+- Consume a prefix, then try to delete an interior reference and its envelope
+  through supported storage paths. Both deletions must be refused. Separately,
+  inject loss before the cursor outside those paths: a suffix read is not a full
+  audit, but verification from genesis must fail for either deletion.
+- Exercise an append that commits with a lost acknowledgement and an append that
+  aborts with no definitive acknowledgement. In the second case, let a competing
+  writer commit an identical event at the same key. The original call reports
+  unknown in both cases, never attributes the competing write to itself, and
+  does not retry automatically. Repeat for a snapshot-only write with identical
+  coverage, version and payload; neither attempt advances the feed.
+
+| Case                                                                                  | Required result                                                                                             |
+| ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Fresh, legacy, snapshot-only and unknown-provenance stores                            | Only the verified fresh store activates; incompatible writers cannot bypass activation.                     |
+| Paused writer before commit, competing writer and reader                              | No later head becomes visible while the earlier transaction can still commit.                               |
+| Rollback after allocation, then a successful append                                   | Neither rolled-back row nor anchor change is visible; the allocator gap does not prevent replay.            |
+| Every writer route, chunked batches and dispatched job seeds                          | One reference per committed event; stream order preserved; snapshot or queue failure rolls everything back. |
+| Empty head, bounded pages, later appends and restart                                  | Pages stop at the captured anchor and resume strictly after the supplied cursor.                            |
+| Missing interior reference, missing tail or lost anchor                               | Typed refusal; no apparently successful shortened replay.                                                   |
+| Reference or envelope disappears between page and load, including an irrelevant event | Typed refusal from the reader, even for a reference outside the consumer's dependencies.                    |
+| Foreign generation, reversed bounds and out-of-range persisted values                 | Typed rejection, no seek from an invented checkpoint.                                                       |
+| Retention request and consistent backup/restore                                       | Required data cannot be pruned; restored replay yields the same order through its restored head.            |
+| Cancellation before commit and uncertain commit acknowledgement                       | No partial write; unknown writer outcomes are reported as unknown and are not retried automatically.        |
+
+### Projection instances and persistence
+
+#### Fold and decoding
+
+```rust,ignore
+pub trait Projection: Dependent {
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
+    type Error: std::error::Error + Send + Sync;
+
+    fn apply(
+        &self,
+        current: &Self::Payload,
+        event: <Self::Dependencies as EntityList>::Event,
+    ) -> Result<Self::Payload, Self::Error>;
+}
+```
+
+`Default` is the empty read model. The fold uses only its payload, the typed
+event, and the registered immutable configuration. It must not read clocks,
+query current aggregates, dispatch commands or perform I/O. Ordinary reactors
+are not invoked during catch-up or rebuild. Reactor notifications may wake the
+processor but never determine order.
+
+The framework loads and validates every reference and envelope before filtering.
+An undeclared aggregate type is irrelevant. For a declared type, parse the
+stored aggregate ID using the dependency's ID contract, resolve and upcast the
+event with the registered decoder for its stored type and version, then inject
+the typed pair into the existing `deps!` union. Unknown event types or versions
+for a declared aggregate, invalid IDs and failed upcasts are decoding errors,
+not irrelevant events. Duplicate registrations for the same stored aggregate
+type are invalid. Upcasting never changes the feed position or aggregate
+identity. The decoder and its upcast rules are part of the versioned
+deterministic inputs.
+
+#### Registration and row identity
+
+Bind each adapter handle to one event store and one registered instance.
+Deployment proposes bindings, but a framework-owned registry in the event store
+database is authoritative. It uniquely reserves the application routing key and
+opaque `ProjectionId` (ULID), and binds them to an immutable projection kind and
+qualified caller-owned table. Restart resolves the same key to the same ID. Only
+explicit registration can reserve a new key and ID; it does not insert a
+projection row. Reopen requires an existing active binding, validates
+compatibility, and never creates or changes a binding. A missing or retired
+binding is an error; an active binding without a row is valid. Conflicting
+registration proposals cannot replace the binding that wins. Manifest removal
+does not delete a binding. Explicit retirement prevents publication and reserves
+both identifiers in the retained registry history. Only schema and configuration
+can change on an active binding.
+
+The caller owns table creation and migrations. The framework validates table
+identifiers before generating SQL: an unqualified name must match
+`[a-z][a-z0-9_]*_projection`, be at most 63 ASCII bytes, and resolve to the
+intended table in the configured namespace, not through a mutable search path.
+In PostgreSQL, the qualifier is a schema name. In SQLite, it is the name of the
+SQLite database containing the event store and registry, normally `main`. Quote
+identifiers and bind values. Reject missing tables or incompatible columns and
+primary key; do not create a fallback table.
+
+Each table has one row per ID. Store the ID as canonical ULID text with a
+primary key; store a schema version and a write version as positive integers
+bounded by `i64::MAX`. Persist immutable configuration identity separately from
+the schema version. Store the feed generation even for a null checkpoint, and
+encode a non-null checkpoint as the positive signed 64-bit position alongside
+its generation. A shared storage codec reconstructs the feed’s opaque cursor
+from that pair and rejects malformed values or a generation mismatch. Ordering
+is storage-only and within one generation. Restore follows the feed provenance
+rules; a matching generation does not validate an external checkpoint. When
+restoring without projection rows, preserve the registry (including retired
+routing keys and IDs) and required immutable configuration inputs at the same
+restore point as the feed. Only the derived rows are discarded. A consistent
+restore brings back the registry as of that point: a backup before registration
+has no binding, and a backup before retirement can contain the active binding.
+Resolve instances and replay inputs from the restored data, not the current
+deployment manifest. Missing required data must not be treated as a new
+registration or default inputs.
+
+Before resuming processing, the restore procedure must ensure that pre-restore
+operations cannot continue or publish to the restored store, even if their
+commit outcome was unknown. Discard their candidates whether or not projection
+rows were retained. Start again from restored state; matching metadata does not
+establish that an in-flight replay used the restored feed.
+
+Store the payload as JSON (JSONB or validated JSON text); the caller receives
+the typed payload. The row's logical columns are `projection_id`,
+`schema_version`, `configuration_revision`, `write_version`, `feed_generation`,
+`checkpoint_position` and `payload`. Only `checkpoint_position` is nullable. A
+saved default is a real row, not an absent row.
+
+Each schema version names one interpretation of the payload, dependency set,
+decoder/upcaster set and fold. The configuration identity is an immutable
+revision key resolving to durable, recoverable inputs; a revision key without
+its inputs is insufficient. Store those inputs in immutable versioned
+configuration records or recorded events. A configuration change that affects
+replay requires a new revision, never editing the inputs behind an existing
+revision. If configuration changes over event time, record those changes as
+events rather than consulting current settings. On open or reopen, select the
+fold, dependency set and ordered decoder/upcasters for the registered kind and
+schema version, and construct them from the inputs resolved by the registered
+configuration revision. The caller must construct the supplied fold and decoder
+from those resolved inputs, including when reopening after restore or preparing
+a cutover. The framework checks definition identity, required inputs and state
+compatibility. Before replay, check the definition's identity and required
+inputs against the registry and reject missing inputs or incompatible state.
+Catch-up cannot mix interpretations. To change schema or configuration, rebuild
+from genesis using the proposed interpretation while the old registration and
+row remain public. The cutover transaction installs both the new active
+registration and replacement row, or neither. Rebuild validates old row metadata
+without decoding its old payload. Each active registration has a non-reusable
+token, distinct from configuration and write versions. Use a new token at
+cutover even when returning to a previous configuration. Retirement invalidates
+the token. Reject schema downgrades.
+
+##### Configuration cutover
+
+Use `rebuild_with` on the active instance's adapter to change its schema or
+configuration. It uses the same rebuild path as `rebuild`, but takes an explicit
+replacement definition and can return a different payload type. Plain `rebuild`
+uses the current definition and cannot change the registration. Opening a handle
+never performs a cutover. `rebuild_with` MUST reject a replacement with the same
+schema version and configuration revision without rotating the registration
+token or writing a row. Use `rebuild` for the same identity. A cutover requires
+a higher schema version, a different configuration revision, or both.
+
+1. Ensure the proposed configuration revision and its immutable inputs are
+   durable without changing the active binding. A schema-only change can reuse
+   the revision if its inputs are unchanged. Build the replacement fold and
+   ordered decoder/upcasters for the registered kind and proposed schema from
+   those inputs, just as for reopen. Use the normal dependency decoder for its
+   `deps!` list; the cutover has no separate decoder or event format.
+2. Call `adapter.rebuild_with(replacement).await` on the current handle. The
+   adapter verifies that the replacement belongs to the same projection kind and
+   that the version and configuration are compatible with a cutover. It checks
+   the handle's token against the active registration and reads the row fence
+   before folding. Readers still see the old registration and row until
+   publication commits both replacements.
+3. On success the caller receives the new typed state. Reopen the same instance
+   with the replacement definition for subsequent operations; old handles fail
+   with a stale-registration error. On a confirmed failure, this call publishes
+   neither change. On an unknown outcome, call `inspect_instance` on the store
+   using the same routing key. Use the returned registration's kind, schema and
+   configuration to select the caller-supplied typed definition for reopen.
+   Start a new operation if needed; never reuse the candidate.
+
+#### Caller and storage contracts
+
+```rust,ignore
+pub struct ProjectionDefinition<Model: Projection> {
+    /// Stable kind that must match the instance's registered kind.
+    pub kind: ProjectionKind,
+    /// Schema interpretation supplied by this fold and decoder.
+    pub schema_version: ProjectionSchemaVersion,
+    /// Revision identifying the durable inputs used to construct the fold and decoder.
+    pub configuration: ProjectionConfigRevision,
+    /// Deterministic fold for this definition.
+    pub model: Model,
+    /// Framework dependency decoder configured for this model's declared events.
+    pub decoder: DependencyDecoder<Model::Dependencies>,
+}
+
+/// Store-scoped recovery read; does not require a typed projection handle.
+pub trait ProjectionRegistryReader {
+    /// Registration, storage or persisted-state read failures.
+    type Error: std::error::Error + Send + Sync;
+
+    async fn inspect_instance(
+        &self,
+        key: &ProjectionRoutingKey,
+    ) -> Result<PublishedProjection, Self::Error>;
+}
+
+pub struct PublishedProjection {
+    /// Active binding, including ID, kind, table, schema and configuration.
+    pub registration: ActiveProjectionRegistration,
+    /// Published row with a JSON payload, or None if not yet published.
+    pub state: Option<ProjectionState<serde_json::Value>>,
+}
+
+pub trait ProjectionAdapter<Model: Projection> {
+    type Error: std::error::Error + Send + Sync;
+
+    async fn load(&self) -> Result<Option<ProjectionState<Model::Payload>>, Self::Error>;
+    async fn catch_up(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
+    async fn rebuild(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
+
+    /// Rebuild from genesis and atomically publish the replacement registration and row.
+    async fn rebuild_with<Replacement: Projection>(
+        &self,
+        replacement: ProjectionDefinition<Replacement>,
+    ) -> Result<ProjectionState<Replacement::Payload>, Self::Error>;
+}
+
+pub struct ProjectionState<Payload> {
+    /// Opaque identity of this registered row.
+    pub id: ProjectionId,
+    /// Version of the payload and its interpretation.
+    pub schema_version: ProjectionSchemaVersion,
+    /// Immutable revision of the deterministic configuration.
+    pub configuration: ProjectionConfigRevision,
+    /// Optimistic fence, incremented once per committed publication.
+    pub write_version: ProjectionWriteVersion,
+    /// Active feed generation, including when no entry has been consumed.
+    pub generation: FeedGeneration,
+    /// Last feed entry covered by this published state, including irrelevant entries.
+    /// None means genesis.
+    pub checkpoint: Option<CommittedPosition>,
+    /// Published read model at the checkpoint.
+    pub payload: Payload,
+}
+```
+
+The shared processor owns decoding, folding, page iteration and operation
+semantics. Storage reads a published row and atomically publishes a candidate
+using the handle's registration token from open and either `Absent` or the
+observed `ProjectionWriteVersion`. Read registration and row consistently; check
+both preconditions atomically with publication, including first insert and
+cutover. Insert under the primary key for `Absent`; update only while the fence
+matches otherwise. Check that generation is unchanged and the candidate
+checkpoint does not precede the published checkpoint. Compare positions within
+the generation at the storage boundary; `None` precedes every position. Never
+compare cursors by serialized bytes or infer coverage from their numeric gaps.
+Insert starts at write version 1. Updates increment once with checked
+arithmetic; exhaustion is an error without publication. Check registration
+before the row fence. A retired binding returns `RegistrationError::Retired`; an
+active binding with a different token returns `RegistrationError::Stale`,
+including at publication. Only a row fence miss under the same active token
+returns `Conflict`. Discard the candidate in all three cases. Reopen with the
+active definition after a stale error; retirement is terminal for that key and
+ID.
+
+Table maintenance must not make a previously observed token and row fence match
+a different row state. This applies to `Absent` and to write-version fences,
+including fences observed during maintenance. Changing the token alone is
+insufficient if a publisher observes it with the pre-reset row and that same
+fence can match again afterward.
+
+`load` returns `None` only for a valid active registration without a row. It
+reads published state, not the feed, and does not certify freshness. Catch-up
+and rebuild validate the feed independently.
+
+`inspect_instance` reads the active registry binding and its published row in
+one consistent storage read. It is available independently of any handle,
+including when the caller's old handle is stale. An unknown key returns
+`RegistrationError::Missing`; a retired key returns
+`RegistrationError::Retired`. For an active binding, `None` means no published
+row. Validate row identity, schema, configuration and cursor metadata against
+the binding and row generation; inconsistent metadata is an error. Decode the
+payload as JSON, not as either model's typed payload. This is a read-only
+observation, not proof of commit attribution or a fence for future writes.
+
+Return typed errors distinguishing registration and table validation, missing
+configuration, incompatible state, reader/history failure, envelope or
+dependency decoding, fold failure, payload encoding or decoding, numeric
+exhaustion, conflict and unknown commit outcome. Preserve source errors and
+identify the instance and, for event-specific failures, the position. Missing
+history never becomes an empty feed or no-op.
+
+#### Catch-up and rebuild
+
+Load the row first, then capture one `CommittedHead`. Reject a generation
+mismatch or a saved checkpoint beyond that boundary, including any non-null
+checkpoint against an empty head. Use `read_committed` and `load_committed` in
+order through the captured boundary; validate equal nonempty bounds using
+`read_committed`. Writes after capture are for a later operation. A successful
+`catch_up()` MUST cover the entire captured head. The page limit bounds each
+page and its publication transaction, not the total number of events per call.
+Previously committed pages can survive a later error, but partial progress MUST
+NOT be returned as success.
+
+For a startup barrier, capture the target `CommittedHead` before calling
+`catch_up()`. Proceed only if the call succeeds and the returned state's
+`generation` equals `target.generation()`. Within one intact generation, the
+call's later head cannot precede the target, so successful catch-up covers it
+without ordering opaque cursors. The same rule applies to an empty target. An
+error, cancellation, unknown outcome, or different generation does not satisfy
+the barrier.
+
+Catch-up starts at the saved checkpoint or `Default` at genesis. Publish each
+complete nonempty page atomically with its last position. A page containing only
+irrelevant events still advances the checkpoint and write version. On an empty
+feed with no row, publish `Default` at genesis with the captured generation. A
+compatible row already at the head is returned unchanged, without a version
+bump. Each page uses the fence for the exact state it extends: the initially
+loaded row (or `Absent`), then the state and write version from the preceding
+confirmed publication. An intervening write invalidates that fence even at the
+same checkpoint. Discard the candidate rather than refreshing its fence.
+Confirmed nonpublication leaves that page unpublished and earlier committed
+pages intact. An unknown outcome requires the durable reread described below.
+
+Rebuild folds privately from `Default` and genesis, using the same captured
+head, and publishes once. On an empty feed it publishes the default, subject to
+the same fence and non-regression checks. On confirmed failure, the rebuild
+publishes nothing. Keep the original fence across the entire rebuild: a newer
+row, even at the same checkpoint, invalidates the candidate. Do not refresh the
+fence on an old candidate. After a conflict, a new operation may reload and
+recapture a head; rebuild recomputes from genesis and catch-up resumes from the
+durable checkpoint. No blind retry of an already folded candidate.
+
+On failure or cancellation before publication commit, neither payload nor
+checkpoint changes for that publication unit. If commit acknowledgement is
+uncertain, report unknown, never confirmed success or rollback. Before retrying,
+reread durable registration and row, then start a new operation from that state.
+If a checkpoint already advanced, catch-up does not fold its events again. A
+matching row is evidence of published progress, not proof of which attempt wrote
+it. An absent or unchanged row does not prove rollback while the original
+transaction can still commit. Stop the uncertain operation. A new operation that
+sees the old fence must still contend on publication and discard its candidate
+if the original transaction wins. A dropped caller cannot receive a result; its
+next operation must perform the same durable reread. The
+[writer commit rules](#uncertain-writer-commits) govern event-writer uncertainty
+separately.
+
+#### Conformance obligations
+
+With a page limit smaller than the captured feed, verify one successful
+`catch_up()` covers the captured head. Inject a later page failure and verify
+that the call fails even though earlier pages remain durable. Verify startup
+barriers for empty and nonempty targets, including rejection after a generation
+change. Verify that a rejected same-identity cutover leaves both the active
+token and published row unchanged.
+
+Verify that only explicit registration creates a binding, that conflicting first
+proposals cannot replace the winning binding, and that reopening missing or
+retired keys never creates a row or binding. Race an equal-checkpoint rebuild
+between two catch-up publications: the next page must lose its old fence.
+
+Exercise a reread that sees old state before the original uncertain publication
+wins; the new candidate must lose its fence. Race cutover against old catch-up,
+first insert and equal-checkpoint rebuilds. Exercise `rebuild_with` from the old
+adapter with a replacement payload type; verify its return value and that
+reopening loads the replacement state while the old handle is stale. Verify
+failed cutover preserves the old pair, and a stale token fails after
+configuration A -> B -> A, including a new call made on the original A handle.
+After an uncertain cutover, inspect by routing key without a typed handle.
+Verify observation of the old pair after abort and the replacement pair after
+commit, never a mixed pair. Verify that retirement and token mismatch return
+registration errors, even when the row fence also misses, and that a row fence
+miss alone returns `Conflict`.
+
+Verify that reopen and cutover use the fold and ordered upcasters built from the
+identified durable inputs, not current settings. Restore without projection rows
+and verify stable IDs, preserved retirement reservations and replay from
+restored inputs. With projection rows retained, verify that a replay started
+before restore cannot publish even if generation, token and row fence still
+match. Exercise maintenance with outstanding `Absent` and write-version fences,
+including an observation during maintenance. No fence from before the row reset
+may authorize publication against the reset row.
+
+- Cover typed decode, version/upcast failure, declared versus irrelevant types,
+  and synchronous fold behavior; cover ordering, publication units and restart
+  with a deterministic reader/storage harness.
+- Cover real PostgreSQL first-insert races, empty and irrelevant-only input,
+  bounded resume, atomic page writes, conflicts, and pre-commit cancellation.
+  Exercise both possible outcomes of a lost commit acknowledgement and verify
+  reread before retry.
+- Cover real PostgreSQL rebuild with a captured head, decode/fold or history
+  failure without publication, configuration changes, and a rebuild racing live
+  catch-up or another rebuild. A stale candidate cannot replace a newer row at
+  either an equal or greater checkpoint.
+- Cover equivalent persistence and recovery cases against SQLite. Both adapters
+  must test missing configuration, invalid row encodings and restore-generation
+  mismatches. Legal cursor gaps are not failures; missing required references or
+  envelopes are.
 
 ## 0.5.0 direction
 
@@ -380,12 +1020,11 @@ header is a build artifact and MUST NOT be hand-maintained.
 The Rust 0.6 adapter split leaves the shipped SQLite C ABI unchanged. The
 requirements below apply to the follow-up, not to the Rust 0.6 release.
 
-In [#162](https://github.com/dataclique/event-sorcery/issues/162),
 `event-sorcery-ffi` MUST own the shared ABI contract, wire encoding, and handle
 lifecycle without depending on a concrete adapter or driver. It MUST invoke the
 erased engine facade. For every backend exposed through the C ABI, native Rust
 and C ABI writes MUST use the same repository writer. SQLite is the only adapter
-required for #162.
+required for this split.
 
 The code assembling the shipped SQLite binding MUST supply the adapter and own
 its database configuration and connection setup outside the common FFI crate.
@@ -394,10 +1033,9 @@ encoding, and behavior. Opening a store MUST use the shared codec and initialize
 the common handle with a SQLite-backed engine facade. The split MUST preserve
 the existing SQLite capabilities, bindings, and persisted formats.
 
-[#124](https://github.com/dataclique/event-sorcery/issues/124) separately tracks
-caller-facing PostgreSQL selection. That work MUST specify which operations
-PostgreSQL supports through the ABI and how callers learn that an operation is
-unsupported.
+Caller-facing PostgreSQL selection is separate from the adapter split. Its
+contract MUST specify which operations PostgreSQL supports through the ABI and
+how callers learn that an operation is unsupported.
 
 ### Handles and buffers
 
