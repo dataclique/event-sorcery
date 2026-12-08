@@ -66,11 +66,12 @@ SQLite callers can opt in with `sqlite_es::require_compaction_archive`, then use
 `publish_compaction_archive` to publish and read it back before deletion. The
 archive adapter owns its storage format and durability. The current manifest
 preserves text and integer JSON storage; SQLite `REAL` payloads or metadata are
-rejected rather than archived with rounded values. Use
-`compaction_archive_status` to inspect the durable outcome after interruption.
-`protect_compaction_replay` keeps a fresh aggregate type's history in SQLite
-when consumers still need it; archive files are not a replay source for this
-API.
+rejected rather than archived with rounded values. If a pending batch prepared
+by an earlier build contains such a value, abandon it before publishing; the
+current deletion check will not delete that row. Use `compaction_archive_status`
+to inspect the durable outcome after interruption. `protect_compaction_replay`
+keeps a fresh aggregate type's history in SQLite when consumers still need it;
+archive files are not a replay source for this API.
 
 ## Examples
 

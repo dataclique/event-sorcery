@@ -165,19 +165,27 @@ async fn select_archive_manifest(
     const PREFIX: &[u8] = br#"{"version":1,"events":["#;
     const SUFFIX: &[u8] = b"]}";
 
-    let mut rows = archive_candidates(
-        aggregate_type,
-        window,
-        max_events,
-        i64::try_from(max_bytes)?,
-    )
-    .fetch(connection);
+    let encoding: String = sqlx::query_scalar("PRAGMA encoding")
+        .fetch_one(&mut *connection)
+        .await?;
+    let max_bytes_sql = i64::try_from(max_bytes)?;
+    // UTF-16 can use twice as many bytes as UTF-8. Retain the exact manifest check.
+    let storage_byte_ceiling = if encoding == "UTF-8" {
+        max_bytes_sql
+    } else {
+        max_bytes_sql.saturating_mul(2)
+    };
+    let mut rows = archive_candidates(aggregate_type, window, max_events, storage_byte_ceiling)
+        .fetch(connection);
     let mut manifest = PREFIX.to_vec();
     while let Some((supported, envelope)) = rows.try_next().await? {
-        if !supported {
-            return Err(PrepareCompactionArchiveError::UnsupportedJsonStorage);
-        }
         let separator = usize::from(manifest.len() != PREFIX.len());
+        if !supported {
+            if separator == 0 {
+                return Err(PrepareCompactionArchiveError::UnsupportedJsonStorage);
+            }
+            break;
+        }
         let Some(envelope) = envelope else {
             if separator == 0 {
                 return Err(PrepareCompactionArchiveError::ByteLimit);
@@ -666,6 +674,90 @@ mod tests {
     use super::*;
     use crate::engine::Engine;
     use crate::testing::create_test_pool;
+
+    #[tokio::test]
+    async fn archive_budget_uses_utf8_manifest_bytes_on_utf16_storage() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA encoding = 'UTF-16le'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::MIGRATOR.run(&pool).await.unwrap();
+        let stream = StreamIdentity::new("utf16-archive", "one");
+        let event = SerializedEvent {
+            aggregate_type: stream.aggregate_type.clone(),
+            aggregate_id: stream.aggregate_id.clone(),
+            sequence: 1,
+            event_type: "Recorded".to_owned(),
+            event_version: "1".to_owned(),
+            payload: json!("a".repeat(3072)),
+            metadata: json!({}),
+        };
+        Engine::new(pool.clone())
+            .commit(
+                CommitRequest::new(stream.clone(), &[event])
+                    .with_snapshot(SnapshotUpdate::new(json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let encoding: String = sqlx::query_scalar("PRAGMA encoding")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(encoding, "UTF-16le");
+        let mut connection = pool.acquire().await.unwrap();
+        let bytes = select_archive_manifest(&mut connection, &stream.aggregate_type, None, 1, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bytes.len() < 4096);
+    }
+
+    #[tokio::test]
+    async fn archive_keeps_the_fitting_prefix_before_an_unsupported_row() {
+        let pool = create_test_pool().await.unwrap();
+        let stream = StreamIdentity::new("unsupported-tail", "one");
+        let events = [json!({}), json!(1.25)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| SerializedEvent {
+                aggregate_type: stream.aggregate_type.clone(),
+                aggregate_id: stream.aggregate_id.clone(),
+                sequence: index + 1,
+                event_type: "Recorded".to_owned(),
+                event_version: "1".to_owned(),
+                payload,
+                metadata: json!({}),
+            })
+            .collect::<Vec<_>>();
+        Engine::new(pool.clone())
+            .commit(
+                CommitRequest::new(stream.clone(), &events)
+                    .with_snapshot(SnapshotUpdate::new(json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let bytes = select_archive_manifest(&mut connection, &stream.aggregate_type, None, 2, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        let manifest: ArchiveManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            manifest
+                .events
+                .iter()
+                .map(|row| row.sequence)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+    }
 
     #[tokio::test]
     async fn archive_budget_stops_at_an_oversized_candidate_without_fetching_its_json() {
