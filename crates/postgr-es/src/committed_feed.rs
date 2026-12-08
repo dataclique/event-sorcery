@@ -405,16 +405,22 @@ pub(crate) enum FeedWriteMode {
     Marked(Option<String>),
 }
 
+pub(crate) async fn application_schema(
+    connection: &mut PgConnection,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT path.schema::text FROM pg_catalog.unnest(pg_catalog.current_schemas(false))
+             WITH ORDINALITY AS path(schema, position)
+         WHERE path.schema <> 'pg_catalog' ORDER BY path.position LIMIT 1",
+    )
+    .fetch_optional(connection)
+    .await
+}
+
 /// Select ordinary storage without letting a feed pool's search path redirect history.
 pub(crate) async fn storage_schema(connection: &mut PgConnection) -> Result<String, sqlx::Error> {
-    let schema: Option<String> = sqlx::query_scalar("SELECT pg_catalog.current_schema()::text")
-        .fetch_one(&mut *connection)
-        .await?;
-    if let Some(schema) = schema
-        .as_ref()
-        .filter(|schema| schema.as_str() != "pg_catalog")
-    {
-        return Ok(schema.clone());
+    if let Some(schema) = application_schema(connection).await? {
+        return Ok(schema);
     }
     let public_feed_objects: bool = sqlx::query_scalar(
         "SELECT pg_catalog.to_regclass('public.committed_feed_lifecycle') IS NOT NULL
@@ -436,7 +442,7 @@ pub(crate) async fn storage_schema(connection: &mut PgConnection) -> Result<Stri
 
 #[derive(Debug, thiserror::Error)]
 #[error("PostgreSQL search path has no usable storage schema")]
-struct MissingStorageSchema;
+pub(crate) struct MissingStorageSchema;
 
 impl FeedAppend {
     pub(crate) async fn lock_in(

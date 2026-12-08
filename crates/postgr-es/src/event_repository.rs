@@ -883,15 +883,20 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn non_feed_store_preserves_the_configured_schema(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
-        sqlx::query("CREATE SCHEMA tenant_fixture")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(
+            "CREATE SCHEMA tenant_fixture;
+             GRANT USAGE, CREATE ON SCHEMA tenant_fixture TO event_sorcery_feed_test;
+             REVOKE USAGE ON SCHEMA public FROM PUBLIC, event_sorcery_feed_test;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let options = pool
             .connect_options()
             .as_ref()
             .clone()
-            .options([("search_path", "tenant_fixture,public")]);
+            .username("event_sorcery_feed_test")
+            .options([("search_path", "pg_catalog,tenant_fixture,public")]);
         let tenant = sqlx::postgres::PgPoolOptions::new()
             .connect_with(options)
             .await
@@ -900,6 +905,10 @@ mod tests {
             pool: tenant.clone(),
         };
         backend.bootstrap_persistence().await.unwrap();
+        sqlx::query("GRANT SELECT ON ALL TABLES IN SCHEMA tenant_fixture TO PUBLIC")
+            .execute(&tenant)
+            .await
+            .unwrap();
         let tenant_versions: Vec<i64> = sqlx::query_scalar(
             "SELECT version FROM tenant_fixture._sqlx_migrations ORDER BY version",
         )
@@ -965,6 +974,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(version, 1);
+        let public_entries: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM public.committed_events")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(public_entries, 0);
         tenant.close().await;
     }
 
