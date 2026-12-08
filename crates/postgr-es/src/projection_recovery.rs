@@ -1,6 +1,7 @@
 //! PostgreSQL I/O for the shared materialized-view replay algorithm.
 
 use sqlx::{AssertSqlSafe, PgConnection};
+use std::future::{Future, ready};
 use std::num::NonZeroU64;
 
 use event_sorcery::{
@@ -16,6 +17,99 @@ pub(crate) struct PostgresMaterializedViewRecovery<'connection> {
     pub(crate) connection: &'connection mut PgConnection,
     /// Storage schema selected for the lifetime of the recovery transaction.
     pub(crate) schema: &'connection str,
+}
+
+pub(crate) struct StagedProjection<'connection> {
+    /// Read-only snapshot from which the replacement is folded.
+    pub(crate) source: PostgresMaterializedViewRecovery<'connection>,
+    /// Rebuilt rows to publish after checking the source boundary.
+    pub(crate) rows: Vec<StagedProjectionRow>,
+}
+
+pub(crate) struct StagedProjectionRow {
+    aggregate_id: String,
+    sequence: NonZeroU64,
+    payload: String,
+}
+
+impl StagedProjectionRow {
+    pub(crate) async fn publish(
+        self,
+        storage: &mut PostgresMaterializedViewRecovery<'_>,
+        table: Table,
+    ) -> Result<(), sqlx::Error> {
+        storage
+            .save(table, &self.aggregate_id, self.sequence, &self.payload)
+            .await
+    }
+}
+
+impl MaterializedViewRecoveryStorage for StagedProjection<'_> {
+    async fn snapshot_histories(
+        &mut self,
+        aggregate_type: &str,
+        aggregate_id: Option<&str>,
+    ) -> Result<Vec<SnapshotHistory>, sqlx::Error> {
+        self.source
+            .snapshot_histories(aggregate_type, aggregate_id)
+            .await
+    }
+
+    fn reset(
+        &mut self,
+        _table: Table,
+        _mode: &MaterializedViewRecoveryMode,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
+        ready(Ok(()))
+    }
+
+    async fn streams(
+        &mut self,
+        _table: Table,
+        aggregate_type: &str,
+        _mode: &MaterializedViewRecoveryMode,
+    ) -> Result<Vec<MaterializedViewReplayRow>, sqlx::Error> {
+        let events = storage_table(self.source.schema, "events");
+        sqlx::query_as::<_, (String, Option<i64>, Option<String>, i64, Option<i64>)>(
+            AssertSqlSafe(format!(
+                "SELECT aggregate_id, NULL::bigint, NULL::text, MAX(sequence), NULL::bigint
+                 FROM {events} WHERE aggregate_type = $1 GROUP BY aggregate_id ORDER BY aggregate_id"
+            )),
+        )
+        .bind(aggregate_type)
+        .fetch_all(&mut *self.source.connection)
+        .await?
+        .into_iter()
+        .map(MaterializedViewReplayRow::try_from)
+        .collect()
+    }
+
+    async fn events(
+        &mut self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        after: u64,
+        through: NonZeroU64,
+    ) -> Result<Vec<(i64, String)>, sqlx::Error> {
+        self.source
+            .events(aggregate_type, aggregate_id, after, through)
+            .await
+    }
+
+    fn save(
+        &mut self,
+        _table: Table,
+        aggregate_id: &str,
+        sequence: NonZeroU64,
+        payload: &str,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
+        self.rows.push(StagedProjectionRow {
+            aggregate_id: aggregate_id.to_owned(),
+            sequence,
+            payload: payload.to_owned(),
+        });
+        ready(Ok(()))
+    }
 }
 
 pub(crate) fn view_table(schema: &str, table: &str) -> String {

@@ -16,9 +16,11 @@ use event_sorcery::{
     validate_expected_version, validate_snapshot_history,
 };
 
-use crate::committed_feed::{FeedAppend, storage_schema};
+use crate::committed_feed::{FeedAppend, read_head, storage_schema};
 use crate::event_repository::{WriteContext, storage_table};
-use crate::projection_recovery::snapshot_histories;
+use crate::projection_recovery::{
+    PostgresMaterializedViewRecovery, StagedProjection, snapshot_histories, view_table,
+};
 use crate::{PostgresEventRepository, UnknownCommitOutcome};
 
 pub(crate) struct PostgresRecovery<Entity: EventSourced> {
@@ -45,12 +47,27 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
     pub(crate) async fn begin(
         pool: &PgPool,
     ) -> Result<(Self, SchemaReconciliation), ReconcileError> {
+        Self::begin_with_head(pool, None).await
+    }
+
+    async fn begin_with_head(
+        pool: &PgPool,
+        expected_head: Option<event_sorcery::CommittedHead>,
+    ) -> Result<(Self, SchemaReconciliation), ReconcileError> {
         use SchemaReconciliation::{Changed, Unchanged};
 
         let repository = PostgresEventRepository { pool: pool.clone() };
         let mut transaction = begin_recovery_transaction(pool).await?;
         let schema = Box::pin(storage_schema(&mut transaction)).await?;
-        if lock_and_reconcile::<Entity>(&mut transaction, &repository, &schema).await? == Unchanged
+        if expected_head.is_none()
+            && lock_and_reconcile::<Entity>(
+                &mut transaction,
+                &repository,
+                &schema,
+                RegistryLock::Wait,
+            )
+            .await?
+                == Unchanged
         {
             return Ok((
                 Self {
@@ -66,17 +83,19 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
 
         // A schema change needs both locks. Release the probe before taking the
         // feed fence so older startups taking the fence first cannot deadlock.
-        transaction.rollback().await?;
-        let mut transaction = begin_recovery_transaction(pool).await?;
-        let retry_schema = Box::pin(storage_schema(&mut transaction)).await?;
-        if schema != retry_schema {
-            return Err(
-                PersistenceError::UnknownError(Box::new(RecoverySchemaChanged {
-                    original: schema,
-                    retry: retry_schema,
-                }))
-                .into(),
-            );
+        if expected_head.is_none() {
+            transaction.rollback().await?;
+            transaction = begin_recovery_transaction(pool).await?;
+            let retry_schema = Box::pin(storage_schema(&mut transaction)).await?;
+            if schema != retry_schema {
+                return Err(
+                    PersistenceError::UnknownError(Box::new(RecoverySchemaChanged {
+                        original: schema,
+                        retry: retry_schema,
+                    }))
+                    .into(),
+                );
+            }
         }
         let feed = Box::pin(FeedAppend::lock_in(
             &mut transaction,
@@ -84,9 +103,27 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             WriteContext::Ordinary,
         ))
         .await?;
-        let reconciliation =
-            lock_and_reconcile::<Entity>(&mut transaction, &repository, &schema).await?;
+        if let Some(expected) = expected_head
+            && (schema != "public" || active_head(&mut transaction).await? != Some(expected))
+        {
+            return Err(staged_projection_changed());
+        }
+        let reconciliation = lock_and_reconcile::<Entity>(
+            &mut transaction,
+            &repository,
+            &schema,
+            if expected_head.is_some() {
+                RegistryLock::Try
+            } else {
+                RegistryLock::Wait
+            },
+        )
+        .await?;
 
+        if expected_head.is_some() && reconciliation == Unchanged {
+            transaction.rollback().await?;
+            return Err(staged_projection_changed());
+        }
         if reconciliation.clears_snapshots(Entity::COMPACTION_POLICY) {
             for history in
                 snapshot_histories(&mut transaction, &schema, Entity::AGGREGATE_TYPE, None).await?
@@ -125,6 +162,125 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         ))
     }
 
+    pub(crate) async fn start_materialized(pool: &PgPool) -> Result<(), ReconcileError>
+    where
+        Entity: EventSourced<Materialized = event_sorcery::Table>,
+    {
+        use event_sorcery::{
+            MaterializedViewRecoveryMode::{CatchUp, RebuildAll},
+            Table,
+        };
+        for _attempt in 0..3 {
+            let mut probe = begin_recovery_transaction(pool).await?;
+            let schema = Box::pin(storage_schema(&mut probe)).await?;
+            let repository = PostgresEventRepository { pool: pool.clone() };
+            let decision =
+                lock_and_reconcile::<Entity>(&mut probe, &repository, &schema, RegistryLock::Wait)
+                    .await?;
+            if decision == SchemaReconciliation::Unchanged {
+                let mut recovery = Self {
+                    transaction: probe,
+                    registration: Registration::Current,
+                    schema,
+                    repository,
+                    _entity: PhantomData,
+                };
+                recovery
+                    .recover_materialized_view(&CatchUp)
+                    .await
+                    .map_err(recovery_error)?;
+                return recovery.finish().await;
+            }
+            probe.rollback().await?;
+
+            let mut snapshot = pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await?;
+            let head = if schema == "public" {
+                active_head(&mut snapshot).await?
+            } else {
+                None
+            };
+            let Some(head) = head else {
+                snapshot.rollback().await?;
+                let (mut recovery, decision) = Box::pin(Self::begin(pool)).await?;
+                let mode = if decision == SchemaReconciliation::Changed {
+                    RebuildAll
+                } else {
+                    CatchUp
+                };
+                recovery
+                    .recover_materialized_view(&mode)
+                    .await
+                    .map_err(recovery_error)?;
+                return recovery.finish().await;
+            };
+            let mut staged = StagedProjection {
+                source: PostgresMaterializedViewRecovery {
+                    connection: &mut snapshot,
+                    schema: &schema,
+                },
+                rows: Vec::new(),
+            };
+            event_sorcery::recover_materialized_view::<Entity>(&mut staged, &RebuildAll)
+                .await
+                .map_err(recovery_error)?;
+            let rows = staged.rows;
+            snapshot.commit().await?;
+
+            let Table(table) = Entity::MATERIALIZED_VIEW;
+            let target = view_table(&schema, table);
+            let mut available = pool.begin().await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE"
+            )))
+            .execute(&mut *available)
+            .await?;
+            available.rollback().await?;
+
+            let (mut recovery, _) = match Box::pin(Self::begin_with_head(pool, Some(head))).await {
+                Ok(result) => result,
+                Err(ReconcileError::Persistence(PersistenceError::UnknownError(source)))
+                    if source.is::<StagedProjectionChanged>() =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match sqlx::query(AssertSqlSafe(format!(
+                "LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+            )))
+            .execute(&mut *recovery.transaction)
+            .await
+            {
+                Ok(_) => {}
+                Err(error)
+                    if error
+                        .as_database_error()
+                        .and_then(sqlx::error::DatabaseError::code)
+                        .as_deref()
+                        == Some("55P03") =>
+                {
+                    recovery.transaction.rollback().await?;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {target}")))
+                .execute(&mut *recovery.transaction)
+                .await?;
+            let mut storage = PostgresMaterializedViewRecovery {
+                connection: &mut recovery.transaction,
+                schema: &schema,
+            };
+            for row in rows {
+                row.publish(&mut storage, Entity::MATERIALIZED_VIEW).await?;
+            }
+            return recovery.finish().await;
+        }
+        Err(staged_projection_changed())
+    }
+
     pub(crate) async fn recover_materialized_view(
         &mut self,
         mode: &event_sorcery::MaterializedViewRecoveryMode,
@@ -157,6 +313,38 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("committed feed or projection changed during staged startup; retry reconciliation")]
+struct StagedProjectionChanged;
+
+fn staged_projection_changed() -> ReconcileError {
+    PersistenceError::UnknownError(Box::new(StagedProjectionChanged)).into()
+}
+
+fn recovery_error<Entity: EventSourced>(
+    error: event_sorcery::MaterializedViewError<Entity>,
+) -> ReconcileError {
+    match error {
+        event_sorcery::MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
+        event_sorcery::MaterializedViewError::Persistence(source) => {
+            ReconcileError::Persistence(source)
+        }
+        other => PersistenceError::UnknownError(Box::new(other)).into(),
+    }
+}
+
+async fn active_head(
+    connection: &mut sqlx::PgConnection,
+) -> Result<Option<event_sorcery::CommittedHead>, ReconcileError> {
+    use event_sorcery::CommittedReadError;
+    match read_head(connection).await {
+        Ok(head) => Ok(Some(head)),
+        Err(CommittedReadError::Inactive) => Ok(None),
+        Err(CommittedReadError::Storage(source)) => Err(source.into()),
+        Err(source) => Err(PersistenceError::UnknownError(Box::new(source)).into()),
+    }
+}
+
 async fn begin_recovery_transaction(
     pool: &PgPool,
 ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
@@ -167,17 +355,30 @@ async fn begin_recovery_transaction(
     Ok(transaction)
 }
 
+enum RegistryLock {
+    Wait,
+    Try,
+}
+
 async fn lock_and_reconcile<Entity: EventSourced>(
     transaction: &mut Transaction<'static, Postgres>,
     repository: &PostgresEventRepository,
     schema: &str,
+    lock: RegistryLock,
 ) -> Result<SchemaReconciliation, ReconcileError> {
     // All entity registrations append to one registry stream.
-    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+    let statement = match lock {
+        RegistryLock::Wait => "SELECT true FROM pg_advisory_xact_lock($1, $2)",
+        RegistryLock::Try => "SELECT pg_try_advisory_xact_lock($1, $2)",
+    };
+    let locked: bool = sqlx::query_scalar(statement)
         .bind(i32::from_be_bytes(*b"ESRC"))
         .bind(i32::from_be_bytes(*b"SCMA"))
-        .execute(&mut **transaction)
+        .fetch_one(&mut **transaction)
         .await?;
+    if !locked {
+        return Err(staged_projection_changed());
+    }
     let events = repository
         .repository_for(schema)
         .get_serialized_events_in(
@@ -349,6 +550,75 @@ mod tests {
         let id = "recovery-note".to_string();
         store.send(&id, "first".to_string()).await.unwrap();
         store.send(&id, "second".to_string()).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn staged_publication_restarts_if_the_registry_is_already_current(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        seed_snapshot(&pool).await;
+        let head = PostgresEventRepository { pool: pool.clone() }
+            .committed_head()
+            .await
+            .unwrap();
+        let result = Box::pin(PostgresRecovery::<Note<1>>::begin_with_head(
+            &pool,
+            Some(head),
+        ))
+        .await;
+        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) = result
+        else {
+            panic!("a staged publisher must not return a fenced catch-up transaction");
+        };
+        assert!(source.is::<StagedProjectionChanged>());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn staged_publication_does_not_wait_for_registry_under_the_feed_fence(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        let head = PostgresEventRepository { pool: pool.clone() }
+            .committed_head()
+            .await
+            .unwrap();
+        let mut registry = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(i32::from_be_bytes(*b"ESRC"))
+            .bind(i32::from_be_bytes(*b"SCMA"))
+            .execute(&mut *registry)
+            .await
+            .unwrap();
+        let result = timeout(
+            Duration::from_secs(2),
+            Box::pin(PostgresRecovery::<Note<1>>::begin_with_head(
+                &pool,
+                Some(head),
+            )),
+        )
+        .await;
+        registry.rollback().await.unwrap();
+        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) =
+            result.expect("staged publication must decline a busy registry immediately")
+        else {
+            panic!("expected retryable staged publication rejection");
+        };
+        assert!(source.is::<StagedProjectionChanged>());
     }
 
     #[sqlx::test(migrations = false)]

@@ -760,7 +760,7 @@ async fn validate_endpoints(
     Ok(())
 }
 
-async fn read_head<'connection>(
+pub(crate) async fn read_head<'connection>(
     executor: impl PgExecutor<'connection>,
 ) -> Result<CommittedHead, CommittedReadError<sqlx::Error>> {
     let (generation, anchor_generation, position, target_exists, extra_rows): (

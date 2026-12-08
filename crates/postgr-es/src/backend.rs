@@ -10,8 +10,7 @@ use sqlx::migrate::MigrateError;
 
 use event_sorcery::{
     ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, EventSourced,
-    LeaseRenewal, MaterializedStoreBackend, MaterializedView, MaterializedViewError,
-    MaterializedViewRecoveryMode, Nil, ReconcileError, SchemaReconciliation, Table,
+    LeaseRenewal, MaterializedStoreBackend, MaterializedView, Nil, ReconcileError, Table,
     UnmaterializedStoreBackend, guard_snapshot,
 };
 
@@ -171,8 +170,6 @@ impl MaterializedStoreBackend for PostgresBackend {
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
-        use SchemaReconciliation::{Changed, Unchanged};
-
         match Entity::COMPACTION_POLICY {
             CompactionPolicy::Retain => {}
             CompactionPolicy::CompactAfterSnapshot | CompactionPolicy::RetainLast { .. } => {
@@ -182,22 +179,7 @@ impl MaterializedStoreBackend for PostgresBackend {
             }
         }
 
-        let (mut recovery, decision) = PostgresRecovery::<Entity>::begin(&self.pool).await?;
-        let mode = match decision {
-            Changed => MaterializedViewRecoveryMode::RebuildAll,
-            Unchanged => MaterializedViewRecoveryMode::CatchUp,
-        };
-        recovery
-            .recover_materialized_view(&mode)
-            .await
-            .map_err(|error| match error {
-                MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
-                MaterializedViewError::Persistence(source) => ReconcileError::Persistence(source),
-                other => {
-                    ReconcileError::Persistence(PersistenceError::UnknownError(Box::new(other)))
-                }
-            })?;
-        recovery.finish().await?;
+        Box::pin(PostgresRecovery::<Entity>::start_materialized(&self.pool)).await?;
         Ok(MaterializedView::with_backend(self.pool.clone()))
     }
 }
@@ -289,8 +271,8 @@ pub(crate) mod tests {
     use sqlx::postgres::{PgArgumentBuffer, PgConnectOptions, PgPoolOptions, PgTypeInfo};
     use sqlx::{ConnectOptions, Encode, PgPool, Postgres, Type};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
     use tokio::sync::Notify;
     use tokio::time::timeout;
@@ -409,6 +391,13 @@ pub(crate) mod tests {
         history: Vec<String>,
     }
 
+    struct ReplayGate {
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    static REPLAY_GATE: Mutex<Option<ReplayGate>> = Mutex::new(None);
+
     #[async_trait]
     impl<const VERSION: u64, const COMPACT: bool> EventSourced for ProjectedNote<VERSION, COMPACT> {
         type Id = String;
@@ -430,6 +419,13 @@ pub(crate) mod tests {
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let NoteEvent::Written { text } = event;
+            if VERSION == 2 && text == "paused-rebuild-first" {
+                let gate = REPLAY_GATE.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(()).unwrap();
+                    gate.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            }
             Some(Self {
                 text: text.clone(),
                 history: vec![text.clone()],
@@ -1195,6 +1191,61 @@ pub(crate) mod tests {
                 .expect("projection startup must not stall unrelated settlement")
                 .unwrap(),
             event_sorcery::JobSettlementResult::Applied
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn changed_projection_replay_allows_append_and_restages_from_the_new_head(pool: PgPool) {
+        let control = projected_pool(pool.clone()).await;
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut activation = control.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        let backend = PostgresBackend { pool: pool.clone() };
+        let (store, _) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend.clone())
+            .build()
+            .await
+            .unwrap();
+        let id = "paused-rebuild".to_owned();
+        store
+            .send(&id, "paused-rebuild-first".to_owned())
+            .await
+            .unwrap();
+        let (entered, wait_for_replay) = tokio::sync::oneshot::channel();
+        let (resume, wait_for_append) = mpsc::channel();
+        *REPLAY_GATE.lock().unwrap() = Some(ReplayGate {
+            entered,
+            resume: wait_for_append,
+        });
+        let startup = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(backend.reconcile_materialized::<ProjectedNote<2>>())
+        });
+        timeout(Duration::from_secs(10), wait_for_replay)
+            .await
+            .unwrap()
+            .unwrap();
+        let append = timeout(Duration::from_secs(5), store.send(&id, "second".to_owned())).await;
+        resume.send(()).unwrap();
+        let rebuilt = timeout(Duration::from_secs(10), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        append
+            .expect("an append must commit while the replacement is folding")
+            .unwrap();
+        assert_eq!(
+            rebuilt.load(&id).await.unwrap().unwrap().history,
+            ["paused-rebuild-first", "second"]
         );
     }
 
