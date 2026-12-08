@@ -118,21 +118,23 @@ pub async fn prepare_compaction_archive(
     Ok(Some(CompactionArchiveBatch { id, manifest }))
 }
 
-async fn select_archive_manifest(
-    connection: &mut sqlx::SqliteConnection,
+fn archive_candidates(
     aggregate_type: &str,
     window: Option<i64>,
     max_events: i64,
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>, PrepareCompactionArchiveError> {
-    const PREFIX: &[u8] = br#"{"version":1,"events":["#;
-    const SUFFIX: &[u8] = b"]}";
-
-    let mut rows = sqlx::query_as::<_, (bool, Option<String>)>(
+    max_bytes: i64,
+) -> sqlx::query::QueryAs<'_, sqlx::Sqlite, (bool, Option<String>), sqlx::sqlite::SqliteArguments> {
+    sqlx::query_as::<_, (bool, Option<String>)>(
         "SELECT typeof(event.payload) IN ('text', 'integer')
                 AND typeof(event.metadata) IN ('text', 'integer'),
                 CASE WHEN typeof(event.payload) IN ('text', 'integer')
                       AND typeof(event.metadata) IN ('text', 'integer')
+                      AND octet_length(event.payload) <= ?4
+                      AND octet_length(event.metadata) <= ?4
+                      AND octet_length(event.aggregate_type) <= ?4
+                      AND octet_length(event.aggregate_id) <= ?4
+                      AND octet_length(event.event_type) <= ?4
+                      AND octet_length(event.event_version) <= ?4
                 THEN json_object('aggregate_type', event.aggregate_type,
                             'aggregate_id', event.aggregate_id, 'sequence', event.sequence,
                             'event_type', event.event_type, 'event_version', event.event_version,
@@ -150,14 +152,38 @@ async fn select_archive_manifest(
     .bind(aggregate_type)
     .bind(window)
     .bind(max_events)
+    .bind(max_bytes)
+}
+
+async fn select_archive_manifest(
+    connection: &mut sqlx::SqliteConnection,
+    aggregate_type: &str,
+    window: Option<i64>,
+    max_events: i64,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, PrepareCompactionArchiveError> {
+    const PREFIX: &[u8] = br#"{"version":1,"events":["#;
+    const SUFFIX: &[u8] = b"]}";
+
+    let mut rows = archive_candidates(
+        aggregate_type,
+        window,
+        max_events,
+        i64::try_from(max_bytes)?,
+    )
     .fetch(connection);
     let mut manifest = PREFIX.to_vec();
     while let Some((supported, envelope)) = rows.try_next().await? {
         if !supported {
             return Err(PrepareCompactionArchiveError::UnsupportedJsonStorage);
         }
-        let envelope = envelope.ok_or(PrepareCompactionArchiveError::ByteLimit)?;
         let separator = usize::from(manifest.len() != PREFIX.len());
+        let Some(envelope) = envelope else {
+            if separator == 0 {
+                return Err(PrepareCompactionArchiveError::ByteLimit);
+            }
+            break;
+        };
         let size = manifest
             .len()
             .checked_add(separator)
@@ -628,4 +654,71 @@ async fn record_archive_requirement(
     .execute(executor)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use cqrs_es::persist::SerializedEvent;
+    use serde_json::json;
+
+    use event_sorcery::{CommitRequest, SnapshotUpdate, StreamIdentity};
+
+    use super::*;
+    use crate::engine::Engine;
+    use crate::testing::create_test_pool;
+
+    #[tokio::test]
+    async fn archive_budget_stops_at_an_oversized_candidate_without_fetching_its_json() {
+        let pool = create_test_pool().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        let stream = StreamIdentity::new("archive-budget", "one");
+        let events = [json!({}), json!("\\\"".repeat(8192)), json!({})]
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| SerializedEvent {
+                aggregate_type: stream.aggregate_type.clone(),
+                aggregate_id: stream.aggregate_id.clone(),
+                sequence: index + 1,
+                event_type: "Recorded".to_owned(),
+                event_version: "1".to_owned(),
+                payload,
+                metadata: json!({}),
+            })
+            .collect::<Vec<_>>();
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &events)
+                    .with_snapshot(SnapshotUpdate::new(json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let candidates = archive_candidates(&stream.aggregate_type, None, 3, 4096)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert!(matches!(
+            &candidates[..],
+            [(true, Some(_)), (true, None), (true, Some(_))]
+        ));
+        let mut connection = pool.acquire().await.unwrap();
+        assert!(matches!(
+            select_archive_manifest(&mut connection, &stream.aggregate_type, None, 3, 1).await,
+            Err(PrepareCompactionArchiveError::ByteLimit)
+        ));
+        let bytes = select_archive_manifest(&mut connection, &stream.aggregate_type, None, 3, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        let manifest: ArchiveManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            manifest
+                .events
+                .iter()
+                .map(|row| row.sequence)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+    }
 }
