@@ -49,7 +49,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
 
         let repository = PostgresEventRepository { pool: pool.clone() };
         let mut transaction = begin_recovery_transaction(pool).await?;
-        let schema = storage_schema(&mut transaction).await?;
+        let schema = Box::pin(storage_schema(&mut transaction)).await?;
         if lock_and_reconcile::<Entity>(&mut transaction, &repository, &schema).await? == Unchanged
         {
             return Ok((
@@ -68,7 +68,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         // feed fence so older startups taking the fence first cannot deadlock.
         transaction.rollback().await?;
         let mut transaction = begin_recovery_transaction(pool).await?;
-        let retry_schema = storage_schema(&mut transaction).await?;
+        let retry_schema = Box::pin(storage_schema(&mut transaction)).await?;
         if schema != retry_schema {
             return Err(
                 PersistenceError::UnknownError(Box::new(RecoverySchemaChanged {
@@ -78,7 +78,12 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                 .into(),
             );
         }
-        let feed = FeedAppend::lock_in(&mut transaction, &schema, WriteContext::Ordinary).await?;
+        let feed = Box::pin(FeedAppend::lock_in(
+            &mut transaction,
+            &schema,
+            WriteContext::Ordinary,
+        ))
+        .await?;
         let reconciliation =
             lock_and_reconcile::<Entity>(&mut transaction, &repository, &schema).await?;
 

@@ -241,6 +241,9 @@ pub(crate) async fn verify_runtime_feed(pool: &sqlx::PgPool) -> Result<(), OpenF
     let mut transaction = repository.read_snapshot().await?;
     validate_runtime_feed_access(&mut transaction).await?;
     verify_active_feed(&mut transaction).await?;
+    if storage_schema(&mut transaction).await? != "public" {
+        return Err(OpenFeedError::IncompatibleWriter);
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -404,18 +407,23 @@ pub(crate) enum FeedWriteMode {
 
 /// Select ordinary storage without letting a feed pool's search path redirect history.
 pub(crate) async fn storage_schema(connection: &mut PgConnection) -> Result<String, sqlx::Error> {
-    let (schema, public_feed_objects): (Option<String>, bool) = sqlx::query_as(
-        "SELECT pg_catalog.current_schema()::text,
-                pg_catalog.to_regclass('public.committed_feed_lifecycle') IS NOT NULL
-                OR pg_catalog.to_regclass('public.committed_feed_anchor') IS NOT NULL
-                OR pg_catalog.to_regclass('public.committed_events') IS NOT NULL
-                OR pg_catalog.to_regprocedure('public.has_committed_feed_metadata()') IS NOT NULL",
+    let schema: Option<String> = sqlx::query_scalar("SELECT pg_catalog.current_schema()::text")
+        .fetch_one(&mut *connection)
+        .await?;
+    if let Some(schema) = schema
+        .as_ref()
+        .filter(|schema| schema.as_str() != "pg_catalog")
+    {
+        return Ok(schema.clone());
+    }
+    let public_feed_objects: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.to_regclass('public.committed_feed_lifecycle') IS NOT NULL
+             OR pg_catalog.to_regclass('public.committed_feed_anchor') IS NOT NULL
+             OR pg_catalog.to_regclass('public.committed_events') IS NOT NULL
+             OR pg_catalog.to_regprocedure('public.has_committed_feed_metadata()') IS NOT NULL",
     )
     .fetch_one(&mut *connection)
     .await?;
-    if schema.as_deref() == Some("public") {
-        return Ok("public".to_owned());
-    }
     if public_feed_objects
         && sqlx::query_scalar::<_, bool>("SELECT public.has_committed_feed_metadata()")
             .fetch_one(connection)
@@ -423,7 +431,7 @@ pub(crate) async fn storage_schema(connection: &mut PgConnection) -> Result<Stri
     {
         return Ok("public".to_owned());
     }
-    schema.ok_or_else(|| sqlx::Error::Configuration(Box::new(MissingStorageSchema)))
+    Err(sqlx::Error::Configuration(Box::new(MissingStorageSchema)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -884,6 +892,18 @@ mod tests {
         ));
 
         let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
+        sqlx::raw_sql("CREATE SCHEMA other_storage; GRANT USAGE ON SCHEMA other_storage TO event_sorcery_feed_test")
+            .execute(&owner).await.unwrap();
+        let alternate = PgPoolOptions::new()
+            .connect_with(options.clone().options([("search_path", "other_storage")]))
+            .await
+            .unwrap();
+        let rejected = PostgresBackend::open_committed_feed(alternate.clone()).await;
+        assert!(matches!(
+            rejected,
+            Err(crate::OpenFeedError::IncompatibleWriter)
+        ));
+        alternate.close().await;
         let mut missing_probe = owner.begin().await.unwrap();
         sqlx::query("SET LOCAL search_path = pg_catalog")
             .execute(&mut *missing_probe)

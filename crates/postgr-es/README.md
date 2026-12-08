@@ -255,8 +255,9 @@ match backend.bootstrap_persistence().await {
 Use one storage schema consistently across all connections in a pool. Ordinary
 non-feed stores can use a nonpublic schema: `bootstrap_persistence` installs the
 original framework bootstrap migration there and keeps its migration ledger
-separate from `public`. Committed feeds always use `public`, regardless of the
-runtime pool's search path; provision them with `provision_committed_feed`.
+separate from `public`, even if the database also contains a public feed.
+Provision committed feeds with `provision_committed_feed`. A feed runtime uses
+`public` and must not select another usable application schema first.
 
 For public storage, apply the complete migration set from this crate's
 `migrations/` directory, as well as your application's migrations. If one application migrator includes both

@@ -46,7 +46,7 @@ impl PersistedEventRepository for PostgresEventRepository {
         &self,
         aggregate_id: &str,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        self.read_repository()
+        Box::pin(self.read_repository())
             .await?
             .get_events::<A>(aggregate_id)
             .await
@@ -57,7 +57,7 @@ impl PersistedEventRepository for PostgresEventRepository {
         aggregate_id: &str,
         last_sequence: usize,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        self.read_repository()
+        Box::pin(self.read_repository())
             .await?
             .get_last_events::<A>(aggregate_id, last_sequence)
             .await
@@ -67,7 +67,7 @@ impl PersistedEventRepository for PostgresEventRepository {
         &self,
         aggregate_id: &str,
     ) -> Result<Option<SerializedSnapshot>, PersistenceError> {
-        self.read_repository()
+        Box::pin(self.read_repository())
             .await?
             .get_snapshot::<A>(aggregate_id)
             .await
@@ -100,14 +100,14 @@ impl PersistedEventRepository for PostgresEventRepository {
         &self,
         aggregate_id: &str,
     ) -> Result<ReplayStream, PersistenceError> {
-        match self.read_repository().await {
+        match Box::pin(self.read_repository()).await {
             Ok(repository) => repository.stream_events::<A>(aggregate_id).await,
             Err(error) => Ok(replay_read_error(error).await),
         }
     }
 
     async fn stream_all_events<A: Aggregate>(&self) -> Result<ReplayStream, PersistenceError> {
-        match self.read_repository().await {
+        match Box::pin(self.read_repository()).await {
             Ok(repository) => repository.stream_all_events::<A>().await,
             Err(error) => Ok(replay_read_error(error).await),
         }
@@ -130,7 +130,9 @@ impl PostgresEventRepository {
         &self,
     ) -> Result<postgres_es::PostgresEventRepository, PersistenceError> {
         let mut connection = self.pool.acquire().await.map_err(write_error)?;
-        let schema = storage_schema(&mut connection).await.map_err(write_error)?;
+        let schema = Box::pin(storage_schema(&mut connection))
+            .await
+            .map_err(write_error)?;
         Ok(self.repository_for(&schema))
     }
 
@@ -154,7 +156,7 @@ impl PostgresEventRepository {
     {
         let mut transaction = self.pool.begin().await?;
         // Match settlement and recovery: feed fence, then queue table, then queue row.
-        let schema = storage_schema(&mut transaction).await?;
+        let schema = Box::pin(storage_schema(&mut transaction)).await?;
         let mut feed =
             FeedAppend::lock_in(&mut transaction, &schema, WriteContext::Ordinary).await?;
         let queue = storage_table(&schema, "job_queue_projection");
@@ -246,7 +248,7 @@ impl PostgresEventRepository {
         new_lease_until_ms: i64,
     ) -> Result<LeaseRenewal, sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
-        let schema = storage_schema(&mut connection).await?;
+        let schema = Box::pin(storage_schema(&mut connection)).await?;
         let queue = storage_table(&schema, "job_queue_projection");
         let events = storage_table(&schema, "events");
         let updated = sqlx::query(AssertSqlSafe(format!(
@@ -287,7 +289,7 @@ impl PostgresEventRepository {
         payload: String,
     ) -> Result<(), PersistenceError> {
         let mut transaction = self.pool.begin().await.map_err(write_error)?;
-        let schema = storage_schema(&mut transaction)
+        let schema = Box::pin(storage_schema(&mut transaction))
             .await
             .map_err(write_error)?;
         let mut feed =
@@ -332,7 +334,7 @@ impl PostgresEventRepository {
             WriteContext::Ordinary
         };
         let (mut transaction, schema, mut feed) =
-            begin_serializable_write(&self.pool, write_context).await?;
+            Box::pin(begin_serializable_write(&self.pool, write_context)).await?;
         let events_table = storage_table(&schema, "events");
         let snapshots = storage_table(&schema, "snapshots");
         let locked_settlement = if let Some(settlement) = settlement {
@@ -460,7 +462,7 @@ async fn begin_serializable_write(
 
         // Only the initial fence query is retried. No domain writes or COMMIT
         // have been attempted, and each retry takes a new transaction snapshot.
-        let schema = storage_schema(&mut transaction)
+        let schema = Box::pin(storage_schema(&mut transaction))
             .await
             .map_err(|error| context.persistence_error(error))?;
         match FeedAppend::lock_metadata_in(&mut transaction, &schema).await {
@@ -917,6 +919,15 @@ mod tests {
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>()
         );
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
         let store = StoreBuilder::<RecordedValues, PostgresBackend>::with_backend(backend)
             .build()
             .await
