@@ -1107,27 +1107,44 @@ mod tests {
             Err(crate::ActivateFeedError::IncompatibleWriter)
         ));
 
-        // An anchor without a lifecycle marker is damaged metadata, not a legacy store.
-        sqlx::query(
-            "INSERT INTO public.committed_feed_anchor (generation)
-             VALUES (pg_catalog.gen_random_uuid())",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let rejected = JobId::new();
-        let outcome = repository
-            .enqueue(JobSeed::new(rejected, "legacy-writer", json!({}), 0))
-            .await;
+        // Either kind of orphaned metadata must select the private writer path.
+        for (insert, cleanup) in [
+            (
+                "INSERT INTO public.committed_feed_anchor (generation)
+                 VALUES (pg_catalog.gen_random_uuid())",
+                "DELETE FROM public.committed_feed_anchor",
+            ),
+            (
+                "INSERT INTO public.committed_events
+                     (generation, position, aggregate_type, aggregate_id, sequence)
+                 SELECT pg_catalog.gen_random_uuid(), 1, aggregate_type, aggregate_id, sequence
+                 FROM public.events WHERE aggregate_type = 'job'",
+                "DELETE FROM public.committed_events",
+            ),
+        ] {
+            assert_eq!(
+                sqlx::query(insert)
+                    .execute(&pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+            let outcome = repository
+                .enqueue(JobSeed::new(JobId::new(), "legacy-writer", json!({}), 0))
+                .await;
+            let Err(cqrs_es::persist::PersistenceError::ConnectionError(error)) = outcome else {
+                panic!("the ordinary login must not bypass the private lock: {outcome:?}");
+            };
+            let driver = error.downcast_ref::<sqlx::Error>().unwrap();
+            assert_eq!(
+                driver.as_database_error().unwrap().code().as_deref(),
+                Some("42501"),
+                "metadata fixture: {insert}"
+            );
+            sqlx::query(cleanup).execute(&pool).await.unwrap();
+        }
         writer.close().await;
-        let Err(cqrs_es::persist::PersistenceError::ConnectionError(error)) = outcome else {
-            panic!("the ordinary login must not bypass the private lock: {outcome:?}");
-        };
-        let driver = error.downcast_ref::<sqlx::Error>().unwrap();
-        assert_eq!(
-            driver.as_database_error().unwrap().code().as_deref(),
-            Some("42501")
-        );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.events")
             .fetch_one(&pool)
             .await
@@ -1142,13 +1159,36 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let error = super::create_fresh_feed_database(&pool, &database)
-            .await
-            .unwrap_err();
+        let mut write = pool.begin().await.unwrap();
+        let mode = super::FeedAppend::lock_metadata(&mut write).await.unwrap();
+        assert!(matches!(mode, super::FeedWriteMode::Unmarked));
+        let result =
+            crate::provision_committed_feed(&pool, &database, "event_sorcery_feed_test").await;
+        let Err(crate::ProvisionFeedError::Storage(error)) = result else {
+            panic!("provisioning must reject the database after a negative probe: {result:?}");
+        };
         assert_eq!(
             error.as_database_error().unwrap().code().as_deref(),
             Some("42P04")
         );
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let seed = JobSeed::new(JobId::new(), "legacy-writer", json!({}), 0);
+        let event = seed.event().unwrap();
+        crate::event_repository::append_events(
+            &repository.official(),
+            &mut write,
+            None,
+            &event.aggregate_type,
+            std::slice::from_ref(&event),
+        )
+        .await
+        .unwrap();
+        write.commit().await.unwrap();
+        let event_count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(event_count, 1);
         let markers: i64 =
             sqlx::query_scalar("SELECT count(*) FROM public.committed_feed_lifecycle")
                 .fetch_one(&pool)
