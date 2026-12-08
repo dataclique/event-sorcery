@@ -638,6 +638,11 @@ async fn settlement_feed_fence_abort_preserves_the_database_error(pool: PgPool) 
     else {
         panic!("expected an active claim");
     };
+    // A marked store must use the protected lock, even before activation.
+    sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "CREATE OR REPLACE FUNCTION public.lock_committed_feed() RETURNS uuid
          LANGUAGE plpgsql AS $$

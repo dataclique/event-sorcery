@@ -396,6 +396,11 @@ pub(crate) struct FeedAppend {
     position: Option<i64>,
 }
 
+pub(crate) enum FeedWriteMode {
+    Unmarked,
+    Marked(Option<String>),
+}
+
 impl FeedAppend {
     pub(crate) async fn lock(
         connection: &mut PgConnection,
@@ -409,18 +414,28 @@ impl FeedAppend {
 
     pub(crate) async fn lock_metadata(
         connection: &mut PgConnection,
-    ) -> Result<Option<String>, sqlx::Error> {
+    ) -> Result<FeedWriteMode, sqlx::Error> {
+        let has_metadata: bool = sqlx::query_scalar("SELECT public.has_committed_feed_metadata()")
+            .fetch_one(&mut *connection)
+            .await?;
+        if !has_metadata {
+            return Ok(FeedWriteMode::Unmarked);
+        }
         // Lock lifecycle and anchor without granting the feed writer direct updates.
-        sqlx::query_scalar("SELECT public.lock_committed_feed()::text")
+        let generation = sqlx::query_scalar("SELECT public.lock_committed_feed()::text")
             .fetch_one(connection)
-            .await
+            .await?;
+        Ok(FeedWriteMode::Marked(generation))
     }
 
     pub(crate) async fn read_locked(
         connection: &mut PgConnection,
-        generation: Option<String>,
+        mode: FeedWriteMode,
         write_context: WriteContext,
     ) -> Result<Option<Self>, PersistenceError> {
+        let FeedWriteMode::Marked(generation) = mode else {
+            return Ok(None);
+        };
         let position = match read_head(connection).await {
             Ok(CommittedHead::Empty { .. }) => None,
             Ok(CommittedHead::At(anchor)) => {
@@ -1045,6 +1060,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(counts, (1, 1, 0));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn migrated_non_feed_store_accepts_existing_application_writer(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "GRANT USAGE ON SCHEMA public TO event_sorcery_feed_test;
+             GRANT SELECT, INSERT ON public.events TO event_sorcery_feed_test;
+             GRANT SELECT, INSERT, UPDATE ON public.job_queue_projection TO event_sorcery_feed_test;",
+        ).execute(&pool).await.unwrap();
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .username("event_sorcery_feed_test");
+        let writer = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let repository = PostgresEventRepository {
+            pool: writer.clone(),
+        };
+        let job = JobId::new();
+        let result = repository
+            .enqueue(JobSeed::new(job, "legacy-writer", json!({}), 0))
+            .await;
+        writer.close().await;
+        result.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM public.events WHERE aggregate_id = $1")
+                .bind(job.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        let references: i64 = sqlx::query_scalar("SELECT count(*) FROM public.committed_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(references, 0);
     }
 
     #[sqlx::test(migrations = false)]
