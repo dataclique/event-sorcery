@@ -1143,6 +1143,62 @@ pub(crate) mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn changed_projection_startup_does_not_block_unrelated_job_settlement(pool: PgPool) {
+        let control = projected_pool(pool.clone()).await;
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut activation = control.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        seed_projected(&control).await;
+        let backend = PostgresBackend { pool: pool.clone() };
+        let jobs = event_sorcery::JobRuntime::build(backend.clone())
+            .await
+            .unwrap();
+        let job = event_sorcery::JobId::new();
+        let seed = event_sorcery::JobSeed::new(job, "fixture", json!({}), 0);
+        crate::PostgresEventRepository { pool: pool.clone() }
+            .enqueue(seed)
+            .await
+            .unwrap();
+        let event_sorcery::JobClaimResult::Claimed(claim) =
+            jobs.claim_job(job, "fixture", 0, 1000, 3).await.unwrap()
+        else {
+            panic!("fixture job must be claimed");
+        };
+
+        let mut blocker = control.begin().await.unwrap();
+        sqlx::query("LOCK TABLE note_projection IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let startup =
+            tokio::spawn(async move { backend.reconcile_materialized::<ProjectedNote<2>>().await });
+        wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
+        let settlement = timeout(
+            Duration::from_secs(5),
+            Box::pin(jobs.acknowledge_job(claim.handle)),
+        )
+        .await;
+        blocker.rollback().await.unwrap();
+        timeout(Duration::from_secs(10), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settlement
+                .expect("projection startup must not stall unrelated settlement")
+                .unwrap(),
+            event_sorcery::JobSettlementResult::Applied
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn overlapping_duplicate_deliveries_apply_the_persisted_event_once(pool: PgPool) {
         let control = projected_pool(pool).await;
         let pool = PgPoolOptions::new()
