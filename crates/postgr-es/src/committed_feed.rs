@@ -406,10 +406,10 @@ impl FeedAppend {
         connection: &mut PgConnection,
         write_context: WriteContext,
     ) -> Result<Option<Self>, PersistenceError> {
-        let generation = Self::lock_metadata(connection)
+        let mode = Self::lock_metadata(connection)
             .await
             .map_err(|error| write_context.persistence_error(error))?;
-        Self::read_locked(connection, generation, write_context).await
+        Self::read_locked(connection, mode, write_context).await
     }
 
     pub(crate) async fn lock_metadata(
@@ -1087,7 +1087,6 @@ mod tests {
         let result = repository
             .enqueue(JobSeed::new(job, "legacy-writer", json!({}), 0))
             .await;
-        writer.close().await;
         result.unwrap();
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM public.events WHERE aggregate_id = $1")
@@ -1101,6 +1100,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(references, 0);
+        let activation = crate::activate_committed_feed(&pool, "event_sorcery_feed_test").await;
+        // The legacy role's direct grants are incompatible with activation.
+        assert!(matches!(
+            activation,
+            Err(crate::ActivateFeedError::IncompatibleWriter)
+        ));
+
+        // An anchor without a lifecycle marker is damaged metadata, not a legacy store.
+        sqlx::query(
+            "INSERT INTO public.committed_feed_anchor (generation)
+             VALUES (pg_catalog.gen_random_uuid())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let rejected = JobId::new();
+        let outcome = repository
+            .enqueue(JobSeed::new(rejected, "legacy-writer", json!({}), 0))
+            .await;
+        writer.close().await;
+        let Err(cqrs_es::persist::PersistenceError::ConnectionError(error)) = outcome else {
+            panic!("the ordinary login must not bypass the private lock: {outcome:?}");
+        };
+        let driver = error.downcast_ref::<sqlx::Error>().unwrap();
+        assert_eq!(
+            driver.as_database_error().unwrap().code().as_deref(),
+            Some("42501")
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[sqlx::test(migrations = false)]
