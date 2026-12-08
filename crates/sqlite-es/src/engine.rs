@@ -1041,6 +1041,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_rejects_real_json_before_deleting_its_source() {
+        let pool = create_test_pool().await.unwrap();
+        let engine = Engine::new(pool.clone());
+        let stream = StreamIdentity::new("real-archive", "one");
+        let mut event = serialized_event(&stream, 1);
+        let original = 1.000_000_000_000_000_2_f64;
+        event.payload = serde_json::json!(original);
+        engine
+            .commit(
+                CommitRequest::new(stream.clone(), &[event])
+                    .with_snapshot(SnapshotUpdate::new(serde_json::json!({}), 1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let stored: (String, f64) = sqlx::query_as("SELECT typeof(payload), payload FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored.0, "real");
+        assert_eq!(stored.1.to_bits(), original.to_bits());
+        crate::require_compaction_archive(&pool, &stream.aggregate_type)
+            .await
+            .unwrap();
+        let result = crate::prepare_compaction_archive(
+            &pool,
+            &stream.aggregate_type,
+            CompactionPolicy::CompactAfterSnapshot,
+            std::num::NonZeroUsize::MIN,
+            std::num::NonZeroUsize::new(4096).unwrap(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(crate::PrepareCompactionArchiveError::UnsupportedJsonStorage)
+        ));
+        let after: f64 = sqlx::query_scalar("SELECT payload FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(after.to_bits(), stored.1.to_bits());
+    }
+
+    #[tokio::test]
     async fn archive_selection_enforces_the_encoded_byte_limit() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool.clone());
@@ -1128,6 +1172,21 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let outcome = crate::publish_compaction_archive(
+            &pool,
+            &batch,
+            CompactionPolicy::CompactAfterSnapshot,
+            async |_| -> Result<Vec<u8>, std::convert::Infallible> {
+                panic!("a replay-protected batch must not reach external archive storage")
+            },
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(crate::PublishCompactionArchiveError::Apply(
+                crate::ApplyCompactionArchiveError::ReplayRequired
+            ))
+        ));
         assert!(matches!(
             crate::apply_compaction_archive(
                 &pool,

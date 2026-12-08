@@ -38,6 +38,9 @@ pub enum PrepareCompactionArchiveError {
     /// The next envelope or the existing pending batch exceeds the supplied byte limit.
     #[error("compaction archive exceeds the byte limit")]
     ByteLimit,
+    /// A payload or metadata value cannot be preserved by the archive format.
+    #[error("compaction archive cannot preserve this SQLite JSON storage class")]
+    UnsupportedJsonStorage,
     /// A limit or retention window cannot be represented in SQLite.
     #[error("compaction archive limit exceeds the SQLite integer range")]
     IntegerRange(#[from] std::num::TryFromIntError),
@@ -53,8 +56,8 @@ pub enum PrepareCompactionArchiveError {
 ///
 /// # Errors
 ///
-/// Fails if archival is not required, a batch cannot fit, a numeric bound
-/// exceeds SQLite's integer range, or SQLite cannot read or persist the batch.
+/// Fails if archival is not required, a batch cannot fit, a JSON value uses an
+/// unsupported storage class, or SQLite cannot read or persist the batch.
 pub async fn prepare_compaction_archive(
     pool: &SqlitePool,
     aggregate_type: &str,
@@ -125,12 +128,16 @@ async fn select_archive_manifest(
     const PREFIX: &[u8] = br#"{"version":1,"events":["#;
     const SUFFIX: &[u8] = b"]}";
 
-    let mut rows = sqlx::query_scalar::<_, String>(
-        "SELECT json_object('aggregate_type', event.aggregate_type,
+    let mut rows = sqlx::query_as::<_, (bool, Option<String>)>(
+        "SELECT typeof(event.payload) IN ('text', 'integer')
+                AND typeof(event.metadata) IN ('text', 'integer'),
+                CASE WHEN typeof(event.payload) IN ('text', 'integer')
+                      AND typeof(event.metadata) IN ('text', 'integer')
+                THEN json_object('aggregate_type', event.aggregate_type,
                             'aggregate_id', event.aggregate_id, 'sequence', event.sequence,
                             'event_type', event.event_type, 'event_version', event.event_version,
                             'payload', CAST(event.payload AS TEXT),
-                            'metadata', CAST(event.metadata AS TEXT))
+                            'metadata', CAST(event.metadata AS TEXT)) END
          FROM events event JOIN snapshots snapshot USING (aggregate_type, aggregate_id)
          WHERE event.aggregate_type = ?1 AND event.sequence <= snapshot.last_sequence
            AND (?2 IS NULL OR event.sequence <= (
@@ -145,7 +152,11 @@ async fn select_archive_manifest(
     .bind(max_events)
     .fetch(connection);
     let mut manifest = PREFIX.to_vec();
-    while let Some(envelope) = rows.try_next().await? {
+    while let Some((supported, envelope)) = rows.try_next().await? {
+        if !supported {
+            return Err(PrepareCompactionArchiveError::UnsupportedJsonStorage);
+        }
+        let envelope = envelope.ok_or(PrepareCompactionArchiveError::ByteLimit)?;
         let separator = usize::from(manifest.len() != PREFIX.len());
         let size = manifest
             .len()
@@ -354,15 +365,18 @@ async fn completed_archive_or_verify_pending(
     pool: &SqlitePool,
     batch: &CompactionArchiveBatch,
 ) -> Result<Option<u64>, ApplyCompactionArchiveError> {
-    let (matches, deleted, abandoned): (bool, Option<i64>, bool) = sqlx::query_as(
-        "SELECT manifest = ?2, deleted_count, abandoned
-         FROM compaction_archive_batches WHERE batch_id = ?1",
-    )
-    .bind(batch.id())
-    .bind(batch.manifest())
-    .fetch_optional(pool)
-    .await?
-    .ok_or(ApplyCompactionArchiveError::Missing)?;
+    let (matches, deleted, abandoned, replay_required): (bool, Option<i64>, bool, bool) =
+        sqlx::query_as(
+            "SELECT manifest = ?2, deleted_count, abandoned,
+                EXISTS (SELECT 1 FROM compaction_archive_replay_requirements AS replay
+                        WHERE replay.aggregate_type = batch.aggregate_type)
+         FROM compaction_archive_batches AS batch WHERE batch_id = ?1",
+        )
+        .bind(batch.id())
+        .bind(batch.manifest())
+        .fetch_optional(pool)
+        .await?
+        .ok_or(ApplyCompactionArchiveError::Missing)?;
     if abandoned {
         return Err(ApplyCompactionArchiveError::Abandoned);
     }
@@ -371,6 +385,9 @@ async fn completed_archive_or_verify_pending(
     }
     if !matches {
         return Err(ApplyCompactionArchiveError::ReadbackMismatch);
+    }
+    if replay_required {
+        return Err(ApplyCompactionArchiveError::ReplayRequired);
     }
     Ok(None)
 }
@@ -452,6 +469,8 @@ async fn delete_archived_selection(
             "DELETE FROM events AS event
              WHERE event.aggregate_type = ?1 AND event.aggregate_id = ?2 AND event.sequence = ?3
                AND event.event_type = ?4 AND event.event_version = ?5
+               AND typeof(event.payload) IN ('text', 'integer')
+               AND typeof(event.metadata) IN ('text', 'integer')
                AND CAST(event.payload AS TEXT) = ?6 AND CAST(event.metadata AS TEXT) = ?7
                AND event.sequence <= (SELECT snapshot.last_sequence FROM snapshots snapshot
                    WHERE snapshot.aggregate_type = ?1 AND snapshot.aggregate_id = ?2)
