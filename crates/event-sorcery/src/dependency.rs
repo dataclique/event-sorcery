@@ -674,6 +674,19 @@ mod tests {
             }
         }
 
+        let undeclared =
+            crate::DependencyDecoder::<TwoEntityList>::new(vec![crate::ScopedUpcaster {
+                aggregate_type: "Alphas",
+                upcaster: Box::new(RenameBorn),
+            }]);
+        assert!(matches!(
+            undeclared,
+            Err(
+                crate::DependencyDecodeError::UndeclaredUpcasterAggregateType {
+                    aggregate_type: "Alphas",
+                }
+            )
+        ));
         let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![
             crate::ScopedUpcaster {
                 aggregate_type: Alpha::AGGREGATE_TYPE,
