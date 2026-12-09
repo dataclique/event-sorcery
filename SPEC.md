@@ -466,6 +466,10 @@ Run these cases against each adapter’s real storage:
 
 #### Fold and decoding
 
+Expose the deterministic fold trait as `event_sorcery::Projection` after the
+aggregate-state type is renamed to `MaterializedView` as specified above. The
+old aggregate-state `Projection` name does not remain as a compatibility alias.
+
 ```rust,ignore
 pub trait Projection: Dependent {
     type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
