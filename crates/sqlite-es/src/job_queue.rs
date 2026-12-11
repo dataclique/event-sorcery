@@ -3,11 +3,29 @@
 use cqrs_es::persist::SerializedEvent;
 use sqlx::{SqliteConnection, SqlitePool};
 
+use event_sorcery::{JobSettlementFoldError, PreparedJobRenewal, plan_job_renewal};
 use event_sorcery_core::{
     ClaimDecision, ClaimOutcome, ClaimRead, JOB_AGGREGATE_TYPE, LeaseRenewal,
 };
 
 use crate::{SqliteAggregateError, insert_serialized_events_batch};
+
+const RENEWAL_FENCE: &str = "SELECT EXISTS (
+    SELECT 1 FROM events AS claim
+    CROSS JOIN (
+        SELECT sequence, event_type, payload FROM events
+        WHERE aggregate_type = 'job' AND aggregate_id = ?1
+        ORDER BY sequence DESC LIMIT 1
+    ) AS latest
+    WHERE claim.aggregate_type = 'job' AND claim.aggregate_id = ?1
+      AND claim.sequence = ?2 AND claim.event_type = 'JobClaimed'
+      AND latest.sequence = ?3
+      AND (latest.sequence = claim.sequence OR (
+          latest.event_type = 'JobLeaseRenewed'
+          AND json_extract(latest.payload, '$.LeaseRenewed.claim_id') =
+              json_extract(claim.payload, '$.Claimed.claim_id')
+      ))
+)";
 
 /// Reads the queue row under a write lock and applies the caller's claim decision.
 pub async fn claim_job<Decide, Won>(
@@ -31,33 +49,45 @@ where
     .await
 }
 
-/// Extends the lease in epoch milliseconds only if the claimed version still matches.
+/// Extends the lease in epoch milliseconds for the current claim, recording an event.
 pub async fn renew_job(
     pool: &SqlitePool,
     job_id: &str,
     claim_seq: i64,
     new_lease_until_ms: i64,
 ) -> Result<LeaseRenewal, SqliteJobError> {
-    let done = sqlx::query!(
-        r#"
-            UPDATE job_queue_projection
-            SET lease_until = ?1
-            WHERE view_id = ?2
-              AND version = ?3
-              AND status = 'claimed'
-            "#,
-        new_lease_until_ms,
-        job_id,
-        claim_seq,
-    )
-    .execute(pool)
-    .await?;
-
-    if done.rows_affected() == 0 {
-        Ok(LeaseRenewal::Lost)
-    } else {
-        Ok(LeaseRenewal::Held)
-    }
+    immediate_transaction(pool, job_id, async move |connection| {
+        let Some(checkpoint) = read_job_projection_for_claim(connection, job_id).await? else {
+            return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
+        };
+        let held: bool = sqlx::query_scalar(RENEWAL_FENCE)
+            .bind(job_id)
+            .bind(claim_seq)
+            .bind(checkpoint.version)
+            .fetch_one(&mut *connection)
+            .await?;
+        if !held {
+            return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
+        }
+        let Some(PreparedJobRenewal { event, payload }) =
+            plan_job_renewal(job_id, &checkpoint, new_lease_until_ms)?
+        else {
+            return Ok(TransactionOutcome::Rollback(LeaseRenewal::Held));
+        };
+        let Some(version) = append_job_event(connection, &event).await? else {
+            return Err(SqliteJobError::InvalidClaimEvent);
+        };
+        write_job_projection(
+            connection,
+            job_id,
+            version,
+            &payload,
+            Some(new_lease_until_ms),
+        )
+        .await?;
+        Ok(TransactionOutcome::Commit(LeaseRenewal::Held))
+    })
+    .await
 }
 
 /// Appends a standalone enqueue event and seeds its queue row atomically.
@@ -94,6 +124,12 @@ pub enum SqliteJobError {
     /// The claim decision did not target the next event of the locked job row.
     #[error("claim event must target the next sequence of the locked job stream")]
     InvalidClaimEvent,
+    /// The locked queue payload could not be folded into a renewal.
+    #[error(transparent)]
+    Renewal(#[from] JobSettlementFoldError),
+    /// A queue write did not persist the derived row.
+    #[error("job projection write must affect exactly one row")]
+    ProjectionCount,
     /// A direct SQL statement failed.
     #[error("job store SQL error")]
     Sql(#[from] sqlx::Error),
@@ -255,7 +291,7 @@ async fn write_job_projection(
     payload: &str,
     lease_until_ms: Option<i64>,
 ) -> Result<(), SqliteJobError> {
-    sqlx::query!(
+    let updated = sqlx::query!(
         r#"
         INSERT INTO job_queue_projection (
             view_id,
@@ -276,6 +312,9 @@ async fn write_job_projection(
     )
     .execute(connection)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(SqliteJobError::ProjectionCount);
+    }
     Ok(())
 }
 
@@ -283,16 +322,81 @@ async fn write_job_projection(
 mod tests {
     use std::future::pending;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Notify;
 
-    use event_sorcery::{JobId, JobSeed};
+    use event_sorcery::{JobClaimResult, JobId, JobLeaseResult, JobRuntime, JobSeed};
 
     use super::{
         ClaimDecision, SqliteJobError, TransactionOutcome, claim_job, enqueue_job,
         immediate_transaction,
     };
     use crate::testing::create_test_pool;
+
+    #[tokio::test]
+    async fn renewal_fence_work_does_not_grow_with_heartbeat_count() {
+        let pool = create_test_pool().await.unwrap();
+        let runtime = JobRuntime::build(crate::SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let job_id = JobId::new();
+        runtime
+            .enqueue_job_payload(job_id, "fixture".to_owned(), serde_json::json!({}), 1_000)
+            .await
+            .unwrap();
+        let JobClaimResult::Claimed(claim) = runtime
+            .claim_job(job_id, "worker", 1_000, 30_000, 10)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a live claim");
+        };
+        assert_eq!(
+            runtime.renew_job(&claim.handle, 40_000).await.unwrap(),
+            JobLeaseResult::Held
+        );
+        let baseline = fence_vm_steps(&pool, job_id, 3).await;
+        for deadline in 40_001..40_129 {
+            assert_eq!(
+                runtime.renew_job(&claim.handle, deadline).await.unwrap(),
+                JobLeaseResult::Held
+            );
+        }
+        let after = fence_vm_steps(&pool, job_id, 131).await;
+        assert!(
+            after <= baseline + 16,
+            "renewal fencing grew from {baseline} to {after} VM steps"
+        );
+    }
+
+    async fn fence_vm_steps(pool: &sqlx::SqlitePool, job_id: JobId, version: i64) -> usize {
+        let mut connection = pool.acquire().await.unwrap();
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&steps);
+        connection
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1, move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+        let held: bool = sqlx::query_scalar(super::RENEWAL_FENCE)
+            .bind(job_id.to_string())
+            .bind(2_i64)
+            .bind(version)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        connection
+            .lock_handle()
+            .await
+            .unwrap()
+            .remove_progress_handler();
+        assert!(held);
+        steps.load(Ordering::Relaxed)
+    }
 
     #[tokio::test]
     async fn enqueue_preserves_an_existing_queue_row_without_a_job_stream() {

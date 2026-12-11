@@ -141,7 +141,7 @@ pub enum JobClaimResult {
     Skipped,
 }
 
-/// Result of extending a claim's projection-only lease.
+/// Result of requesting a durable lease extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobLeaseResult {
     /// The existing claim still owns the job.
@@ -338,7 +338,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         })
     }
 
-    /// Extends the live projection lease held by `claim`.
+    /// Records a lease extension if `claim` is still current.
     pub async fn renew_job(
         &self,
         claim: &JobClaimHandle,
@@ -439,7 +439,13 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         command: JobCommand,
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
         let settled = settled_outcome(&command);
-        match classify_settlement(self.jobs.send(job_id, command).await) {
+        let deadline = Instant::now()
+            .checked_add(SETTLEMENT_TIMEOUT)
+            .ok_or_else(|| JobRuntimeError::Aggregate(Box::new(SettlementTimeoutOutOfRange)))?;
+        let verdict = settlement_attempt(&self.jobs, job_id, command, deadline)
+            .await
+            .map_err(|elapsed| JobRuntimeError::Aggregate(Box::new(elapsed)))?;
+        match verdict {
             SettlementVerdict::Applied => Ok(JobSettlementResult::Applied),
             SettlementVerdict::Fenced => {
                 report_fenced_settlement(*job_id, settled);
@@ -964,16 +970,6 @@ fn poll_predicate(kind: &str, now_ms: i64) -> Predicate {
                     value: Some(Value::Int(now_ms)),
                 },
             ],
-            // Claimed but the lease column is NULL (a rebuilt-but-unclaimed row).
-            vec![
-                kind_eq(),
-                status_eq("claimed"),
-                Term {
-                    column: "lease_until".to_string(),
-                    cmp: Cmp::IsNull,
-                    value: None,
-                },
-            ],
         ],
     }
 }
@@ -1183,10 +1179,8 @@ pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     message
 }
 
-/// Renews the lease as a projection-only `UPDATE` keyed on the fixed
-/// `claim_seq`, never advancing the event stream. Once the ack advances the row,
-/// the renewal matches zero rows and stops -- so a late tick can never resurrect
-/// a completed job.
+/// Records lease extensions for the same claim until it is cancelled, replaced,
+/// or settled. Renewal advances the stream but not the claim sequence.
 async fn renew_loop<Backend: EventBackend>(
     backend: Backend,
     config: JobWorkerConfig,
@@ -1228,15 +1222,17 @@ const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
-#[error("native job settlement timeout exceeds the monotonic clock range")]
+#[error("job settlement timeout exceeds the monotonic clock range")]
 struct SettlementTimeoutOutOfRange;
 
-/// Sends a fenced [`JobCommand`] and retries transient errors within the
-/// configured settlement budget. The ack is fenced two ways: the command's `claim_id`
-/// (a re-claimer changed the live claim, so `transition` returns
-/// [`JobError::Fenced`]) and, as a backstop, the events UNIQUE (a concurrent ack
-/// took the next sequence -> [`AggregateError::AggregateConflict`]). Either fence
-/// on a *successful* job is a double-execution alarm.
+#[derive(Debug, thiserror::Error)]
+#[error("job settlement deadline elapsed")]
+struct SettlementDeadlineElapsed;
+
+/// Sends a fenced [`JobCommand`] and retries within the configured settlement
+/// budget. The command's claim ID rejects a replacement claim. A concurrent
+/// renewal can advance the stream without changing ownership, so a version
+/// conflict re-evaluates the command.
 async fn ack<Backend: EventBackend>(
     jobs: &Store<JobState, Backend>,
     config: &JobWorkerConfig,
@@ -1252,7 +1248,7 @@ async fn ack<Backend: EventBackend>(
 
     retry_settlement(deadline, ctx.job_id, settled, || {
         let command = command.clone();
-        async move { classify_settlement(jobs.send(&ctx.job_id, command).await) }
+        settlement_attempt(jobs, &ctx.job_id, command, deadline)
     })
     .await
 }
@@ -1264,10 +1260,10 @@ async fn retry_settlement<Attempt>(
     mut send: impl FnMut() -> Attempt + Send,
 ) -> Result<(), BoxDynError>
 where
-    Attempt: Future<Output = SettlementVerdict> + Send,
+    Attempt: Future<Output = Result<SettlementVerdict, SettlementDeadlineElapsed>> + Send,
 {
     loop {
-        match timeout_at(deadline, send()).await? {
+        match send().await? {
             SettlementVerdict::Applied => return Ok(()),
             SettlementVerdict::Fenced => {
                 report_fenced_settlement(job_id, settled);
@@ -1317,15 +1313,44 @@ enum SettledOutcome {
     Unsuccessful,
 }
 
-fn classify_settlement(result: Result<(), SendError<JobState>>) -> SettlementVerdict {
-    match result {
-        Ok(()) => SettlementVerdict::Applied,
-        Err(
-            AggregateError::UserError(LifecycleError::Apply(JobError::Fenced))
-            | AggregateError::AggregateConflict,
-        ) => SettlementVerdict::Fenced,
-        Err(AggregateError::DatabaseConnectionError(error)) => SettlementVerdict::Transient(error),
-        Err(error) => SettlementVerdict::Rejected(error),
+async fn settlement_attempt<Backend: EventBackend>(
+    jobs: &Store<JobState, Backend>,
+    job_id: &JobId,
+    command: JobCommand,
+    deadline: Instant,
+) -> Result<SettlementVerdict, SettlementDeadlineElapsed> {
+    retry_settlement_conflicts(deadline, || jobs.send(job_id, command.clone())).await
+}
+
+async fn retry_settlement_conflicts<Attempt>(
+    deadline: Instant,
+    mut send: impl FnMut() -> Attempt + Send,
+) -> Result<SettlementVerdict, SettlementDeadlineElapsed>
+where
+    Attempt: Future<Output = Result<(), SendError<JobState>>> + Send,
+{
+    loop {
+        if Instant::now() >= deadline {
+            return Err(SettlementDeadlineElapsed);
+        }
+        match timeout_at(deadline, send())
+            .await
+            .map_err(|_| SettlementDeadlineElapsed)?
+        {
+            Ok(()) => return Ok(SettlementVerdict::Applied),
+            Err(AggregateError::UserError(LifecycleError::Apply(JobError::Fenced))) => {
+                return Ok(SettlementVerdict::Fenced);
+            }
+            Err(AggregateError::AggregateConflict) => {
+                timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
+                    .await
+                    .map_err(|_| SettlementDeadlineElapsed)?;
+            }
+            Err(AggregateError::DatabaseConnectionError(error)) => {
+                return Ok(SettlementVerdict::Transient(error));
+            }
+            Err(error) => return Ok(SettlementVerdict::Rejected(error)),
+        }
     }
 }
 
@@ -1491,11 +1516,11 @@ mod tests {
         let settlement =
             retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
                 attempts += 1;
-                ready(if attempts == 1 {
+                ready(Ok(if attempts == 1 {
                     SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
                 } else {
                     SettlementVerdict::Applied
-                })
+                }))
             });
         tokio::pin!(settlement);
         assert!(futures_util::poll!(&mut settlement).is_pending());
@@ -1515,15 +1540,36 @@ mod tests {
         let mut attempts = 0;
         retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
             attempts += 1;
-            ready(if attempts == 1 {
+            ready(Ok(if attempts == 1 {
                 SettlementVerdict::Transient(std::io::Error::other("first attempt").into())
             } else {
                 SettlementVerdict::Applied
-            })
+            }))
         })
         .await
         .unwrap();
         assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_conflict_does_not_retry_after_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        let settlement = retry_settlement_conflicts(deadline, || {
+            attempts += 1;
+            ready(if attempts == 1 {
+                Err(AggregateError::AggregateConflict)
+            } else {
+                Ok(())
+            })
+        });
+        tokio::pin!(settlement);
+        assert!(futures_util::poll!(&mut settlement).is_pending());
+        advance(Duration::from_millis(101)).await;
+        assert!(matches!(
+            futures_util::poll!(&mut settlement),
+            Poll::Ready(Err(SettlementDeadlineElapsed))
+        ));
     }
 
     #[test]

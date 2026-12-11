@@ -155,14 +155,14 @@ The `job` event stream is authoritative; `job_queue_projection` is derived
 state. The adapter's PostgreSQL conformance tests exercise the library-owned job
 fold through native projection recovery and indexed reads, without starting a
 worker. The tests use the same indexed `find` contract as other native
-projections: they locate a recovered job by `status`, `run_at` (Unix
-milliseconds), and whether `lease_until` is unset.
+projections: they locate a recovered claim by `status`, `run_at`, and the
+recorded `lease_until` deadline. Both time fields use Unix milliseconds.
 
-Recovery restores the lifecycle and the scheduled time of pending or claimed
-jobs. Catch-up leaves an existing lease column intact; recreating a missing row
-leaves that column unset. The deadline recorded in a claim event is audit data,
-not a lease that replay can restore. A failed or cancelled recovery does not
-publish a partial queue or advance the schema registry.
+When catch-up or rebuild replays a claimed job, it restores `lease_until` from
+`JobClaimed` and any subsequent `JobLeaseRenewed` events for that claim. This
+also restores the deadline when the queue row is missing. Jobs without an active
+claim have `lease_until` unset. A failed or cancelled recovery does not publish
+a partial queue or advance the schema registry.
 
 ### Job ownership
 
@@ -172,12 +172,18 @@ abandon the job. The claim event, queue version, and lease commit in one
 transaction. An abandoned job records a terminal event and clears the lease. The
 claim budget is separate from the job's failure-attempt counter.
 
-Renewal changes only the lease, in Unix milliseconds. It requires a claimed row
-whose version matches the claim event sequence and whose lease is set. A worker
-cannot restore a lease cleared by recovery. Once a reclaim or settlement
-advances the row, the old sequence cannot renew it. A lease past its deadline is
-eligible for reclaim; the deadline alone does not change the sequence that
-fences renewal.
+An extension appends `JobLeaseRenewed` and updates the queue in one transaction.
+The deadline is stored in Unix milliseconds. The original claim sequence stays
+fixed as renewals advance the stream and queue checkpoint. Reclaim and
+settlement end the previous claim's authority to renew. Replay restores the last
+recorded deadline; an expired claim can be reclaimed.
+
+Before upgrading from projection-only renewals, stop all workers that use the
+queue and let in-flight jobs finish or stop. Upgrade all workers together.
+Startup rebuilds the job queue from recorded history. Extensions that the old
+version never recorded are not restored; the initial claim deadline is the only
+recorded one for those claims. Do not run old and new workers against the same
+queue.
 
 ### Run a worker
 

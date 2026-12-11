@@ -33,9 +33,9 @@ for the _execution_ side:
 - **Serialized execution per kind** — `max_concurrency = 1` reproduces apalis
   `.concurrency(1)`; the `ConcurrencyLimit` layer gates the _claim_, so a job is
   claimed only when a slot is free.
-- **Crash / orphan recovery** — the claim/lease/`renew` with a projection-only
-  `lease_until` column re-claims a crashed worker's job once its lease expires.
-  This **replaces `requeue_orphaned`** and sidesteps the apalis
+- **Crash / orphan recovery** — the event-derived claim deadline and durable
+  renewal events re-claim a crashed worker's job once its lease expires. This
+  **replaces `requeue_orphaned`** and sidesteps the apalis
   deterministic-worker-name heartbeat bug — but note it recovers after the lease
   expires (~`lease_duration`), not instantly at startup (§4).
 - **Dead-letter with audit retention** — `JobState::Dead { reason }` rows are
@@ -187,7 +187,7 @@ it into your migration directory (see `examples/simple/migrations/`):
 
 - `…_init.sql` — the `events` + `snapshots` tables (the event-sourcing core).
 - `…_job_queue.sql` — the legacy durable-job projection schema (generated
-  `kind`/`status`/`run_at` columns + the projection-only `lease_until`).
+  `kind`/`status`/`run_at` columns + the indexed, event-derived `lease_until`).
 - `…_rename_job_queue_projection.sql` — rename that table to
   `job_queue_projection`, preserving its rows and leases. Keep the earlier
   migration unchanged and apply the complete migration chain.
@@ -195,3 +195,12 @@ it into your migration directory (see `examples/simple/migrations/`):
 `StoreBuilder::build()` and `JobRuntime::build()` wire over an already-migrated
 pool; neither migrates for you (so they compose with your own view migrations
 instead of conflicting). Apply all migrations at startup before building either.
+
+### Upgrading an existing event-sorcery queue
+
+On both SQLite and PostgreSQL, stop all workers sharing the queue before
+starting the new version. Let in-flight jobs finish or stop; do not run old and
+new workers against the same queue. Startup rebuilds the queue from events. It
+restores the recorded claim deadline, not any extension the old worker wrote
+only to the projection. A claim whose recorded deadline has already passed may
+be reclaimed as soon as the new workers start.
