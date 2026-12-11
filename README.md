@@ -69,6 +69,15 @@ Runnable end-to-end examples live in [`examples/simple`](examples/simple/) and
 manifest). Run both examples' formatting, linting, tests, and demos with
 `nix run .#check-examples`.
 
+The
+[deterministic projection example](crates/event-sorcery/tests/deterministic_projection.rs)
+folds events from two aggregates in the order supplied by the test, without a
+database. It does not read the committed feed or persist checkpoints. Durable
+replay must validate each reference and envelope in
+[committed feed order](docs/committed-event-reader.md) before filtering by
+dependency. Run the test with
+`cargo nextest run -p event-sorcery --test deterministic_projection`.
+
 ## Documentation
 
 - [`docs/domain.md`](docs/domain.md) — domain terminology and naming
