@@ -5,7 +5,7 @@ use cqrs_es::persist::{
     PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent, SerializedSnapshot,
 };
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 use std::future::{Future, ready};
 use std::marker::PhantomData;
 use tokio::sync::Mutex;
@@ -16,48 +16,117 @@ use event_sorcery::{
     validate_expected_version, validate_snapshot_history,
 };
 
-use crate::PostgresEventRepository;
-use crate::projection_recovery::snapshot_histories;
+use crate::committed_feed::{FeedAppend, read_head, storage_schema};
+use crate::event_repository::{WriteContext, storage_table};
+use crate::projection_recovery::{
+    PostgresMaterializedViewRecovery, StagedProjection, snapshot_histories, view_table,
+};
+use crate::{PostgresEventRepository, UnknownCommitOutcome};
 
 pub(crate) struct PostgresRecovery<Entity: EventSourced> {
     transaction: Transaction<'static, Postgres>,
+    registration: Registration,
+    schema: String,
     repository: PostgresEventRepository,
     _entity: PhantomData<fn() -> Entity>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("PostgreSQL recovery storage schema changed from {original} to {retry}")]
+struct RecoverySchemaChanged {
+    original: String,
+    retry: String,
+}
+
+enum Registration {
+    Current,
+    Record(Option<FeedAppend>),
 }
 
 impl<Entity: EventSourced> PostgresRecovery<Entity> {
     pub(crate) async fn begin(
         pool: &PgPool,
     ) -> Result<(Self, SchemaReconciliation), ReconcileError> {
-        let mut transaction = pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *transaction)
-            .await?;
-        // All entity registrations append to one registry stream. Transaction
-        // locks release on rollback, including cancellation, without pool leakage.
-        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-            .bind(i32::from_be_bytes(*b"ESRC"))
-            .bind(i32::from_be_bytes(*b"SCMA"))
-            .execute(&mut *transaction)
-            .await?;
-        let repository = PostgresEventRepository { pool: pool.clone() };
-        let events = repository
-            .official()
-            .get_serialized_events_in(
-                &mut transaction,
-                SchemaRegistry::AGGREGATE_TYPE,
-                SCHEMA_REGISTRY_ID,
-            )
-            .await?;
-        let payloads = events
-            .into_iter()
-            .map(|event| serde_json::to_string(&event.payload))
-            .collect::<Result<Vec<_>, _>>()?;
-        let reconciliation = reconcile_schema::<Entity>(payloads)?;
+        Self::begin_with_head(pool, None).await
+    }
 
+    async fn begin_with_head(
+        pool: &PgPool,
+        expected_head: Option<event_sorcery::CommittedHead>,
+    ) -> Result<(Self, SchemaReconciliation), ReconcileError> {
+        use SchemaReconciliation::{Changed, Unchanged};
+
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let mut transaction = begin_recovery_transaction(pool).await?;
+        let schema = Box::pin(storage_schema(&mut transaction)).await?;
+        if expected_head.is_none()
+            && lock_and_reconcile::<Entity>(
+                &mut transaction,
+                &repository,
+                &schema,
+                RegistryLock::Wait,
+            )
+            .await?
+                == Unchanged
+        {
+            return Ok((
+                Self {
+                    transaction,
+                    registration: Registration::Current,
+                    schema,
+                    repository,
+                    _entity: PhantomData,
+                },
+                Unchanged,
+            ));
+        }
+
+        // A schema change needs both locks. Release the probe before taking the
+        // feed fence so older startups taking the fence first cannot deadlock.
+        if expected_head.is_none() {
+            transaction.rollback().await?;
+            transaction = begin_recovery_transaction(pool).await?;
+            let retry_schema = Box::pin(storage_schema(&mut transaction)).await?;
+            if schema != retry_schema {
+                return Err(
+                    PersistenceError::UnknownError(Box::new(RecoverySchemaChanged {
+                        original: schema,
+                        retry: retry_schema,
+                    }))
+                    .into(),
+                );
+            }
+        }
+        let feed = Box::pin(FeedAppend::lock_in(
+            &mut transaction,
+            &schema,
+            WriteContext::Ordinary,
+        ))
+        .await?;
+        if let Some(expected) = expected_head
+            && (schema != "public" || active_head(&mut transaction).await? != Some(expected))
+        {
+            return Err(staged_projection_changed());
+        }
+        let reconciliation = lock_and_reconcile::<Entity>(
+            &mut transaction,
+            &repository,
+            &schema,
+            if expected_head.is_some() {
+                RegistryLock::Try
+            } else {
+                RegistryLock::Wait
+            },
+        )
+        .await?;
+
+        if expected_head.is_some() && reconciliation == Unchanged {
+            transaction.rollback().await?;
+            return Err(staged_projection_changed());
+        }
         if reconciliation.clears_snapshots(Entity::COMPACTION_POLICY) {
             for history in
-                snapshot_histories(&mut transaction, Entity::AGGREGATE_TYPE, None).await?
+                snapshot_histories(&mut transaction, &schema, Entity::AGGREGATE_TYPE, None).await?
             {
                 validate_snapshot_history(
                     StreamIdentity::new(Entity::AGGREGATE_TYPE, history.aggregate_id),
@@ -65,20 +134,151 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                     history.retained_events,
                 )?;
             }
-            sqlx::query("DELETE FROM snapshots WHERE aggregate_type = $1")
+            let clear = if feed.is_some() {
+                "SELECT public.clear_committed_snapshots($1)".to_owned()
+            } else {
+                let snapshots = storage_table(&schema, "snapshots");
+                format!("DELETE FROM {snapshots} WHERE aggregate_type = $1")
+            };
+            sqlx::query(AssertSqlSafe(clear))
                 .bind(Entity::AGGREGATE_TYPE)
                 .execute(&mut *transaction)
                 .await?;
         }
 
+        let registration = match reconciliation {
+            Changed => Registration::Record(feed),
+            Unchanged => Registration::Current,
+        };
         Ok((
             Self {
                 transaction,
+                registration,
+                schema,
                 repository,
                 _entity: PhantomData,
             },
             reconciliation,
         ))
+    }
+
+    pub(crate) async fn start_materialized(pool: &PgPool) -> Result<(), ReconcileError>
+    where
+        Entity: EventSourced<Materialized = event_sorcery::Table>,
+    {
+        use event_sorcery::{
+            MaterializedViewRecoveryMode::{CatchUp, RebuildAll},
+            Table,
+        };
+        for _attempt in 0..3 {
+            let mut probe = begin_recovery_transaction(pool).await?;
+            let schema = Box::pin(storage_schema(&mut probe)).await?;
+            let repository = PostgresEventRepository { pool: pool.clone() };
+            let decision =
+                lock_and_reconcile::<Entity>(&mut probe, &repository, &schema, RegistryLock::Wait)
+                    .await?;
+            if decision == SchemaReconciliation::Unchanged {
+                let mut recovery = Self {
+                    transaction: probe,
+                    registration: Registration::Current,
+                    schema,
+                    repository,
+                    _entity: PhantomData,
+                };
+                recovery
+                    .recover_materialized_view(&CatchUp)
+                    .await
+                    .map_err(recovery_error)?;
+                return recovery.finish().await;
+            }
+            probe.rollback().await?;
+
+            let mut snapshot = pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await?;
+            let head = if schema == "public" {
+                active_head(&mut snapshot).await?
+            } else {
+                None
+            };
+            let Some(head) = head else {
+                snapshot.rollback().await?;
+                let (mut recovery, decision) = Box::pin(Self::begin(pool)).await?;
+                let mode = if decision == SchemaReconciliation::Changed {
+                    RebuildAll
+                } else {
+                    CatchUp
+                };
+                recovery
+                    .recover_materialized_view(&mode)
+                    .await
+                    .map_err(recovery_error)?;
+                return recovery.finish().await;
+            };
+            let mut staged = StagedProjection {
+                source: PostgresMaterializedViewRecovery {
+                    connection: &mut snapshot,
+                    schema: &schema,
+                },
+                rows: Vec::new(),
+            };
+            event_sorcery::recover_materialized_view::<Entity>(&mut staged, &RebuildAll)
+                .await
+                .map_err(recovery_error)?;
+            let rows = staged.rows;
+            snapshot.commit().await?;
+
+            let Table(table) = Entity::MATERIALIZED_VIEW;
+            let target = view_table(&schema, table);
+            let mut available = pool.begin().await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE"
+            )))
+            .execute(&mut *available)
+            .await?;
+            available.rollback().await?;
+
+            let (mut recovery, _) = match Box::pin(Self::begin_with_head(pool, Some(head))).await {
+                Ok(result) => result,
+                Err(ReconcileError::Persistence(PersistenceError::UnknownError(source)))
+                    if source.is::<StagedProjectionChanged>() =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match sqlx::query(AssertSqlSafe(format!(
+                "LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+            )))
+            .execute(&mut *recovery.transaction)
+            .await
+            {
+                Ok(_) => {}
+                Err(error)
+                    if error
+                        .as_database_error()
+                        .and_then(sqlx::error::DatabaseError::code)
+                        .as_deref()
+                        == Some("55P03") =>
+                {
+                    recovery.transaction.rollback().await?;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {target}")))
+                .execute(&mut *recovery.transaction)
+                .await?;
+            let mut storage = PostgresMaterializedViewRecovery {
+                connection: &mut recovery.transaction,
+                schema: &schema,
+            };
+            for row in rows {
+                row.publish(&mut storage, Entity::MATERIALIZED_VIEW).await?;
+            }
+            return recovery.finish().await;
+        }
+        Err(staged_projection_changed())
     }
 
     pub(crate) async fn recover_materialized_view(
@@ -90,26 +290,117 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
     {
         let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
             connection: &mut self.transaction,
+            schema: &self.schema,
         };
         event_sorcery::recover_materialized_view::<Entity>(&mut storage, mode).await
     }
 
     pub(crate) async fn finish(mut self) -> Result<(), ReconcileError> {
-        {
+        if let Registration::Record(feed) = self.registration {
             let repository = RegistryRepository {
-                transaction: Mutex::new(&mut self.transaction),
+                transaction: Mutex::new((&mut self.transaction, feed)),
                 repository: &self.repository,
+                schema: &self.schema,
             };
             register_schema::<Entity, _>(repository).await?;
         }
-        self.transaction.commit().await?;
+        if let Err(error) = self.transaction.commit().await {
+            let rejection =
+                UnknownCommitOutcome::classify(error).map_err(PersistenceError::from)?;
+            return Err(ReconcileError::Sqlx(rejection));
+        }
         Ok(())
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("committed feed or projection changed during staged startup; retry reconciliation")]
+struct StagedProjectionChanged;
+
+fn staged_projection_changed() -> ReconcileError {
+    PersistenceError::UnknownError(Box::new(StagedProjectionChanged)).into()
+}
+
+fn recovery_error<Entity: EventSourced>(
+    error: event_sorcery::MaterializedViewError<Entity>,
+) -> ReconcileError {
+    match error {
+        event_sorcery::MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
+        event_sorcery::MaterializedViewError::Persistence(source) => {
+            ReconcileError::Persistence(source)
+        }
+        other => PersistenceError::UnknownError(Box::new(other)).into(),
+    }
+}
+
+async fn active_head(
+    connection: &mut sqlx::PgConnection,
+) -> Result<Option<event_sorcery::CommittedHead>, ReconcileError> {
+    use event_sorcery::CommittedReadError;
+    match read_head(connection).await {
+        Ok(head) => Ok(Some(head)),
+        Err(CommittedReadError::Inactive) => Ok(None),
+        Err(CommittedReadError::Storage(source)) => Err(source.into()),
+        Err(source) => Err(PersistenceError::UnknownError(Box::new(source)).into()),
+    }
+}
+
+async fn begin_recovery_transaction(
+    pool: &PgPool,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *transaction)
+        .await?;
+    Ok(transaction)
+}
+
+enum RegistryLock {
+    Wait,
+    Try,
+}
+
+async fn lock_and_reconcile<Entity: EventSourced>(
+    transaction: &mut Transaction<'static, Postgres>,
+    repository: &PostgresEventRepository,
+    schema: &str,
+    lock: RegistryLock,
+) -> Result<SchemaReconciliation, ReconcileError> {
+    // All entity registrations append to one registry stream.
+    let statement = match lock {
+        RegistryLock::Wait => "SELECT true FROM pg_advisory_xact_lock($1, $2)",
+        RegistryLock::Try => "SELECT pg_try_advisory_xact_lock($1, $2)",
+    };
+    let locked: bool = sqlx::query_scalar(statement)
+        .bind(i32::from_be_bytes(*b"ESRC"))
+        .bind(i32::from_be_bytes(*b"SCMA"))
+        .fetch_one(&mut **transaction)
+        .await?;
+    if !locked {
+        return Err(staged_projection_changed());
+    }
+    let events = repository
+        .repository_for(schema)
+        .get_serialized_events_in(
+            transaction,
+            SchemaRegistry::AGGREGATE_TYPE,
+            SCHEMA_REGISTRY_ID,
+        )
+        .await?;
+    let payloads = events
+        .into_iter()
+        .map(|event| serde_json::to_string(&event.payload))
+        .collect::<Result<Vec<_>, _>>()?;
+    reconcile_schema::<Entity>(payloads)
+}
+
 struct RegistryRepository<'connection> {
-    transaction: Mutex<&'connection mut Transaction<'static, Postgres>>,
+    transaction: Mutex<(
+        &'connection mut Transaction<'static, Postgres>,
+        Option<FeedAppend>,
+    )>,
     repository: &'connection PostgresEventRepository,
+    schema: &'connection str,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -125,11 +416,15 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         &self,
         aggregate_id: &str,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        let mut transaction = self.transaction.lock().await;
-        self.repository
-            .official()
-            .get_events_in::<AggregateType>(&mut transaction, aggregate_id)
-            .await
+        let mut guard = self.transaction.lock().await;
+        let (transaction, _) = &mut *guard;
+        let events = self
+            .repository
+            .repository_for(self.schema)
+            .get_events_in::<AggregateType>(transaction, aggregate_id)
+            .await;
+        drop(guard);
+        events
     }
 
     async fn get_last_events<AggregateType: Aggregate>(
@@ -137,11 +432,15 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         aggregate_id: &str,
         last_sequence: usize,
     ) -> Result<Vec<SerializedEvent>, PersistenceError> {
-        let mut transaction = self.transaction.lock().await;
-        self.repository
-            .official()
-            .get_last_events_in::<AggregateType>(&mut transaction, aggregate_id, last_sequence)
-            .await
+        let mut guard = self.transaction.lock().await;
+        let (transaction, _) = &mut *guard;
+        let events = self
+            .repository
+            .repository_for(self.schema)
+            .get_last_events_in::<AggregateType>(transaction, aggregate_id, last_sequence)
+            .await;
+        drop(guard);
+        events
     }
 
     fn get_snapshot<AggregateType: Aggregate>(
@@ -177,11 +476,13 @@ impl PersistedEventRepository for RegistryRepository<'_> {
         .at_expected_version(expected);
         let _ = request.prepare()?;
 
-        let mut transaction = self.transaction.lock().await;
-        let current: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), 0) FROM events \
+        let mut guard = self.transaction.lock().await;
+        let (transaction, feed) = &mut *guard;
+        let table = storage_table(self.schema, "events");
+        let current: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COALESCE(MAX(sequence), 0) FROM {table} \
              WHERE aggregate_type = $1 AND aggregate_id = $2",
-        )
+        )))
         .bind(AggregateType::TYPE)
         .bind(&first.aggregate_id)
         .fetch_one(&mut ***transaction)
@@ -191,12 +492,15 @@ impl PersistedEventRepository for RegistryRepository<'_> {
             expected,
             usize::try_from(current).map_err(EngineError::from)?,
         )?;
-        self.repository
-            .official()
-            .append_serialized_events_in(&mut transaction, AggregateType::TYPE, events)
-            .await
-            .map_err(PersistenceError::from)?;
-        drop(transaction);
+        crate::event_repository::append_events(
+            &self.repository.repository_for(self.schema),
+            transaction,
+            feed.as_mut(),
+            AggregateType::TYPE,
+            events,
+        )
+        .await?;
+        drop(guard);
         Ok(())
     }
 
@@ -223,6 +527,8 @@ mod tests {
     use serde_json::json;
     use sqlx::postgres::PgPoolOptions;
     use std::future::pending;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -244,6 +550,117 @@ mod tests {
         let id = "recovery-note".to_string();
         store.send(&id, "first".to_string()).await.unwrap();
         store.send(&id, "second".to_string()).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn staged_publication_restarts_if_the_registry_is_already_current(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        seed_snapshot(&pool).await;
+        let head = PostgresEventRepository { pool: pool.clone() }
+            .committed_head()
+            .await
+            .unwrap();
+        let result = Box::pin(PostgresRecovery::<Note<1>>::begin_with_head(
+            &pool,
+            Some(head),
+        ))
+        .await;
+        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) = result
+        else {
+            panic!("a staged publisher must not return a fenced catch-up transaction");
+        };
+        assert!(source.is::<StagedProjectionChanged>());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn staged_publication_does_not_wait_for_registry_under_the_feed_fence(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        let head = PostgresEventRepository { pool: pool.clone() }
+            .committed_head()
+            .await
+            .unwrap();
+        let mut registry = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(i32::from_be_bytes(*b"ESRC"))
+            .bind(i32::from_be_bytes(*b"SCMA"))
+            .execute(&mut *registry)
+            .await
+            .unwrap();
+        let result = timeout(
+            Duration::from_secs(2),
+            Box::pin(PostgresRecovery::<Note<1>>::begin_with_head(
+                &pool,
+                Some(head),
+            )),
+        )
+        .await;
+        registry.rollback().await.unwrap();
+        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) =
+            result.expect("staged publication must decline a busy registry immediately")
+        else {
+            panic!("expected retryable staged publication rejection");
+        };
+        assert!(source.is::<StagedProjectionChanged>());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn recovery_refuses_to_switch_storage_schema_between_transactions(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("CREATE SCHEMA tenant_recovery")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let acquisitions = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&acquisitions);
+        let alternate = PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .before_acquire(move |connection, _| {
+                let path = if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                    "SET search_path = public"
+                } else {
+                    "SET search_path = tenant_recovery"
+                };
+                Box::pin(async move {
+                    sqlx::query(path).execute(connection).await?;
+                    Ok(true)
+                })
+            })
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        acquisitions.store(0, Ordering::Relaxed);
+        let error = PostgresRecovery::<Note<1>>::begin(&alternate)
+            .await
+            .err()
+            .unwrap();
+        let ReconcileError::Persistence(PersistenceError::UnknownError(source)) = error else {
+            panic!("expected a schema change error, got {error:?}");
+        };
+        let changed = source
+            .downcast_ref::<RecoverySchemaChanged>()
+            .unwrap_or_else(|| panic!("expected typed schema change, got {source:?}"));
+        assert_eq!(changed.original, "public");
+        assert_eq!(changed.retry, "tenant_recovery");
+        alternate.close().await;
     }
 
     #[sqlx::test(migrations = false)]
@@ -361,6 +778,120 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn startup_commits_registry_reference_and_anchor_together(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO committed_feed_anchor (generation)
+                 SELECT generation FROM committed_feed_lifecycle;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (recovery, _) = PostgresRecovery::<Note<1>>::begin(&pool).await.unwrap();
+        recovery.finish().await.unwrap();
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT reference.aggregate_type, reference.sequence, anchor.position
+             FROM committed_events reference JOIN committed_feed_anchor anchor
+                 ON reference.generation = anchor.generation",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, [("SchemaRegistry".into(), 1, 1)]);
+
+        seed_snapshot(&pool).await;
+        let snapshot_sql = "SELECT to_jsonb(snapshot) FROM public.snapshots snapshot
+                            WHERE aggregate_type = 'NativeNote' AND aggregate_id = 'recovery-note'";
+        let original: Value = sqlx::query_scalar(snapshot_sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION reject_anchor_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE check_violation USING MESSAGE = 'reject feed anchor commit';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_anchor_commit
+            AFTER UPDATE ON committed_feed_anchor DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_anchor_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (mut recovery, decision) = PostgresRecovery::<Note<2>>::begin(&pool).await.unwrap();
+        assert_eq!(decision, SchemaReconciliation::Changed);
+        let cleared: Option<Value> = sqlx::query_scalar(snapshot_sql)
+            .fetch_optional(&mut *recovery.transaction)
+            .await
+            .unwrap();
+        assert_eq!(cleared, None);
+        let error = recovery.finish().await.unwrap_err();
+        let ReconcileError::Sqlx(source) = error else {
+            panic!("expected definitive database rejection: {error:?}");
+        };
+        assert_eq!(
+            source.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        let state: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'SchemaRegistry'),
+                    (SELECT count(*) FROM committed_events),
+                    (SELECT position FROM committed_feed_anchor)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, (1, 3, 3));
+        let restored: Value = sqlx::query_scalar(snapshot_sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(restored, original);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn startup_preserves_unknown_commit_outcome(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION reject_registry_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE SQLSTATE '40003';
+            END;
+            $$;
+            CREATE CONSTRAINT TRIGGER reject_registry_commit
+            AFTER INSERT ON events DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.aggregate_type = 'SchemaRegistry')
+            EXECUTE FUNCTION reject_registry_commit();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (recovery, _) = PostgresRecovery::<Note<1>>::begin(&pool).await.unwrap();
+        let error = recovery.finish().await.unwrap_err();
+        let event_sorcery::ReconcileError::Persistence(
+            cqrs_es::persist::PersistenceError::UnknownError(source),
+        ) = error
+        else {
+            panic!("expected an unknown outcome, got {error:?}");
+        };
+        let outcome = source
+            .downcast_ref::<crate::UnknownCommitOutcome>()
+            .unwrap();
+        assert_eq!(
+            outcome.0.as_database_error().unwrap().code().as_deref(),
+            Some("40003")
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn competing_startups_observe_the_committed_registry_version_once(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         seed_snapshot(&pool).await;
@@ -467,8 +998,9 @@ mod tests {
         let official = PostgresEventRepository { pool: pool.clone() };
         {
             let repository = RegistryRepository {
-                transaction: Mutex::new(&mut transaction),
+                transaction: Mutex::new((&mut transaction, None)),
                 repository: &official,
+                schema: "public",
             };
             assert!(matches!(
                 mode_error(

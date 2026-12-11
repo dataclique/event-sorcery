@@ -1,6 +1,7 @@
 //! PostgreSQL I/O for the shared materialized-view replay algorithm.
 
 use sqlx::{AssertSqlSafe, PgConnection};
+use std::future::{Future, ready};
 use std::num::NonZeroU64;
 
 use event_sorcery::{
@@ -9,25 +10,133 @@ use event_sorcery::{
 };
 use indexed_query::quote_identifier;
 
+use crate::event_repository::storage_table;
+
 pub(crate) struct PostgresMaterializedViewRecovery<'connection> {
     /// Connection borrowed from the transaction that also owns schema registration.
     pub(crate) connection: &'connection mut PgConnection,
+    /// Storage schema selected for the lifetime of the recovery transaction.
+    pub(crate) schema: &'connection str,
+}
+
+pub(crate) struct StagedProjection<'connection> {
+    /// Read-only snapshot from which the replacement is folded.
+    pub(crate) source: PostgresMaterializedViewRecovery<'connection>,
+    /// Rebuilt rows to publish after checking the source boundary.
+    pub(crate) rows: Vec<StagedProjectionRow>,
+}
+
+pub(crate) struct StagedProjectionRow {
+    aggregate_id: String,
+    sequence: NonZeroU64,
+    payload: String,
+}
+
+impl StagedProjectionRow {
+    pub(crate) async fn publish(
+        self,
+        storage: &mut PostgresMaterializedViewRecovery<'_>,
+        table: Table,
+    ) -> Result<(), sqlx::Error> {
+        storage
+            .save(table, &self.aggregate_id, self.sequence, &self.payload)
+            .await
+    }
+}
+
+impl MaterializedViewRecoveryStorage for StagedProjection<'_> {
+    async fn snapshot_histories(
+        &mut self,
+        aggregate_type: &str,
+        aggregate_id: Option<&str>,
+    ) -> Result<Vec<SnapshotHistory>, sqlx::Error> {
+        self.source
+            .snapshot_histories(aggregate_type, aggregate_id)
+            .await
+    }
+
+    fn reset(
+        &mut self,
+        _table: Table,
+        _mode: &MaterializedViewRecoveryMode,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
+        ready(Ok(()))
+    }
+
+    async fn streams(
+        &mut self,
+        _table: Table,
+        aggregate_type: &str,
+        _mode: &MaterializedViewRecoveryMode,
+    ) -> Result<Vec<MaterializedViewReplayRow>, sqlx::Error> {
+        let events = storage_table(self.source.schema, "events");
+        sqlx::query_as::<_, (String, Option<i64>, Option<String>, i64, Option<i64>)>(
+            AssertSqlSafe(format!(
+                "SELECT aggregate_id, NULL::bigint, NULL::text, MAX(sequence), NULL::bigint
+                 FROM {events} WHERE aggregate_type = $1 GROUP BY aggregate_id ORDER BY aggregate_id"
+            )),
+        )
+        .bind(aggregate_type)
+        .fetch_all(&mut *self.source.connection)
+        .await?
+        .into_iter()
+        .map(MaterializedViewReplayRow::try_from)
+        .collect()
+    }
+
+    async fn events(
+        &mut self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        after: u64,
+        through: NonZeroU64,
+    ) -> Result<Vec<(i64, String)>, sqlx::Error> {
+        self.source
+            .events(aggregate_type, aggregate_id, after, through)
+            .await
+    }
+
+    fn save(
+        &mut self,
+        _table: Table,
+        aggregate_id: &str,
+        sequence: NonZeroU64,
+        payload: &str,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
+        self.rows.push(StagedProjectionRow {
+            aggregate_id: aggregate_id.to_owned(),
+            sequence,
+            payload: payload.to_owned(),
+        });
+        ready(Ok(()))
+    }
+}
+
+pub(crate) fn view_table(schema: &str, table: &str) -> String {
+    if table == "job_queue_projection" {
+        storage_table(schema, "job_queue_projection")
+    } else {
+        quote_identifier(table)
+    }
 }
 
 pub(crate) async fn snapshot_histories(
     connection: &mut PgConnection,
+    schema: &str,
     aggregate_type: &str,
     aggregate_id: Option<&str>,
 ) -> Result<Vec<SnapshotHistory>, sqlx::Error> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+    let events = storage_table(schema, "events");
+    let snapshots = storage_table(schema, "snapshots");
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT s.aggregate_id, s.last_sequence,
-                (SELECT COUNT(*) FROM events e
+                (SELECT COUNT(*) FROM {events} e
                  WHERE e.aggregate_type = s.aggregate_type
                    AND e.aggregate_id = s.aggregate_id
                    AND e.sequence BETWEEN 1 AND s.last_sequence)
-         FROM snapshots s
+         FROM {snapshots} s
          WHERE s.aggregate_type = $1 AND ($2::text IS NULL OR s.aggregate_id = $2)",
-    )
+    )))
     .bind(aggregate_type)
     .bind(aggregate_id)
     .fetch_all(connection)
@@ -41,7 +150,7 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
         aggregate_type: &str,
         aggregate_id: Option<&str>,
     ) -> Result<Vec<SnapshotHistory>, sqlx::Error> {
-        snapshot_histories(self.connection, aggregate_type, aggregate_id).await
+        snapshot_histories(self.connection, self.schema, aggregate_type, aggregate_id).await
     }
 
     async fn reset(
@@ -51,7 +160,7 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
     ) -> Result<(), sqlx::Error> {
         use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
 
-        let table = quote_identifier(table);
+        let table = view_table(self.schema, table);
         sqlx::query(AssertSqlSafe(format!(
             "LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"
         )))
@@ -84,7 +193,7 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
     ) -> Result<Vec<MaterializedViewReplayRow>, sqlx::Error> {
         use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
 
-        let table = quote_identifier(table);
+        let table = view_table(self.schema, table);
         let selection = match mode {
             CatchUp => "v.version IS NULL OR e.max_seq > v.version",
             CatchUpOne { .. } => {
@@ -93,15 +202,17 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
             RebuildAll => "TRUE",
             RebuildOne { .. } => "e.aggregate_id = $2",
         };
+        let events = storage_table(self.schema, "events");
+        let snapshots = storage_table(self.schema, "snapshots");
         let sql = format!(
             "SELECT e.aggregate_id, v.version, v.payload::text, e.max_seq, e.snapshot_seq
              FROM (
                 SELECT aggregate_id, MAX(sequence) AS max_seq, MAX(snapshot_seq) AS snapshot_seq
                 FROM (
-                    SELECT aggregate_id, sequence, NULL AS snapshot_seq FROM events
+                    SELECT aggregate_id, sequence, NULL AS snapshot_seq FROM {events}
                     WHERE aggregate_type = $1
                     UNION ALL
-                    SELECT aggregate_id, last_sequence, last_sequence FROM snapshots
+                    SELECT aggregate_id, last_sequence, last_sequence FROM {snapshots}
                     WHERE aggregate_type = $1 AND last_sequence > 0
                 ) history GROUP BY aggregate_id
              ) e LEFT JOIN {table} v ON v.view_id = e.aggregate_id
@@ -133,10 +244,12 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
         let after = i64::try_from(after).map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
         let through =
             i64::try_from(through.get()).map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
-        sqlx::query_as(
-            "SELECT sequence, payload::text FROM events WHERE aggregate_type = $1 AND aggregate_id = $2
-             AND sequence > $3 AND sequence <= $4 ORDER BY sequence",
-        )
+        let events = storage_table(self.schema, "events");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT sequence, payload::text FROM {events}
+             WHERE aggregate_type = $1 AND aggregate_id = $2
+               AND sequence > $3 AND sequence <= $4 ORDER BY sequence",
+        )))
         .bind(aggregate_type)
         .bind(aggregate_id)
         .bind(after)
@@ -152,7 +265,7 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
         sequence: NonZeroU64,
         payload: &str,
     ) -> Result<(), sqlx::Error> {
-        let table = quote_identifier(table);
+        let table = view_table(self.schema, table);
         let sequence = i64::try_from(sequence.get())
             .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
         sqlx::query(AssertSqlSafe(format!(

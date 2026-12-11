@@ -20,6 +20,25 @@ startup nor a public job-queue recovery entry point.
 | `PostgresViewBackend`     | Native view queries and retained-history projection recovery.            |
 | `MIGRATOR`                | Canonical PostgreSQL library-storage migrations.                         |
 
+## Committed feed
+
+Use the feed only on a freshly provisioned database. A trusted database owner
+calls `provision_committed_feed` with a maintenance pool, a new database name,
+and an existing non-owner runtime login. The maintenance pool must connect as a
+trusted role with `CREATEDB` or as a superuser. The runtime login needs neither
+privilege. The function installs the framework schema and grants the runtime
+login read access and access to the protected writer routines. Running
+`MIGRATOR` alone does not mark a store as fresh.
+
+The owner calls `activate_committed_feed` on the provisioned database before
+starting the application. This creates the feed generation and its empty anchor
+in one transaction. On startup and reopen, construct the backend with
+`PostgresBackend::open_committed_feed` before building stores. Use a dedicated
+runtime pool that connects to the same database under the same restricted login
+on every connection. Do not run migrations from that pool. A failed reopen does
+not create another generation. Applications grant additional privileges for
+their own projection tables separately.
+
 ## Native stores
 
 Bootstrap library storage before building stores. The application owns the
@@ -233,8 +252,15 @@ match backend.bootstrap_persistence().await {
 }
 ```
 
-Apply the complete migration set from this crate's `migrations/` directory, as
-well as your application's migrations. If one application migrator includes both
+Use one storage schema consistently across all connections in a pool. Ordinary
+non-feed stores can use a nonpublic schema: `bootstrap_persistence` installs the
+original framework bootstrap migration there and keeps its migration ledger
+separate from `public`, even if the database also contains a public feed.
+Provision committed feeds with `provision_committed_feed`. A feed runtime uses
+`public` and must not select another usable application schema first.
+
+For public storage, apply the complete migration set from this crate's
+`migrations/` directory, as well as your application's migrations. If one application migrator includes both
 sets, run it instead of library bootstrap. If the library and application run
 separate migrators on the same database, give them distinct migration history
 tables from the first run. For example, leave the library on `_sqlx_migrations`
@@ -249,8 +275,10 @@ the embedded migrator.
 
 ## Testing
 
-Real PostgreSQL tests run in the normal crate suite. Start PostgreSQL and
-configure `DATABASE_URL` for a role that can create isolated test databases:
+Real PostgreSQL tests run in the normal crate suite. Start PostgreSQL, set
+`DATABASE_URL` to a login with `CREATEDB`, and ensure the same cluster has the
+separate `event_sorcery_feed_test` login. See the
+[local PostgreSQL setup](../../README.md#local-postgresql) for role setup.
 
 ```sh
 cargo nextest run -p postgr-es
