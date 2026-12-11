@@ -439,7 +439,9 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         command: JobCommand,
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
         let settled = settled_outcome(&command);
-        let deadline = Instant::now() + SETTLEMENT_TIMEOUT;
+        let deadline = Instant::now()
+            .checked_add(SETTLEMENT_TIMEOUT)
+            .ok_or_else(|| JobRuntimeError::Aggregate(Box::new(SettlementTimeoutOutOfRange)))?;
         let verdict = settlement_attempt(&self.jobs, job_id, command, deadline)
             .await
             .map_err(|elapsed| JobRuntimeError::Aggregate(Box::new(elapsed)))?;
@@ -1220,8 +1222,12 @@ const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
-#[error("native job settlement timeout exceeds the monotonic clock range")]
+#[error("job settlement timeout exceeds the monotonic clock range")]
 struct SettlementTimeoutOutOfRange;
+
+#[derive(Debug, thiserror::Error)]
+#[error("job settlement deadline elapsed")]
+struct SettlementDeadlineElapsed;
 
 /// Sends a fenced [`JobCommand`] and retries within the configured settlement
 /// budget. The command's claim ID rejects a replacement claim. A concurrent
@@ -1254,7 +1260,7 @@ async fn retry_settlement<Attempt>(
     mut send: impl FnMut() -> Attempt + Send,
 ) -> Result<(), BoxDynError>
 where
-    Attempt: Future<Output = Result<SettlementVerdict, tokio::time::error::Elapsed>> + Send,
+    Attempt: Future<Output = Result<SettlementVerdict, SettlementDeadlineElapsed>> + Send,
 {
     loop {
         match send().await? {
@@ -1312,28 +1318,33 @@ async fn settlement_attempt<Backend: EventBackend>(
     job_id: &JobId,
     command: JobCommand,
     deadline: Instant,
-) -> Result<SettlementVerdict, tokio::time::error::Elapsed> {
+) -> Result<SettlementVerdict, SettlementDeadlineElapsed> {
     retry_settlement_conflicts(deadline, || jobs.send(job_id, command.clone())).await
 }
 
 async fn retry_settlement_conflicts<Attempt>(
     deadline: Instant,
     mut send: impl FnMut() -> Attempt + Send,
-) -> Result<SettlementVerdict, tokio::time::error::Elapsed>
+) -> Result<SettlementVerdict, SettlementDeadlineElapsed>
 where
     Attempt: Future<Output = Result<(), SendError<JobState>>> + Send,
 {
     loop {
-        match timeout_at(deadline, send()).await? {
+        if Instant::now() >= deadline {
+            return Err(SettlementDeadlineElapsed);
+        }
+        match timeout_at(deadline, send())
+            .await
+            .map_err(|_| SettlementDeadlineElapsed)?
+        {
             Ok(()) => return Ok(SettlementVerdict::Applied),
             Err(AggregateError::UserError(LifecycleError::Apply(JobError::Fenced))) => {
                 return Ok(SettlementVerdict::Fenced);
             }
-            Err(conflict @ AggregateError::AggregateConflict) => {
-                timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY)).await?;
-                if Instant::now() >= deadline {
-                    return Ok(SettlementVerdict::Transient(Box::new(conflict)));
-                }
+            Err(AggregateError::AggregateConflict) => {
+                timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
+                    .await
+                    .map_err(|_| SettlementDeadlineElapsed)?;
             }
             Err(AggregateError::DatabaseConnectionError(error)) => {
                 return Ok(SettlementVerdict::Transient(error));
@@ -1555,14 +1566,9 @@ mod tests {
         tokio::pin!(settlement);
         assert!(futures_util::poll!(&mut settlement).is_pending());
         advance(Duration::from_millis(101)).await;
-        let Poll::Ready(Ok(SettlementVerdict::Transient(error))) =
-            futures_util::poll!(&mut settlement)
-        else {
-            panic!("expired conflict must not trigger another attempt");
-        };
         assert!(matches!(
-            error.downcast_ref::<SendError<JobState>>(),
-            Some(AggregateError::AggregateConflict)
+            futures_util::poll!(&mut settlement),
+            Poll::Ready(Err(SettlementDeadlineElapsed))
         ));
     }
 

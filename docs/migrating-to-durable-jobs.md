@@ -34,7 +34,7 @@ for the _execution_ side:
   `.concurrency(1)`; the `ConcurrencyLimit` layer gates the _claim_, so a job is
   claimed only when a slot is free.
 - **Crash / orphan recovery** — the event-derived claim deadline and durable
-  renewal events re-claims a crashed worker's job once its lease expires. This
+  renewal events re-claim a crashed worker's job once its lease expires. This
   **replaces `requeue_orphaned`** and sidesteps the apalis
   deterministic-worker-name heartbeat bug — but note it recovers after the lease
   expires (~`lease_duration`), not instantly at startup (§4).
