@@ -52,6 +52,8 @@ let
     ];
     postgresqlTestUserOptions = "LOGIN CREATEDB";
     postgresqlTestSetupPost = ''
+      PGUSER=postgres psql postgres --set ON_ERROR_STOP=1 \
+        --command 'CREATE ROLE event_sorcery_feed_test LOGIN'
       export DATABASE_URL="postgresql://test_user@localhost/test_db?host=$PGHOST"
       export PGPASSWORD=""
       export PGPASSFILE=/dev/null

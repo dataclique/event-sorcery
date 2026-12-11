@@ -83,10 +83,14 @@
 //! immediately obvious whether code belongs to this crate or
 //! to cqrs-es.
 
+mod committed_event;
+
 #[cfg(doctest)]
 mod configuration_contracts;
 
 pub(crate) mod dependency;
+mod dependency_decoder;
+mod deterministic_projection;
 mod dispatch;
 mod engine;
 mod job;
@@ -95,6 +99,7 @@ mod job_store;
 mod lifecycle;
 mod persistence;
 mod projection;
+pub mod projection_processor;
 mod projection_recovery;
 mod reactor;
 mod schema_registry;
@@ -119,10 +124,18 @@ pub use event_sorcery_core::{
     MaterializedViewRecoveryStorage, MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 
+pub use committed_event::{
+    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
+    EnvelopeDecodeError, FeedGeneration, HistoryFault, PositionOutOfRange,
+};
 #[doc(hidden)]
 pub use dependency::Cons;
 pub use dependency::Nil;
 pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
+pub use dependency_decoder::{
+    DecodeDependencies, DependencyDecodeError, DependencyDecoder, ScopedUpcaster,
+};
+pub use deterministic_projection::Projection;
 #[doc(hidden)]
 pub use dispatch::fx_marker;
 pub use dispatch::{

@@ -26,6 +26,7 @@ futures-util = "0.3.32"
 indexed-query.workspace = true
 backon = { version = "1.6.0", default-features = false, features = ["std"] }
 event-sorcery-core.workspace = true
+uuid = { version = "1.29.3", features = ["serde"] }
 
 [features]
 test-support = []

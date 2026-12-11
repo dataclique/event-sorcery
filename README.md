@@ -69,6 +69,11 @@ Runnable end-to-end examples live in [`examples/simple`](examples/simple/) and
 manifest). Run both examples' formatting, linting, tests, and demos with
 `nix run .#check-examples`.
 
+The
+[deterministic projection example](crates/event-sorcery/tests/deterministic_projection.rs)
+folds typed events from two aggregates without a database. Run it with
+`cargo nextest run -p event-sorcery --test deterministic_projection`.
+
 ## Documentation
 
 - [`docs/domain.md`](docs/domain.md) — domain terminology and naming

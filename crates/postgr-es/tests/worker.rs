@@ -616,6 +616,58 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
 }
 
 #[sqlx::test(migrations = false)]
+async fn settlement_feed_fence_abort_preserves_the_database_error(pool: PgPool) {
+    let backend = PostgresBackend { pool: pool.clone() };
+    backend.bootstrap_persistence().await.unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let run_at = 1_700_000_000_000_i64;
+    let job_id = JobId::new();
+    runtime
+        .enqueue_job_payload(
+            job_id,
+            WorkerProbe::KIND.to_owned(),
+            serde_json::json!({"value": 7}),
+            run_at,
+        )
+        .await
+        .unwrap();
+    let JobClaimResult::Claimed(claim) = runtime
+        .claim_job(job_id, "settling", run_at, 1_000, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected an active claim");
+    };
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION public.lock_committed_feed() RETURNS uuid
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'fixture feed fence abort' USING ERRCODE = '40001';
+         END;
+         $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = runtime.acknowledge_job(claim.handle).await;
+    let Err(JobRuntimeError::Aggregate(source)) = outcome else {
+        panic!("expected the original transaction error, got {outcome:?}");
+    };
+    let error = source
+        .downcast_ref::<sqlx::Error>()
+        .unwrap()
+        .as_database_error()
+        .unwrap();
+    assert_eq!(error.code().as_deref(), Some("40001"));
+    assert_eq!(error.message(), "fixture feed fence abort");
+    assert_eq!(
+        event_types(&pool, job_id).await.unwrap(),
+        ["JobEnqueued", "JobClaimed"]
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) {
     let backend = PostgresBackend { pool: pool.clone() };
     backend.bootstrap_persistence().await.unwrap();

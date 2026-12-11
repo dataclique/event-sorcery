@@ -25,6 +25,46 @@ pub struct PostgresBackend {
     pub pool: PgPool,
 }
 
+impl PostgresBackend {
+    /// Open an active feed using a pool configured with one restricted runtime login.
+    ///
+    /// This verifies the feed before constructing stores. It never runs migrations.
+    /// The caller must dedicate the pool to the same database and login on every connection.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an incompatible role, missing migrations or invalid feed metadata.
+    pub async fn open_committed_feed(pool: PgPool) -> Result<Self, crate::OpenFeedError> {
+        crate::committed_feed::verify_runtime_feed(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Read the active feed head after verifying installed migration checksums.
+    ///
+    /// This does not migrate storage, grant permissions, or activate a feed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for incompatible migrations or invalid feed metadata.
+    pub async fn verify_committed_feed(
+        &self,
+    ) -> Result<event_sorcery::CommittedHead, crate::OpenFeedError> {
+        crate::committed_feed::verify_open_feed(&self.pool).await
+    }
+}
+
+impl PostgresBackend {
+    /// Verify that the connection role has restricted access to feed storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the connection role can mutate protected relations
+    /// directly or lacks access to the protected writer routines.
+    pub async fn verify_committed_feed_writer(&self) -> Result<(), crate::OpenFeedError> {
+        crate::committed_feed::verify_runtime_feed_access(&self.pool).await
+    }
+}
+
 /// Policy-aware repository constructed by [`PostgresBackend`].
 pub struct PostgresStoreRepository {
     repository: PostgresEventRepository,
