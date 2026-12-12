@@ -86,7 +86,7 @@ impl EventSourced for Inventory {
     type Materialized = Table;
     type Jobs = Nil;
 
-    const PROJECTION: Table = Table("inventory_view");
+    const MATERIALIZED_VIEW: Table = Table("inventory_view");
     const SCHEMA_VERSION: u64 = 1;
     const SNAPSHOT_SIZE: usize = 10;
     const AGGREGATE_TYPE: &'static str = "Inventory";

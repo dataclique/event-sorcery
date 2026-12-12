@@ -81,17 +81,17 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         ))
     }
 
-    pub(crate) async fn recover_projection(
+    pub(crate) async fn recover_materialized_view(
         &mut self,
-        mode: &event_sorcery::ProjectionRecoveryMode,
-    ) -> Result<(), event_sorcery::ProjectionError<Entity>>
+        mode: &event_sorcery::MaterializedViewRecoveryMode,
+    ) -> Result<(), event_sorcery::MaterializedViewError<Entity>>
     where
         Entity: EventSourced<Materialized = event_sorcery::Table>,
     {
-        let mut storage = crate::projection_recovery::PostgresProjectionRecovery {
+        let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
             connection: &mut self.transaction,
         };
-        event_sorcery::recover_projection::<Entity>(&mut storage, mode).await
+        event_sorcery::recover_materialized_view::<Entity>(&mut storage, mode).await
     }
 
     pub(crate) async fn finish(mut self) -> Result<(), ReconcileError> {

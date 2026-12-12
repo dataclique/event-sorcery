@@ -246,7 +246,7 @@ impl EventSourced for SupportTicket {
     type Materialized = Table;
     type Jobs = event_sorcery::jobs![NotifyClosed];
 
-    const PROJECTION: Table = Table("support_ticket_view");
+    const MATERIALIZED_VIEW: Table = Table("support_ticket_view");
     const SCHEMA_VERSION: u64 = 2;
     const SNAPSHOT_SIZE: usize = 10;
     const AGGREGATE_TYPE: &'static str = "SupportTicket";

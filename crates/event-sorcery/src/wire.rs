@@ -18,8 +18,8 @@
 //! `build()` dispatches on `Entity::Materialized` via a type
 //! parameter that defaults to `Entity::Materialized`:
 //!
-//! - `Table` entities: auto-creates and wires a [`Projection`],
-//!   returning `(Arc<Store>, Arc<Projection>)`.
+//! - `Table` entities: auto-creates and wires a [`MaterializedView`],
+//!   returning `(Arc<Store>, Arc<MaterializedView>)`.
 //! - `Nil` entities: returns `Arc<Store>`.
 //!
 //! This eliminates the footgun of forgetting to wire a
@@ -41,11 +41,11 @@ use cqrs_es::{CqrsFramework, EventStore, Query};
 use crate::Nil;
 use crate::dependency::HasEntity;
 use crate::lifecycle::{Lifecycle, ReactorBridge};
-use crate::projection::{Projection, ProjectionQuery};
+use crate::projection::{MaterializedView, ProjectionQuery};
 use crate::reactor::Reactor;
 use crate::schema_registry::ReconcileError;
 use crate::{
-    CompactionPolicy, EventSourced, PersistenceBackend, ProjectedStoreBackend, SendError, Store,
+    CompactionPolicy, EventSourced, MaterializedStoreBackend, PersistenceBackend, SendError, Store,
     Table, UnmaterializedStoreBackend,
 };
 
@@ -54,7 +54,7 @@ use crate::{
 /// Parameterized on an [`EventSourced`] entity type. The
 /// `Materialized` type parameter defaults to
 /// `Entity::Materialized` and determines the `build()` return
-/// type: `Table` returns `(Arc<Store>, Arc<Projection>)`, `Nil`
+/// type: `Table` returns `(Arc<Store>, Arc<MaterializedView>)`, `Nil`
 /// returns `Arc<Store>`.
 ///
 /// Register reactors via [`.with()`](Self::with), then call
@@ -108,12 +108,12 @@ pub(crate) fn es_cqrs<Entity: EventSourced, Repository: PersistedEventRepository
     CqrsFramework::new(store, queries, ())
 }
 
-/// Projected entities: auto-creates and wires a [`Projection`],
-/// returning `(Arc<Store>, Arc<Projection>)`.
+/// Projected entities: auto-creates and wires a [`MaterializedView`],
+/// returning `(Arc<Store>, Arc<MaterializedView>)`.
 impl<Entity, Backend> StoreBuilder<Entity, Backend, Table>
 where
     Entity: EventSourced<Materialized = Table> + 'static,
-    Backend: ProjectedStoreBackend,
+    Backend: MaterializedStoreBackend,
     Entity::Id: Clone,
     Entity::Event: Clone,
     <Entity::Id as FromStr>::Err: Debug,
@@ -123,7 +123,7 @@ where
     ) -> Result<
         (
             Arc<Store<Entity, Backend>>,
-            Arc<Projection<Entity, Backend::ViewBackend>>,
+            Arc<MaterializedView<Entity, Backend::ViewBackend>>,
         ),
         ReconcileError,
     > {
@@ -140,7 +140,7 @@ where
             );
         }
 
-        let projection = Arc::new(self.backend.reconcile_projected::<Entity>().await?);
+        let projection = Arc::new(self.backend.reconcile_materialized::<Entity>().await?);
 
         self.queries.push(Box::new(ProjectionQuery {
             projection: projection.clone(),

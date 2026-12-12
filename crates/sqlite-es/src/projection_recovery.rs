@@ -5,22 +5,23 @@ use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
 use std::num::NonZeroU64;
 
 use event_sorcery_core::{
-    ProjectionRecoveryMode, ProjectionRecoveryStorage, ProjectionReplayRow, SnapshotHistory, Table,
+    MaterializedViewRecoveryMode, MaterializedViewRecoveryStorage, MaterializedViewReplayRow,
+    SnapshotHistory, Table,
 };
 
 /// SQLite projection recovery over a borrowed connection.
-pub struct SqliteProjectionRecovery<'connection> {
+pub struct SqliteMaterializedViewRecovery<'connection> {
     /// Connection borrowed from the caller-owned recovery transaction.
     pub connection: &'connection mut SqliteConnection,
 }
 
 /// Runs a replay and publishes its writes in one SQLite transaction.
-pub async fn recover_projection<Error>(
+pub async fn recover_materialized_view<Error>(
     pool: &SqlitePool,
-    mode: ProjectionRecoveryMode,
+    mode: MaterializedViewRecoveryMode,
     replay: impl for<'connection> FnOnce(
-        SqliteProjectionRecovery<'connection>,
-        ProjectionRecoveryMode,
+        SqliteMaterializedViewRecovery<'connection>,
+        MaterializedViewRecoveryMode,
     ) -> BoxFuture<'connection, Result<(), Error>>
     + Send,
 ) -> Result<(), Error>
@@ -29,7 +30,7 @@ where
 {
     // Reserve the writer before taking a snapshot that recovery will write from.
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let storage = SqliteProjectionRecovery {
+    let storage = SqliteMaterializedViewRecovery {
         connection: &mut transaction,
     };
     replay(storage, mode).await?;
@@ -37,7 +38,7 @@ where
     Ok(())
 }
 
-impl ProjectionRecoveryStorage for SqliteProjectionRecovery<'_> {
+impl MaterializedViewRecoveryStorage for SqliteMaterializedViewRecovery<'_> {
     async fn snapshot_histories(
         &mut self,
         aggregate_type: &str,
@@ -49,9 +50,9 @@ impl ProjectionRecoveryStorage for SqliteProjectionRecovery<'_> {
     async fn reset(
         &mut self,
         Table(table): Table,
-        mode: &ProjectionRecoveryMode,
+        mode: &MaterializedViewRecoveryMode,
     ) -> Result<(), sqlx::Error> {
-        use ProjectionRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
+        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
 
         match mode {
             CatchUp | CatchUpOne { .. } => {}
@@ -76,9 +77,9 @@ impl ProjectionRecoveryStorage for SqliteProjectionRecovery<'_> {
         &mut self,
         Table(table): Table,
         aggregate_type: &str,
-        mode: &ProjectionRecoveryMode,
-    ) -> Result<Vec<ProjectionReplayRow>, sqlx::Error> {
-        use ProjectionRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<Vec<MaterializedViewReplayRow>, sqlx::Error> {
+        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
 
         let selection = match mode {
             CatchUp => "v.version IS NULL OR e.max_seq > v.version",
@@ -114,7 +115,7 @@ impl ProjectionRecoveryStorage for SqliteProjectionRecovery<'_> {
             .fetch_all(&mut *self.connection)
             .await?
             .into_iter()
-            .map(ProjectionReplayRow::try_from)
+            .map(MaterializedViewReplayRow::try_from)
             .collect()
     }
 
@@ -191,15 +192,20 @@ mod tests {
             transaction.rollback().await.unwrap();
         });
 
-        recover_projection::<sqlx::Error>(&pool, ProjectionRecoveryMode::CatchUp, |_, _| {
-            Box::pin(async move {
-                started.send(()).unwrap();
-                let pending_writer =
-                    tokio::time::timeout(Duration::from_millis(200), &mut wait_for_finish).await;
-                pending_writer.expect_err("competing writer must wait for recovery to finish");
-                Ok(())
-            })
-        })
+        recover_materialized_view::<sqlx::Error>(
+            &pool,
+            MaterializedViewRecoveryMode::CatchUp,
+            |_, _| {
+                Box::pin(async move {
+                    started.send(()).unwrap();
+                    let pending_writer =
+                        tokio::time::timeout(Duration::from_millis(200), &mut wait_for_finish)
+                            .await;
+                    pending_writer.expect_err("competing writer must wait for recovery to finish");
+                    Ok(())
+                })
+            },
+        )
         .await
         .unwrap();
 

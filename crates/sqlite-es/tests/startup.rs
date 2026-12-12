@@ -54,7 +54,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "AggregateA";
@@ -86,7 +86,7 @@ mod tests {
         type Materialized = Nil;
         type Jobs = Nil;
 
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
         const SCHEMA_VERSION: u64 = 1;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "AggregateB";
@@ -213,7 +213,7 @@ mod tests {
         type Materialized = Table;
         type Jobs = Nil;
 
-        const PROJECTION: Table = Table("tally_view");
+        const MATERIALIZED_VIEW: Table = Table("tally_view");
         const SCHEMA_VERSION: u64 = VERSION;
         const SNAPSHOT_SIZE: usize = 10;
         const AGGREGATE_TYPE: &'static str = "Tally";

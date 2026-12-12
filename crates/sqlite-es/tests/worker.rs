@@ -193,6 +193,10 @@ mod tests {
             JobSettlementResult::Applied
         );
         assert_eq!(
+            runtime.poll_jobs(TestJob::KIND, 60_001, 10).await.unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
             event_types(&pool, &job_id).await,
             ["JobEnqueued", "JobClaimed", "JobSucceeded"]
         );
@@ -880,21 +884,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_timestamp_overflow_preserves_the_claim() {
+    async fn a_task_reclaimed_after_polling_does_not_run_on_its_old_lease() {
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
         let job_id = enqueue(&runtime, 1_000).await;
         let task = poll_task(&runtime, 1_000).await;
+        let reclaimed_at = 31_001;
+        let JobClaimResult::Claimed(_) = runtime
+            .claim_job(job_id, "replacement", reclaimed_at, 30_000, 10)
+            .await
+            .unwrap()
+        else {
+            panic!("replacement must reclaim the expired lease");
+        };
 
-        let error = process_task(
+        let result = process_task(
             &runtime,
             task,
             JobWorkerConfig::default(),
-            Clock::from_fn(|| DateTime::<Utc>::MAX_UTC),
-            |_| Err(JobFailure::Transient(TestPerformError)),
+            Clock::from_fn(move || from_millis(reclaimed_at)),
+            |_| panic!("the old worker must not call its handler"),
         )
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "job lease expired before execution"
+        );
+        assert_eq!(
+            event_types(&pool, &job_id).await,
+            ["JobEnqueued", "JobClaimed", "JobClaimed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_timestamp_overflow_preserves_the_claim() {
+        let pool = create_test_pool().await.unwrap();
+        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let job_id = enqueue(&runtime, 1_000).await;
+        let clock_reads = AtomicU32::new(0);
+        let clock = Clock::from_fn(move || {
+            if clock_reads.fetch_add(1, Ordering::SeqCst) < 2 {
+                from_millis(1_000)
+            } else {
+                DateTime::<Utc>::MAX_UTC
+            }
+        });
+        let task = poll_task(&runtime, 1_000).await;
+
+        let error = process_task(&runtime, task, JobWorkerConfig::default(), clock, |_| {
+            Err(JobFailure::Transient(TestPerformError))
+        })
         .await
         .unwrap_err();
 
@@ -962,8 +1005,11 @@ mod tests {
             ..JobWorkerConfig::default()
         };
         let clock = Clock::from_fn(move || {
-            observed_clock.fetch_add(1, Ordering::SeqCst);
-            DateTime::<Utc>::MAX_UTC
+            if observed_clock.fetch_add(1, Ordering::SeqCst) < 2 {
+                from_millis(1_000)
+            } else {
+                DateTime::<Utc>::MAX_UTC
+            }
         });
 
         tokio::time::pause();
@@ -978,10 +1024,10 @@ mod tests {
             Some(JobScheduleError::TimestampOverflow)
         ));
         assert_eq!(performed.load(Ordering::SeqCst), 1);
-        assert_eq!(clock_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(clock_reads.load(Ordering::SeqCst), 3);
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
-        assert_eq!(clock_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(clock_reads.load(Ordering::SeqCst), 3);
         tokio::time::resume();
         assert_eq!(
             event_types(&pool, &job_id).await,
@@ -1181,23 +1227,33 @@ mod tests {
             .unwrap();
         let job_id = enqueue(&runtime, 1_000).await;
         let stale_task = poll_task(&runtime, 1_000).await;
-        let JobClaimResult::Claimed(_) = runtime
-            .claim_job(job_id, "w2", 1_000 + 31_000, 30_000, 50)
-            .await
-            .unwrap()
-        else {
-            panic!("expected re-claim");
-        };
-
-        let outcome = process_task(
-            &runtime,
-            stale_task,
+        let clock = Clock::from_fn(|| from_millis(1_000));
+        let mut worker = EventStoreBackend::<TestJob, _>::new(
+            runtime.clone(),
+            "ack-test",
             JobWorkerConfig::default(),
-            Clock::from_fn(|| from_millis(32_000)),
-            |_| Ok(JobOutcome::Done(())),
-        )
-        .await
-        .unwrap();
+            clock,
+        );
+        let mut context = WorkerContext::new("ack-test");
+        let layer = worker.middleware(&mut context);
+        let mut service = layer.layer(apalis_core::task::task_fn::task_fn({
+            let runtime = runtime.clone();
+            move |_: TestJob| {
+                let runtime = runtime.clone();
+                async move {
+                    let JobClaimResult::Claimed(_) = runtime
+                        .claim_job(job_id, "w2", 32_000, 30_000, 50)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected reclaim during execution");
+                    };
+                    Ok::<_, JobFailure<TestPerformError>>(JobOutcome::Done(()))
+                }
+            }
+        }));
+        poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+        let outcome = service.call(stale_task).await.unwrap();
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert_eq!(
             event_types(&pool, &job_id).await,

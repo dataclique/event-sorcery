@@ -449,7 +449,7 @@ impl EventSourced for JobState {
     type Materialized = Table;
     type Jobs = Nil;
 
-    const PROJECTION: Table = Table("job_queue_projection");
+    const MATERIALIZED_VIEW: Table = Table("job_queue_projection");
     // 2: terminal states carry the job kind so queue rows stay
     // attributable after completion or death.
     const SCHEMA_VERSION: u64 = 2;
@@ -596,6 +596,8 @@ pub(crate) struct WonClaim {
     pub(crate) claim_seq: i64,
     /// This claim attempt's id; the ack fence key.
     pub(crate) claim_id: ClaimId,
+    /// Initial operational lease deadline, in Unix milliseconds.
+    pub(crate) lease_until_ms: i64,
     /// Recorded failures so far.
     pub(crate) attempt: u32,
     /// The job arguments, folded from state.
@@ -627,6 +629,78 @@ pub enum JobStoreError {
     /// A millisecond instant cannot be represented by the durable job event.
     #[error("job instant is out of range: {0}")]
     InvalidInstant(i64),
+}
+
+/// A canonical job outcome to apply to an encoded queue checkpoint.
+#[doc(hidden)]
+pub struct JobSettlement(JobEvent);
+
+impl JobSettlement {
+    /// Identifies a settlement command's outcome, excluding enqueue and claim events.
+    pub fn from_events(events: &[SerializedEvent]) -> Result<Option<Self>, JobSettlementFoldError> {
+        let Some(first) = events
+            .first()
+            .filter(|event| event.aggregate_type == JOB_AGGREGATE_TYPE)
+        else {
+            return Ok(None);
+        };
+        if events.len() != 1 {
+            return Err(JobSettlementFoldError::InvalidEvent);
+        }
+        let event: JobEvent = serde_json::from_value(first.payload.clone())?;
+        if first.event_type != event.type_name() || first.event_version != JOB_EVENT_VERSION {
+            return Err(JobSettlementFoldError::InvalidEvent);
+        }
+        match event {
+            JobEvent::Enqueued { .. } | JobEvent::Claimed { .. } => Ok(None),
+            JobEvent::Succeeded
+            | JobEvent::RetryScheduled { .. }
+            | JobEvent::Rescheduled { .. }
+            | JobEvent::Dead { .. } => Ok(Some(Self(event))),
+        }
+    }
+
+    /// Folds the outcome into the current live claim using the existing job transitions.
+    pub fn fold(self, checkpoint: &str) -> Result<String, JobSettlementFoldError> {
+        let state: Lifecycle<JobState> = serde_json::from_str(checkpoint)?;
+        let Lifecycle::Live(claim @ JobState::Claimed { .. }) = state else {
+            return Err(JobSettlementFoldError::NotClaimed);
+        };
+        let next =
+            JobState::evolve(&claim, &self.0)?.ok_or(JobSettlementFoldError::InvalidEvent)?;
+        Ok(serde_json::to_string(&Lifecycle::Live(next))?)
+    }
+}
+
+/// An invalid settlement event or encoded queue checkpoint.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[doc(hidden)]
+pub enum JobSettlementFoldError {
+    /// The batch is not one canonical job outcome event.
+    #[error("invalid job settlement event")]
+    InvalidEvent,
+    /// The queue checkpoint does not contain a live claim.
+    #[error("job settlement requires a claimed queue checkpoint")]
+    NotClaimed,
+    /// Encoding or decoding the durable job data failed.
+    #[error("invalid job settlement JSON")]
+    Json(#[from] serde_json::Error),
+    /// The job transition rejected the outcome.
+    #[error("cannot apply job settlement")]
+    Apply(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<JobError> for JobSettlementFoldError {
+    fn from(source: JobError) -> Self {
+        Self::Apply(Box::new(source))
+    }
+}
+
+impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
+    fn from(source: JobSettlementFoldError) -> Self {
+        Self::UnknownError(Box::new(source))
+    }
 }
 
 /// Decides what a claim transaction should do, given the row it re-read in-txn.
@@ -740,6 +814,7 @@ pub(crate) fn plan_claim(
         won: WonClaim {
             claim_seq,
             claim_id,
+            lease_until_ms,
             attempt,
             args: payload,
         },
@@ -974,6 +1049,31 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::*;
+
+    #[test]
+    fn settlement_rejects_job_batches_starting_with_enqueue_or_claim() {
+        let job_id = JobId::new().to_string();
+        let instant = DateTime::UNIX_EPOCH;
+        for first in [
+            JobEvent::Enqueued {
+                kind: JobKind::new("example"),
+                payload: serde_json::Value::Null,
+                run_at: instant,
+            },
+            JobEvent::Claimed {
+                worker: WorkerId::new("worker"),
+                claim_id: ClaimId::new(),
+                lease_until: instant,
+            },
+        ] {
+            let first = first.serialized(&job_id, 1).unwrap();
+            let outcome = JobEvent::Succeeded.serialized(&job_id, 2).unwrap();
+            assert!(matches!(
+                JobSettlement::from_events(&[first, outcome]),
+                Err(JobSettlementFoldError::InvalidEvent)
+            ));
+        }
+    }
 
     #[derive(Debug, Serialize, Deserialize)]
     enum SendEmail {

@@ -9,13 +9,14 @@ use sqlx::PgPool;
 use sqlx::migrate::MigrateError;
 
 use event_sorcery::{
-    CompactionPolicy, EventSourced, Nil, PersistenceBackend, ProjectedStoreBackend, Projection,
-    ProjectionError, ProjectionRecoveryMode, ReconcileError, SchemaReconciliation, Table,
+    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, EventSourced,
+    LeaseRenewal, MaterializedStoreBackend, MaterializedView, MaterializedViewError,
+    MaterializedViewRecoveryMode, Nil, ReconcileError, SchemaReconciliation, Table,
     UnmaterializedStoreBackend, guard_snapshot,
 };
 
 use crate::recovery::PostgresRecovery;
-use crate::{MIGRATOR, PostgresEventRepository, PostgresViewBackend};
+use crate::{MIGRATOR, PostgresBackendError, PostgresEventRepository, PostgresViewBackend};
 
 /// Native persistence capability over an application-provisioned pool.
 #[derive(Clone)]
@@ -30,11 +31,11 @@ pub struct PostgresStoreRepository {
     compaction_policy: CompactionPolicy,
 }
 
-impl PersistenceBackend for PostgresBackend {
-    type PersistenceRepo = PostgresStoreRepository;
-    type BootstrapError = sqlx::Error;
+impl EventBackend for PostgresBackend {
+    type EventRepo = PostgresStoreRepository;
+    type Error = PostgresBackendError;
 
-    fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
+    fn event_repo(&self, policy: CompactionPolicy) -> Self::EventRepo {
         PostgresStoreRepository {
             repository: PostgresEventRepository {
                 pool: self.pool.clone(),
@@ -43,13 +44,51 @@ impl PersistenceBackend for PostgresBackend {
         }
     }
 
-    async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
-        let mut connection = self.pool.acquire().await.map_err(MigrateError::from)?;
+    async fn migrate(&self) -> Result<(), Self::Error> {
+        let mut connection = match self.pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => return Err(MigrateError::from(error).into()),
+        };
         connection.close_on_drop();
-        MIGRATOR
-            .run_direct(None, &mut *connection, false)
-            .await
-            .map_err(sqlx::Error::from)
+        MIGRATOR.run_direct(None, &mut *connection, false).await?;
+        Ok(())
+    }
+
+    async fn claim<Decide, Won>(
+        &self,
+        job_id: &str,
+        decide: Decide,
+    ) -> Result<ClaimOutcome<Won>, Self::Error>
+    where
+        Decide: FnOnce(Option<ClaimRead>) -> ClaimDecision<Won> + Send,
+        Won: Send,
+    {
+        PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .claim_job(job_id, decide)
+        .await
+    }
+
+    async fn renew(
+        &self,
+        job_id: &str,
+        claim_seq: i64,
+        new_lease_until_ms: i64,
+    ) -> Result<LeaseRenewal, Self::Error> {
+        Ok(PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .renew_job(job_id, claim_seq, new_lease_until_ms)
+        .await?)
+    }
+
+    async fn enqueue(&self, event: SerializedEvent, payload: String) -> Result<(), Self::Error> {
+        Ok(PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .enqueue_encoded(event, payload)
+        .await?)
     }
 }
 
@@ -62,12 +101,12 @@ impl UnmaterializedStoreBackend for PostgresBackend {
     }
 }
 
-impl ProjectedStoreBackend for PostgresBackend {
+impl MaterializedStoreBackend for PostgresBackend {
     type ViewBackend = PostgresViewBackend;
 
-    async fn reconcile_projected<Entity>(
+    async fn reconcile_materialized<Entity>(
         &self,
-    ) -> Result<Projection<Entity, PostgresViewBackend>, ReconcileError>
+    ) -> Result<MaterializedView<Entity, PostgresViewBackend>, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
@@ -84,21 +123,21 @@ impl ProjectedStoreBackend for PostgresBackend {
 
         let (mut recovery, decision) = PostgresRecovery::<Entity>::begin(&self.pool).await?;
         let mode = match decision {
-            Changed => ProjectionRecoveryMode::RebuildAll,
-            Unchanged => ProjectionRecoveryMode::CatchUp,
+            Changed => MaterializedViewRecoveryMode::RebuildAll,
+            Unchanged => MaterializedViewRecoveryMode::CatchUp,
         };
         recovery
-            .recover_projection(&mode)
+            .recover_materialized_view(&mode)
             .await
             .map_err(|error| match error {
-                ProjectionError::Sqlx(source) => ReconcileError::Sqlx(source),
-                ProjectionError::Persistence(source) => ReconcileError::Persistence(source),
+                MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
+                MaterializedViewError::Persistence(source) => ReconcileError::Persistence(source),
                 other => {
                     ReconcileError::Persistence(PersistenceError::UnknownError(Box::new(other)))
                 }
             })?;
         recovery.finish().await?;
-        Ok(Projection::with_backend(self.pool.clone()))
+        Ok(MaterializedView::with_backend(self.pool.clone()))
     }
 }
 
@@ -197,12 +236,12 @@ pub(crate) mod tests {
 
     use event_sorcery::{
         Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventSourced,
-        Never, Nil, OneOf, PersistenceBackend, ProjectedStoreBackend, Projection, ProjectionError,
-        Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
+        MaterializedStoreBackend, MaterializedView, MaterializedViewError, Never, Nil, OneOf,
+        PersistenceBackend, Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
-    use crate::{MIGRATOR, PostgresBackend, PostgresViewBackend};
+    use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresViewBackend};
 
     async fn command_events(aggregate_id: &str, versions: &[u64]) -> Vec<SerializedEvent> {
         let memory = MemStore::<RegisteredSchemaView>::default();
@@ -283,7 +322,7 @@ pub(crate) mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const PROJECTION: Nil = Nil;
+        const MATERIALIZED_VIEW: Nil = Nil;
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let NoteEvent::Written { text } = event;
@@ -326,7 +365,7 @@ pub(crate) mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const PROJECTION: Table = Table("note_projection");
+        const MATERIALIZED_VIEW: Table = Table("note_projection");
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let NoteEvent::Written { text } = event;
@@ -391,7 +430,7 @@ pub(crate) mod tests {
         let backend = PostgresBackend { pool: pool.clone() };
 
         let result = backend
-            .reconcile_projected::<ProjectedNote<1, true>>()
+            .reconcile_materialized::<ProjectedNote<1, true>>()
             .await;
 
         assert!(matches!(
@@ -420,13 +459,13 @@ pub(crate) mod tests {
         store.send(&id, "before".to_string()).await.unwrap();
         let before = projection.load(&id).await.unwrap().unwrap();
         let compactable =
-            Projection::<ProjectedNote<1, true>, PostgresViewBackend>::with_backend(pool);
+            MaterializedView::<ProjectedNote<1, true>, PostgresViewBackend>::with_backend(pool);
 
         let result = compactable.rebuild_all().await;
 
         assert!(matches!(
             result,
-            Err(ProjectionError::RequiresRetainedHistory {
+            Err(MaterializedViewError::RequiresRetainedHistory {
                 aggregate_type: "ProjectedNote"
             })
         ));
@@ -471,7 +510,7 @@ pub(crate) mod tests {
             projection.rebuild_all().await,
         ] {
             assert!(
-                matches!(result, Err(ProjectionError::UnprovenSnapshotHistory(ReconcileError::UnprovenSnapshotHistory {
+                matches!(result, Err(MaterializedViewError::UnprovenSnapshotHistory(ReconcileError::UnprovenSnapshotHistory {
                 stream: rejected, covered_sequence: 2, retained_events: 1,
             })) if rejected == stream)
             );
@@ -530,7 +569,7 @@ pub(crate) mod tests {
         let error = projection.catch_up().await.unwrap_err();
         assert!(matches!(
             error,
-            ProjectionError::UnprovenReplayRange {
+            MaterializedViewError::UnprovenReplayRange {
                 after: 1,
                 covered_through: 2,
                 retained_events: 0,
@@ -560,8 +599,8 @@ pub(crate) mod tests {
             panic!("startup must reject missing history for a snapshot-only stream");
         };
         assert!(matches!(
-            source.downcast_ref::<ProjectionError<ProjectedNote<1>>>(),
-            Some(ProjectionError::UnprovenReplayRange {
+            source.downcast_ref::<MaterializedViewError<ProjectedNote<1>>>(),
+            Some(MaterializedViewError::UnprovenReplayRange {
                 after: 0,
                 covered_through: 2,
                 retained_events: 0,
@@ -640,7 +679,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            ProjectionError::StaleColumn { row_count: 1, .. }
+            MaterializedViewError::StaleColumn { row_count: 1, .. }
         ));
     }
 
@@ -869,7 +908,7 @@ pub(crate) mod tests {
 
     struct PendingProjection {
         store: Arc<Store<ProjectedNote<1>, PostgresBackend>>,
-        projection: Arc<Projection<ProjectedNote<1>, PostgresViewBackend>>,
+        projection: Arc<MaterializedView<ProjectedNote<1>, PostgresViewBackend>>,
         gate: Arc<PausedDelivery>,
         writing: tokio::task::JoinHandle<()>,
         event: NoteEvent,
@@ -1092,11 +1131,11 @@ pub(crate) mod tests {
             .unwrap();
 
         let mut recovery = control.begin().await.unwrap();
-        event_sorcery::recover_projection::<ProjectedNote<1>>(
-            &mut crate::projection_recovery::PostgresProjectionRecovery {
+        event_sorcery::recover_materialized_view::<ProjectedNote<1>>(
+            &mut crate::projection_recovery::PostgresMaterializedViewRecovery {
                 connection: &mut recovery,
             },
-            &event_sorcery::ProjectionRecoveryMode::RebuildAll,
+            &event_sorcery::MaterializedViewRecoveryMode::RebuildAll,
         )
         .await
         .unwrap();
@@ -1596,11 +1635,11 @@ pub(crate) mod tests {
         pool.close().await;
 
         let error = backend.bootstrap_persistence().await.unwrap_err();
-        let sqlx::Error::Migrate(source) = error else {
+        let PostgresBackendError::Migration(source) = error else {
             panic!("expected a migration error from the closed pool");
         };
         assert!(matches!(
-            *source,
+            source,
             MigrateError::Execute(sqlx::Error::PoolClosed)
         ));
     }
@@ -1625,10 +1664,10 @@ pub(crate) mod tests {
 
         let backend = PostgresBackend { pool: pool.clone() };
         let error = backend.bootstrap_persistence().await.unwrap_err();
-        let sqlx::Error::Migrate(error) = error else {
+        let PostgresBackendError::Migration(error) = error else {
             panic!("expected bootstrap to preserve its migration error");
         };
-        let MigrateError::ExecuteMigration(source, version) = *error else {
+        let MigrateError::ExecuteMigration(source, version) = error else {
             panic!("expected the bootstrap migration to fail");
         };
         assert_eq!(version, MIGRATOR.iter().next().unwrap().version);

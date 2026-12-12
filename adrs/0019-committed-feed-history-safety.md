@@ -1,6 +1,6 @@
 # 0019. Committed-feed history safety
 
-- Status: Proposed
+- Status: Accepted
 - Issue: [#134](https://github.com/dataclique/event-sorcery/issues/134)
 - Builds on [ADR 0014](0014-replayable-multi-aggregate-projections.md)
 

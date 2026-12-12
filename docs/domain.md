@@ -94,12 +94,12 @@ fold, separate from asynchronous effectful `Reactor` handling; see
 ### Materialized View
 
 A persisted projection used for queries. An aggregate-state materialized view
-mirrors one aggregate instance per row. The current `Projection` API,
-parameterized by entity and backend, implements this specialization. `load`
-works through the selected view backend; native SQLite and PostgreSQL backends
-also provide `load_all`, `filter`, catch-up and rebuild. Its breaking rename to
-`MaterializedView` is specified in ADR 0014. The general multi-aggregate
-projection runtime is not yet implemented.
+mirrors one aggregate instance per row. `MaterializedView`, parameterized by
+entity and backend, implements this specialization. `load` works through the
+selected view backend; native SQLite and PostgreSQL backends also provide
+`load_all`, `filter`, catch-up and rebuild. The Rust API rename does not change
+physical tables or stored data. The general multi-aggregate projection runtime
+is not yet implemented.
 
 The event store remains authoritative, but additional derived tables are normal
 in CQRS/event sourcing. Their contents must be reconstructible from durable
@@ -112,7 +112,7 @@ order cannot be recovered from aggregate-local sequence numbers alone.
 
 `cqrs-es` calls the per-aggregate row in a projection's table a "view". The
 library uses `View` only inside the `view_backend` GAT bound; consumers work
-with `Projection` directly.
+with `MaterializedView` directly.
 
 ### View Backend
 
@@ -142,7 +142,7 @@ streams without snapshots retain every event.
 A side-effect handler keyed off events. Reads from one or more aggregates'
 streams and produces effects (commands on other aggregates, external calls).
 Retry with exponential backoff on optimistic-lock conflicts is
-`Projection::react`'s own internal behavior, not a property of reactors in
+`MaterializedView::react`'s own internal behavior, not a property of reactors in
 general -- a bespoke reactor opts into an equivalent retry for transient SQLite
 busy errors via `RetryOnBusy`/`IdempotentReactor` or `retry_with_backoff` (see
 [docs/cqrs.md](cqrs.md#reactors)); one that does neither swallows a busy error
@@ -264,7 +264,7 @@ materialized views may instead use `_view`, consistent with cqrs-es
 state; the event store remains authoritative.
 
 For entities with `type Materialized = Table`,
-`Entity::PROJECTION =
+`Entity::MATERIALIZED_VIEW =
 Table("...")` declares the materialized table name.
 
 ### Domain types in errors
