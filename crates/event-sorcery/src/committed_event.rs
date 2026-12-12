@@ -133,6 +133,9 @@ pub enum EnvelopeDecodeError {
     /// The database driver could not decode a stored envelope field.
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
+    /// An adapter detected an invalid envelope without a SQLx decoding error.
+    #[error("could not decode stored event envelope: {0}")]
+    Decode(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Durable identity of an explicitly activated committed feed.
@@ -207,9 +210,31 @@ impl TryFrom<StoredPosition> for CommittedPosition {
 mod tests {
     use serde_json::json;
 
-    use super::{CommittedPosition, HistoryFault};
+    use super::{CommittedPosition, EnvelopeDecodeError, HistoryFault};
 
     const GENERATION: &str = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
+
+    #[test]
+    fn invalid_envelope_preserves_a_non_sqlx_decode_cause() {
+        let position = CommittedPosition::from_storage(GENERATION.parse().unwrap(), 7).unwrap();
+        let source = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let fault = HistoryFault::InvalidEnvelope {
+            position,
+            source: EnvelopeDecodeError::Decode(Box::new(source)),
+        };
+        let HistoryFault::InvalidEnvelope {
+            position: found,
+            source,
+        } = fault
+        else {
+            panic!("expected an invalid envelope fault");
+        };
+        assert_eq!(found, position);
+        let cause = std::error::Error::source(&source)
+            .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+            .unwrap();
+        assert_eq!(cause.classify(), serde_json::error::Category::Eof);
+    }
 
     #[test]
     fn storage_cursor_preserves_generation_and_positive_position() {

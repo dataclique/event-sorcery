@@ -446,6 +446,10 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 Ok(JobSettlementResult::Fenced)
             }
             SettlementVerdict::Transient(error) => Err(JobRuntimeError::Aggregate(error)),
+            SettlementVerdict::Unconfirmed(error) => Err(JobRuntimeError::SettlementRefused {
+                job_id: *job_id,
+                source: Box::new(SendError::<JobState>::UnexpectedError(error)),
+            }),
             SettlementVerdict::Rejected(error) => Err(JobRuntimeError::SettlementRefused {
                 job_id: *job_id,
                 source: Box::new(error),
@@ -1283,6 +1287,7 @@ where
                 }
                 warn!(?error, %job_id, "ack transient error; retrying settlement");
             }
+            SettlementVerdict::Unconfirmed(error) => return Err(error),
             SettlementVerdict::Rejected(error) => {
                 error!(?error, %job_id, "ack rejected by the job aggregate; giving up");
                 return Ok(());
@@ -1304,6 +1309,8 @@ enum SettlementVerdict {
     Fenced,
     /// The transaction failed for a reason that resending can still resolve.
     Transient(Box<dyn std::error::Error + Send + Sync>),
+    /// Persistence returned an unexpected error; the result cannot be confirmed.
+    Unconfirmed(BoxDynError),
     /// The aggregate refused the command; resending cannot help.
     Rejected(SendError<JobState>),
 }
@@ -1325,6 +1332,7 @@ fn classify_settlement(result: Result<(), SendError<JobState>>) -> SettlementVer
             | AggregateError::AggregateConflict,
         ) => SettlementVerdict::Fenced,
         Err(AggregateError::DatabaseConnectionError(error)) => SettlementVerdict::Transient(error),
+        Err(AggregateError::UnexpectedError(error)) => SettlementVerdict::Unconfirmed(error),
         Err(error) => SettlementVerdict::Rejected(error),
     }
 }
@@ -1506,6 +1514,25 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().to_string(),
             "first attempt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unexpected_settlement_error_is_returned_without_retry() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        let error = retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+            attempts += 1;
+            ready(classify_settlement(Err(AggregateError::UnexpectedError(
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+            ))))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::ConnectionReset
         );
     }
 

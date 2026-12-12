@@ -25,8 +25,8 @@ reads validate the requested interval and boundaries; verification from genesis
 checks the full prefix. Do not infer the outcome of a writer's lost commit
 acknowledgement from a matching event or snapshot.
 
-The [reader contract](../docs/committed-event-reader.md) defines validation,
-backup/restore, and the storage acceptance cases.
+The [reader specification](../SPEC.md#committed-event-reader) defines
+validation, backup/restore, and the storage acceptance cases.
 
 ## Alternatives considered
 

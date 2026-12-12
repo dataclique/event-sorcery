@@ -230,9 +230,10 @@ not part of the library's public API and must not appear in any public bound.
 ### Store / StoreBuilder
 
 `Store<Entity, Backend>` sends commands to typed entity IDs.
-`StoreBuilder<Entity, Backend>` wires the store, its projection when declared,
-and any registered reactors at startup. Backend type parameters have no database
-default; SQLite convenience constructors can still infer their backend.
+`StoreBuilder<Entity, Backend>` wires the store, its declared
+`MaterializedView`, if any, and any registered reactors at startup. Backend type
+parameters have no database default; SQLite convenience constructors can still
+infer their backend.
 
 ## Naming Conventions
 

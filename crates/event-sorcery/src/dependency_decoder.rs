@@ -31,11 +31,20 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
     /// from immutable, versioned inputs. Upcaster selection and transformation must
     /// not depend on the clock, mutable settings, current state, or external effects.
     ///
-    /// Returns an error if two dependencies declare the same stored aggregate type.
+    /// Rejects duplicate dependency aggregate types and upcasters scoped to an
+    /// aggregate type outside the dependency list.
     /// Dependency ID parsers must return a thread-safe error with a static lifetime
     /// so failed decoding can preserve its source. This bound is specific to replay.
     pub fn new(upcasters: Vec<ScopedUpcaster>) -> Result<Self, DependencyDecodeError> {
-        Dependencies::validate(&mut HashSet::new())?;
+        let mut types = HashSet::new();
+        Dependencies::validate(&mut types)?;
+        for upcaster in &upcasters {
+            if !types.contains(upcaster.aggregate_type) {
+                return Err(DependencyDecodeError::UndeclaredUpcasterAggregateType {
+                    aggregate_type: upcaster.aggregate_type,
+                });
+            }
+        }
         Ok(Self {
             upcasters,
             dependencies: PhantomData,
@@ -60,6 +69,12 @@ pub enum DependencyDecodeError {
     /// More than one dependency uses this aggregate type.
     #[error("duplicate dependency aggregate type '{0}'")]
     DuplicateAggregateType(&'static str),
+    /// An upcaster targets an aggregate type absent from the dependency list.
+    #[error("upcaster targets undeclared dependency aggregate type '{aggregate_type}'")]
+    UndeclaredUpcasterAggregateType {
+        /// Stored aggregate type declared by the upcaster.
+        aggregate_type: &'static str,
+    },
     /// The stored ID did not parse as the declared dependency's ID type.
     #[error("invalid dependency ID for {stream:?} at sequence {sequence}")]
     InvalidId {
@@ -79,7 +94,9 @@ pub enum DependencyDecodeError {
         /// Original sequence within the stream.
         sequence: usize,
     },
-    /// The event payload could not be decoded.
+    /// The payload could not deserialize after upcasting. A missing upcaster
+    /// for a legacy JSON shape or unknown event variant can surface here before
+    /// the decoded event's type and version can be compared to the envelope.
     #[error("invalid dependency event payload for {stream:?} at sequence {sequence}")]
     Payload {
         /// Original stored stream, before applying upcasters.
@@ -90,7 +107,8 @@ pub enum DependencyDecodeError {
         #[source]
         source: serde_json::Error,
     },
-    /// The envelope's event type does not match the decoded event.
+    /// The post-upcast envelope type does not match the successfully decoded event.
+    /// If deserialization fails first, the error is [`Self::Payload`].
     #[error(
         "unsupported dependency event type '{event_type}' for {stream:?} at sequence {sequence}"
     )]
@@ -102,7 +120,8 @@ pub enum DependencyDecodeError {
         /// Event type after applying the ordered upcasters.
         event_type: String,
     },
-    /// The envelope version remains unsupported after upcasting.
+    /// The post-upcast envelope version does not match the successfully decoded event.
+    /// If deserialization fails first, the error is [`Self::Payload`].
     #[error(
         "unsupported version '{version}' for '{event_type}' in {stream:?} at sequence {sequence}"
     )]
