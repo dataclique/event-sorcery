@@ -257,6 +257,8 @@
                   initialScript = ''
                     ALTER ROLE event_sorcery_test CREATEDB;
                     CREATE ROLE event_sorcery_feed_test LOGIN;
+                    CREATE ROLE event_sorcery_feed_test_reader NOLOGIN;
+                    GRANT event_sorcery_feed_test_reader TO event_sorcery_feed_test;
                   '';
                 };
 
