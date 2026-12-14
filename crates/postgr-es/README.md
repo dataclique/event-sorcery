@@ -27,8 +27,9 @@ calls `provision_committed_feed` with a maintenance pool, a new database name,
 and an existing non-owner runtime login. The maintenance pool must connect as a
 trusted role with `CREATEDB` or as a superuser. The runtime login needs neither
 privilege. The function installs the framework schema and grants the runtime
-login read access and access to the protected writer routines. Running
-`MIGRATOR` alone does not mark a store as fresh.
+login read access, access to the protected writer routines, and `TEMPORARY` for
+transaction-local projection staging. Running `MIGRATOR` alone does not mark a
+store as fresh.
 
 The owner calls `activate_committed_feed` on the provisioned database before
 starting the application. This creates the feed generation and its empty anchor
@@ -95,6 +96,14 @@ Projected stores require retained event history. Startup uses the same borrowed
 transaction connection for schema reconciliation, projection recovery, and
 registry registration, including with a one-connection pool. A changed schema
 rebuilds the projection; an unchanged schema catches up missing or lagging rows.
+On an active feed, a schema rebuild writes each replacement row to a temporary
+table before taking the feed fence. Under the fence, startup checks the feed
+generation and any new entity or schema registry events. Relevant changes
+require a fresh fold; unrelated appends do not. Publication replaces the live
+rows and records the schema in one transaction. Commit or rollback removes the
+temporary table. The stream list and each stream's replay still use application
+memory, but rebuilt payloads do not accumulate there.
+
 Recovered checkpoints record the captured event maximum, not an update count. A
 replay or registry-write failure rolls back the projection and snapshot changes
 and does not register the new schema version.
@@ -252,12 +261,16 @@ match backend.bootstrap_persistence().await {
 }
 ```
 
-Use one storage schema consistently across all connections in a pool. Ordinary
-non-feed stores can use a nonpublic schema: `bootstrap_persistence` installs the
-original framework bootstrap migration there and keeps its migration ledger
-separate from `public`, even if the database also contains a public feed.
-Provision committed feeds with `provision_committed_feed`. A feed runtime uses
-`public` and must not select another usable application schema first.
+Use one storage schema consistently across all connections in a pool. Bootstrap
+and runtime use the first schema on the application search path containing
+`events`, or the first usable application schema for a new store. To initialize
+an independent tenant, omit existing stores from its initial search path.
+Ordinary non-feed stores can use a nonpublic schema: `bootstrap_persistence`
+installs the original framework bootstrap migration there and keeps its
+migration ledger separate from `public`, even if the database also contains a
+public feed. Provision committed feeds with `provision_committed_feed`. A feed
+runtime uses `public` and must not select another usable application schema
+first.
 
 Public storage requires PostgreSQL 15 or later. `bootstrap_persistence` applies
 all feed migrations in `public`, including a `NULLS NOT DISTINCT` constraint,

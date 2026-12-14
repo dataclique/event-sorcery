@@ -5,7 +5,7 @@ use cqrs_es::persist::{
     PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent, SerializedSnapshot,
 };
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
+use sqlx::{Acquire, AssertSqlSafe, PgPool, Postgres, Transaction};
 use std::future::{Future, ready};
 use std::marker::PhantomData;
 use tokio::sync::Mutex;
@@ -47,17 +47,17 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
     pub(crate) async fn begin(
         pool: &PgPool,
     ) -> Result<(Self, SchemaReconciliation), ReconcileError> {
-        Self::begin_with_head(pool, None).await
+        Self::begin_with_head(pool, begin_recovery_transaction(pool).await?, None).await
     }
 
     async fn begin_with_head(
         pool: &PgPool,
+        mut transaction: Transaction<'static, Postgres>,
         expected_head: Option<event_sorcery::CommittedHead>,
     ) -> Result<(Self, SchemaReconciliation), ReconcileError> {
         use SchemaReconciliation::{Changed, Unchanged};
 
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let mut transaction = begin_recovery_transaction(pool).await?;
         let schema = Box::pin(storage_schema(&mut transaction)).await?;
         if expected_head.is_none()
             && lock_and_reconcile::<Entity>(
@@ -104,7 +104,8 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         ))
         .await?;
         if let Some(expected) = expected_head
-            && (schema != "public" || active_head(&mut transaction).await? != Some(expected))
+            && (schema != "public"
+                || !fold_inputs_current::<Entity>(&mut transaction, expected).await?)
         {
             return Err(staged_projection_changed());
         }
@@ -193,10 +194,24 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             }
             probe.rollback().await?;
 
-            let mut snapshot = pool
-                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                .await?;
-            let head = if schema == "public" {
+            // Replay reads immutable event prefixes through each stream's captured maximum.
+            // READ COMMITTED lets the final fence see any appends since the initial head.
+            let mut snapshot = begin_recovery_transaction(pool).await?;
+            let selected = Box::pin(storage_schema(&mut snapshot)).await?;
+            if schema != selected {
+                return Err(
+                    PersistenceError::UnknownError(Box::new(RecoverySchemaChanged {
+                        original: schema,
+                        retry: selected,
+                    }))
+                    .into(),
+                );
+            }
+            let head = if schema == "public"
+                && sqlx::query_scalar::<_, bool>("SELECT public.has_committed_feed_metadata()")
+                    .fetch_one(&mut *snapshot)
+                    .await?
+            {
                 active_head(&mut snapshot).await?
             } else {
                 None
@@ -220,17 +235,15 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                     connection: &mut snapshot,
                     schema: &schema,
                 },
-                rows: Vec::new(),
             };
             event_sorcery::recover_materialized_view::<Entity>(&mut staged, &RebuildAll)
                 .await
                 .map_err(recovery_error)?;
-            let rows = staged.rows;
-            snapshot.commit().await?;
 
             let Table(table) = Entity::MATERIALIZED_VIEW;
             let target = view_table(&schema, table);
-            let mut available = pool.begin().await?;
+            // Release the preflight lock at the savepoint before taking the feed fence.
+            let mut available = snapshot.begin().await?;
             sqlx::query(AssertSqlSafe(format!(
                 "LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE"
             )))
@@ -238,15 +251,16 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             .await?;
             available.rollback().await?;
 
-            let (mut recovery, _) = match Box::pin(Self::begin_with_head(pool, Some(head))).await {
-                Ok(result) => result,
-                Err(ReconcileError::Persistence(PersistenceError::UnknownError(source)))
-                    if source.is::<StagedProjectionChanged>() =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+            let (mut recovery, _) =
+                match Box::pin(Self::begin_with_head(pool, snapshot, Some(head))).await {
+                    Ok(result) => result,
+                    Err(ReconcileError::Persistence(PersistenceError::UnknownError(source)))
+                        if source.is::<StagedProjectionChanged>() =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
             match sqlx::query(AssertSqlSafe(format!(
                 "LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE NOWAIT"
             )))
@@ -269,13 +283,12 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {target}")))
                 .execute(&mut *recovery.transaction)
                 .await?;
-            let mut storage = PostgresMaterializedViewRecovery {
-                connection: &mut recovery.transaction,
-                schema: &schema,
-            };
-            for row in rows {
-                row.publish(&mut storage, Entity::MATERIALIZED_VIEW).await?;
-            }
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {target} (view_id, version, payload)
+                 SELECT view_id, version, payload FROM pg_temp.es_staged_projection"
+            )))
+            .execute(&mut *recovery.transaction)
+            .await?;
             return recovery.finish().await;
         }
         Err(staged_projection_changed())
@@ -325,12 +338,62 @@ fn recovery_error<Entity: EventSourced>(
     error: event_sorcery::MaterializedViewError<Entity>,
 ) -> ReconcileError {
     match error {
+        event_sorcery::MaterializedViewError::UnprovenSnapshotHistory(source) => source,
         event_sorcery::MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
         event_sorcery::MaterializedViewError::Persistence(source) => {
             ReconcileError::Persistence(source)
         }
         other => PersistenceError::UnknownError(Box::new(other)).into(),
     }
+}
+
+async fn fold_inputs_current<Entity: EventSourced>(
+    connection: &mut sqlx::PgConnection,
+    expected: event_sorcery::CommittedHead,
+) -> Result<bool, ReconcileError> {
+    use event_sorcery::CommittedHead::{At, Empty};
+
+    let Some(current) = active_head(connection).await? else {
+        return Ok(false);
+    };
+    if current == expected {
+        return Ok(true);
+    }
+    let At(cursor) = current else {
+        return Ok(false);
+    };
+    let (generation, through) = cursor
+        .into_storage()
+        .map_err(|source| PersistenceError::UnknownError(Box::new(source)))?;
+    let after = match expected {
+        Empty {
+            generation: previous,
+        } if previous == event_sorcery::FeedGeneration::from_storage(generation) => 0,
+        At(previous) => {
+            let (prior_generation, position) = previous
+                .into_storage()
+                .map_err(|source| PersistenceError::UnknownError(Box::new(source)))?;
+            if prior_generation != generation || position >= through {
+                return Ok(false);
+            }
+            position
+        }
+        _ => return Ok(false),
+    };
+    // RebuildAll reads only this entity's streams. Registry changes can alter
+    // reconciliation independently, so include them in the same fenced check.
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM public.committed_events
+         WHERE generation = $1::text::uuid AND position > $2 AND position <= $3
+           AND aggregate_type IN ($4, $5))",
+    )
+    .bind(generation.to_string())
+    .bind(after)
+    .bind(through)
+    .bind(Entity::AGGREGATE_TYPE)
+    .bind(SchemaRegistry::AGGREGATE_TYPE)
+    .fetch_one(connection)
+    .await?)
 }
 
 async fn active_head(
@@ -553,6 +616,51 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn staged_publication_accepts_only_unrelated_feed_progress(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let head = repository.committed_head().await.unwrap();
+        repository
+            .enqueue(event_sorcery::JobSeed::new(
+                event_sorcery::JobId::new(),
+                "other",
+                json!({}),
+                0,
+            ))
+            .await
+            .unwrap();
+        let (recovery, _) = PostgresRecovery::<Note<1>>::begin_with_head(
+            &pool,
+            begin_recovery_transaction(&pool).await.unwrap(),
+            Some(head),
+        )
+        .await
+        .unwrap();
+        recovery.transaction.rollback().await.unwrap();
+        seed_snapshot(&pool).await;
+        let result = PostgresRecovery::<Note<2>>::begin_with_head(
+            &pool,
+            begin_recovery_transaction(&pool).await.unwrap(),
+            Some(head),
+        )
+        .await;
+        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) = result
+        else {
+            panic!("the entity and registry both advanced");
+        };
+        assert!(source.is::<StagedProjectionChanged>());
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn staged_publication_restarts_if_the_registry_is_already_current(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
@@ -571,6 +679,7 @@ mod tests {
             .unwrap();
         let result = Box::pin(PostgresRecovery::<Note<1>>::begin_with_head(
             &pool,
+            begin_recovery_transaction(&pool).await.unwrap(),
             Some(head),
         ))
         .await;
@@ -608,6 +717,7 @@ mod tests {
             Duration::from_secs(2),
             Box::pin(PostgresRecovery::<Note<1>>::begin_with_head(
                 &pool,
+                begin_recovery_transaction(&pool).await.unwrap(),
                 Some(head),
             )),
         )

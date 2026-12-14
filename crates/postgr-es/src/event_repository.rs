@@ -881,6 +881,49 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn empty_search_path_schema_does_not_hide_an_existing_store(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let id = "existing".to_owned();
+        let store =
+            StoreBuilder::<RecordedValues, _>::with_backend(PostgresBackend { pool: pool.clone() })
+                .build()
+                .await
+                .unwrap();
+        store.send(&id, "first".to_owned()).await.unwrap();
+        sqlx::query("CREATE SCHEMA empty_first")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let alternate = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(
+                pool.connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("search_path", "empty_first,public")]),
+            )
+            .await
+            .unwrap();
+        let backend = PostgresBackend { pool: alternate };
+        backend.bootstrap_persistence().await.unwrap();
+        let parallel: bool = sqlx::query_scalar("SELECT to_regclass('empty_first.events') IS NOT NULL OR to_regclass('empty_first._sqlx_migrations') IS NOT NULL")
+            .fetch_one(&pool).await.unwrap();
+        assert!(!parallel);
+        let restarted = StoreBuilder::<RecordedValues, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted.load(&id).await.unwrap().unwrap().values,
+            ["first"]
+        );
+        restarted.send(&id, "second".to_owned()).await.unwrap();
+        assert_eq!(
+            store.load(&id).await.unwrap().unwrap().values,
+            ["first", "second"]
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn non_feed_store_preserves_the_configured_schema(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::raw_sql(

@@ -175,6 +175,7 @@ pub async fn provision_committed_feed(
     let role_identifier = indexed_query::quote_identifier(runtime_role);
     let grants = format!(
         "REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+         GRANT TEMPORARY ON DATABASE {database_identifier} TO {role_identifier};
          GRANT USAGE ON SCHEMA public TO {role_identifier};
          GRANT SELECT ON public.events, public.snapshots, public.committed_events,
              public.committed_feed_anchor, public.committed_feed_lifecycle,
@@ -241,7 +242,14 @@ pub(crate) async fn verify_runtime_feed(pool: &sqlx::PgPool) -> Result<(), OpenF
     let mut transaction = repository.read_snapshot().await?;
     validate_runtime_feed_access(&mut transaction).await?;
     verify_active_feed(&mut transaction).await?;
-    if storage_schema(&mut transaction).await? != "public" {
+    let alternate: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT name <> 'public'
+         FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY AS path(name, ordinal)
+         WHERE name <> 'pg_catalog' ORDER BY ordinal LIMIT 1), false)",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    if alternate || storage_schema(&mut transaction).await? != "public" {
         return Err(OpenFeedError::IncompatibleWriter);
     }
     transaction.commit().await?;
@@ -354,6 +362,7 @@ async fn has_restricted_feed_access(
         SELECT EXISTS (
             SELECT FROM runtime
             WHERE pg_catalog.has_schema_privilege(runtime.oid, 'public', 'USAGE')
+              AND pg_catalog.has_database_privilege(runtime.oid, pg_catalog.current_database(), 'TEMPORARY')
         ) AND pg_catalog.to_regclass('public.job_queue_projection') IS NOT NULL
         AND NOT EXISTS (
             SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS required(privilege)
@@ -411,7 +420,12 @@ pub(crate) async fn application_schema(
     sqlx::query_scalar(
         "SELECT path.schema::text FROM pg_catalog.unnest(pg_catalog.current_schemas(false))
              WITH ORDINALITY AS path(schema, position)
-         WHERE path.schema <> 'pg_catalog' ORDER BY path.position LIMIT 1",
+         WHERE path.schema <> 'pg_catalog'
+         ORDER BY EXISTS (
+             SELECT FROM pg_catalog.pg_class relation
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+             WHERE namespace.nspname = path.schema AND relation.relname = 'events'
+         ) DESC, path.position LIMIT 1",
     )
     .fetch_optional(connection)
     .await
