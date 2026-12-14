@@ -1,8 +1,9 @@
-# Event Sorcery engineering guide
+# AGENTS.md
 
-Read `../AGENTS.md` first in the Data Clique workspace. It owns the shared
-engineering, issue tracking, delivery and testing rules. This file covers Event
-Sorcery's additional requirements. `CLAUDE.md` is a symlink to this file.
+Read the
+[Data Clique engineering standards](https://github.com/dataclique/workspace/blob/master/AGENTS.md)
+(`../AGENTS.md` in the workspace) first. This file covers Event Sorcery
+contracts, commands and exceptions.
 
 Keep this file under 40,000 characters. Check with `wc -c AGENTS.md` after
 edits. Condense examples and explanations before shortening rules.
