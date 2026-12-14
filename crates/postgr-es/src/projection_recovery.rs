@@ -1,7 +1,6 @@
 //! PostgreSQL I/O for the shared materialized-view replay algorithm.
 
 use sqlx::{AssertSqlSafe, PgConnection};
-use std::future::{Future, ready};
 use std::num::NonZeroU64;
 
 use event_sorcery::{
@@ -20,28 +19,8 @@ pub(crate) struct PostgresMaterializedViewRecovery<'connection> {
 }
 
 pub(crate) struct StagedProjection<'connection> {
-    /// Read-only snapshot from which the replacement is folded.
+    /// Transaction holding the private replacement until publication.
     pub(crate) source: PostgresMaterializedViewRecovery<'connection>,
-    /// Rebuilt rows to publish after checking the source boundary.
-    pub(crate) rows: Vec<StagedProjectionRow>,
-}
-
-pub(crate) struct StagedProjectionRow {
-    aggregate_id: String,
-    sequence: NonZeroU64,
-    payload: String,
-}
-
-impl StagedProjectionRow {
-    pub(crate) async fn publish(
-        self,
-        storage: &mut PostgresMaterializedViewRecovery<'_>,
-        table: Table,
-    ) -> Result<(), sqlx::Error> {
-        storage
-            .save(table, &self.aggregate_id, self.sequence, &self.payload)
-            .await
-    }
 }
 
 impl MaterializedViewRecoveryStorage for StagedProjection<'_> {
@@ -55,12 +34,19 @@ impl MaterializedViewRecoveryStorage for StagedProjection<'_> {
             .await
     }
 
-    fn reset(
+    async fn reset(
         &mut self,
         _table: Table,
         _mode: &MaterializedViewRecoveryMode,
-    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
-        ready(Ok(()))
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "CREATE TEMP TABLE es_staged_projection (
+            view_id text PRIMARY KEY, version bigint NOT NULL, payload jsonb NOT NULL
+        ) ON COMMIT DROP",
+        )
+        .execute(&mut *self.source.connection)
+        .await?;
+        Ok(())
     }
 
     async fn streams(
@@ -96,19 +82,25 @@ impl MaterializedViewRecoveryStorage for StagedProjection<'_> {
             .await
     }
 
-    fn save(
+    async fn save(
         &mut self,
         _table: Table,
         aggregate_id: &str,
         sequence: NonZeroU64,
         payload: &str,
-    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
-        self.rows.push(StagedProjectionRow {
-            aggregate_id: aggregate_id.to_owned(),
-            sequence,
-            payload: payload.to_owned(),
-        });
-        ready(Ok(()))
+    ) -> Result<(), sqlx::Error> {
+        let version = i64::try_from(sequence.get())
+            .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
+        sqlx::query(
+            "INSERT INTO pg_temp.es_staged_projection (view_id, version, payload)
+                     VALUES ($1, $2, $3::jsonb)",
+        )
+        .bind(aggregate_id)
+        .bind(version)
+        .bind(payload)
+        .execute(&mut *self.source.connection)
+        .await?;
+        Ok(())
     }
 }
 

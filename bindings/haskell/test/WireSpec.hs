@@ -142,6 +142,12 @@ spec = describe "engine wire format" $ do
       decodeEngineError 42 unmodelledCode
         `shouldBe` Right (UnknownEngineError 42)
 
+    it "distinguishes a possibly committed settlement from a refusal" $
+      decodeEngineError
+        8
+        (ByteString.pack [131, 1, 8, 120, 26] <> "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+        `shouldBe` Right (SettlementUnknown wireJobId)
+
     it "job-refusal detail" $
       decodeEngineError 3 jobRefusal
         `shouldBe` Right
