@@ -19,7 +19,6 @@ names and check existing usage before introducing a new term.
   services and schema registration.
 - [SQLx](docs/sqlx.md) covers offline builds, query macros and the `.sqlx/`
   cache.
-- [Type-driven TDD](docs/ttdd.md) describes the development workflow.
 
 Record significant, unsettled architecture choices in
 `adrs/<index>-<proposal-name>.md`. Summarize the proposal and wait for review

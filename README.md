@@ -83,8 +83,6 @@ manifest). Run both examples' formatting, linting, tests, and demos with
   what's covered, the prerequisites, and the safe per-kind cutover.
 - [`docs/sqlx.md`](docs/sqlx.md) — `SQLX_OFFLINE`, `query!` vs runtime queries,
   regenerating the query cache.
-- [`docs/ttdd.md`](docs/ttdd.md) — type-driven TDD methodology used in this
-  project.
 
 ## Development
 
