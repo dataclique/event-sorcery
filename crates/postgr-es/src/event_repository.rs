@@ -881,6 +881,46 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn unrelated_events_index_does_not_redirect_bootstrap(pool: PgPool) {
+        sqlx::raw_sql(
+            "CREATE SCHEMA tenant;
+                       CREATE SCHEMA reporting;
+                       CREATE TABLE reporting.activity (id bigint);
+                       CREATE INDEX events ON reporting.activity (id);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let tenant = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(
+                pool.connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("search_path", "tenant,reporting")]),
+            )
+            .await
+            .unwrap();
+        let backend = PostgresBackend { pool: tenant };
+        backend.bootstrap_persistence().await.unwrap();
+        let store = StoreBuilder::<RecordedValues, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+        store
+            .send(&"fixture".to_owned(), "tenant event".to_owned())
+            .await
+            .unwrap();
+        let stored: (i64, bool) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM tenant.events WHERE aggregate_id = 'fixture'),
+            to_regclass('reporting._sqlx_migrations') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (1, false));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn empty_search_path_schema_does_not_hide_an_existing_store(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let id = "existing".to_owned();
