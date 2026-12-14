@@ -93,9 +93,9 @@ pub(crate) async fn activate_fresh_feed(
     )
     .fetch_one(&mut **transaction)
     .await?;
-    sqlx::query("INSERT INTO public.committed_feed_anchor (generation) VALUES ($1::text::uuid)")
+    sqlx::query("INSERT INTO public.committed_feed_anchor (generation) VALUES ($1::text::uuid) RETURNING singleton")
         .bind(&generation)
-        .execute(&mut **transaction)
+        .fetch_one(&mut **transaction)
         .await?;
     let generation = generation.parse().map_err(sqlx::Error::decode)?;
     Ok(FeedGeneration::from_storage(generation))
@@ -356,7 +356,7 @@ async fn has_restricted_feed_access(
             WHERE pg_catalog.has_schema_privilege(runtime.oid, 'public', 'USAGE')
         ) AND pg_catalog.to_regclass('public.job_queue_projection') IS NOT NULL
         AND NOT EXISTS (
-            SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE']) AS required(privilege)
+            SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS required(privilege)
             WHERE NOT pg_catalog.has_table_privilege(
                 (SELECT oid FROM runtime),
                 pg_catalog.to_regclass('public.job_queue_projection'),
@@ -777,9 +777,13 @@ pub(crate) async fn read_head<'connection>(
                    EXISTS (SELECT 1 FROM public.committed_events
                            WHERE generation = anchor.generation
                              AND position > COALESCE(anchor.position, 0))
-                   OR EXISTS (SELECT 1 FROM public.committed_events
-                              WHERE anchor.generation IS NULL OR generation < anchor.generation
-                                 OR generation > anchor.generation)
+                   OR EXISTS (
+                       SELECT FROM (
+                           (SELECT generation FROM public.committed_events ORDER BY generation LIMIT 1)
+                           UNION ALL
+                           (SELECT generation FROM public.committed_events ORDER BY generation DESC LIMIT 1)
+                       ) extremes WHERE extremes.generation IS DISTINCT FROM anchor.generation
+                   )
             FROM (VALUES (TRUE)) AS singleton(present)
             LEFT JOIN public.committed_feed_lifecycle lifecycle ON lifecycle.singleton = singleton.present
             LEFT JOIN public.committed_feed_anchor anchor ON anchor.singleton = singleton.present
@@ -898,6 +902,20 @@ mod tests {
         ));
 
         let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
+        sqlx::query("REVOKE DELETE ON public.job_queue_projection FROM event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        let reopened = PostgresBackend::open_committed_feed(runtime.clone()).await;
+        sqlx::query("GRANT DELETE ON public.job_queue_projection TO event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reopened,
+            Err(crate::OpenFeedError::IncompatibleWriter)
+        ));
+
         sqlx::raw_sql("CREATE SCHEMA other_storage; GRANT USAGE ON SCHEMA other_storage TO event_sorcery_feed_test")
             .execute(&owner).await.unwrap();
         let alternate = PgPoolOptions::new()
@@ -1497,6 +1515,78 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn suppressed_anchor_insert_keeps_activation_retryable(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES;
+             CREATE FUNCTION skip_anchor() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END; $$;
+             CREATE TRIGGER skip_anchor BEFORE INSERT ON public.committed_feed_anchor
+                 FOR EACH ROW EXECUTE FUNCTION skip_anchor();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        let result = super::activate_fresh_feed(&mut activation).await;
+        activation.rollback().await.unwrap();
+        assert!(matches!(
+            result,
+            Err(super::ActivateFeedError::Storage(sqlx::Error::RowNotFound))
+        ));
+        sqlx::query("DROP TRIGGER skip_anchor ON public.committed_feed_anchor")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut retry = pool.begin().await.unwrap();
+        let generation = super::activate_fresh_feed(&mut retry).await.unwrap();
+        retry.commit().await.unwrap();
+        assert_eq!(
+            PostgresEventRepository { pool }
+                .committed_head()
+                .await
+                .unwrap(),
+            CommittedHead::Empty { generation }
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn suppressed_anchor_update_rolls_back_enqueue(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION skip_anchor() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END; $$;
+             CREATE TRIGGER skip_anchor BEFORE UPDATE ON public.committed_feed_anchor
+                 FOR EACH ROW EXECUTE FUNCTION skip_anchor();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let result = repository
+            .enqueue(JobSeed::new(JobId::new(), "fixture", json!({}), 0))
+            .await;
+        let stored: (i64, i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM public.events),
+                    (SELECT count(*) FROM public.committed_events),
+                    (SELECT count(*) FROM public.job_queue_projection),
+                    position FROM public.committed_feed_anchor WHERE singleton",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (0, 0, 0, None), "enqueue result: {result:?}");
+        let cqrs_es::persist::PersistenceError::ConnectionError(cause) = result.unwrap_err() else {
+            panic!("expected a feed append error");
+        };
+        let error = cause.downcast_ref::<sqlx::Error>().unwrap();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn fenced_append_rolls_back_when_storage_skips_the_reference(pool: PgPool) {
         provision_committed_job_feed(&pool).await;
         sqlx::raw_sql(
@@ -1723,6 +1813,31 @@ mod tests {
             serde_json::to_value(cursor).unwrap(),
             json!({"generation": generation, "position": 9})
         );
+
+        for other in [
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ] {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query(
+                "INSERT INTO public.committed_events
+                         (generation, position, aggregate_type, aggregate_id, sequence)
+                         SELECT $1::text::uuid, 1, aggregate_type, aggregate_id, sequence
+                         FROM public.events WHERE aggregate_id = $2",
+            )
+            .bind(other)
+            .bind(second.to_string())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+            assert!(matches!(
+                super::read_head(&mut *transaction).await,
+                Err(CommittedReadError::IncompleteHistory(
+                    HistoryFault::InvalidMetadata
+                ))
+            ));
+            transaction.rollback().await.unwrap();
+        }
 
         sqlx::query(insert_reference)
             .bind(second.to_string())
