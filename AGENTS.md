@@ -68,8 +68,9 @@ way without leaking private types or duplicating domain logic.
   `{Action}er` trait describes the action, `{Domain}Service` implements it and
   `{Domain}Manager` orchestrates it. Log command execution in the handler, where
   the aggregate state is available, not at call sites.
-- Handle arithmetic failures explicitly in event handlers and projections. Never
-  substitute a fallback value for a failed calculation or conversion.
+- Use checked arithmetic in event handlers and projections. Return an error if a
+  calculation or conversion exceeds its range or loses precision. Never clamp,
+  saturate or substitute a fallback value.
 - Name projection tables with `_projection`. Simple materialized views may use
   `_view`. Enforce consistent state with database constraints. Use views or
   generated columns rather than independently storing computable values.
