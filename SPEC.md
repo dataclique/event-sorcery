@@ -480,17 +480,19 @@ pub trait Projection: Dependent {
 
     fn apply(
         &self,
-        current: &Self::Payload,
+        current: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error>;
 }
 ```
 
-`Default` is the empty read model. The fold uses only its payload, the typed
-event, and the registered immutable configuration. It must not read clocks,
-query current aggregates, dispatch commands or perform I/O. Ordinary reactors
-are not invoked during catch-up or rebuild. Reactor notifications may wake the
-processor but never determine order.
+`Default` is the empty read model. `apply` takes ownership of the current
+payload so it can reuse allocations. A failed fold discards the candidate
+without publishing it. The fold uses only its payload, the typed event, and the
+registered immutable configuration. It must not read clocks, query current
+aggregates, dispatch commands or perform I/O. Ordinary reactors are not invoked
+during catch-up or rebuild. Reactor notifications may wake the processor but
+never determine order.
 
 The framework loads and validates every reference and envelope before filtering.
 An undeclared aggregate type is irrelevant. For a declared type, parse the
