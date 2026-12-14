@@ -419,7 +419,11 @@ pub(crate) mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const MATERIALIZED_VIEW: Table = Table("note_projection");
+        const MATERIALIZED_VIEW: Table = if VERSION == 3 {
+            Table("es_staged_projection")
+        } else {
+            Table("note_projection")
+        };
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let NoteEvent::Written { text } = event;
@@ -1271,6 +1275,43 @@ pub(crate) mod tests {
                 .expect("projection startup must not stall unrelated settlement")
                 .unwrap(),
             event_sorcery::JobSettlementResult::Applied
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn staged_rebuild_publishes_to_a_table_named_like_the_spool(pool: PgPool) {
+        let control = projected_pool(pool).await;
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut activation = control.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        seed_projected(&control).await;
+        sqlx::raw_sql(
+            "ALTER TABLE note_projection RENAME TO es_staged_projection;
+                       DELETE FROM public.es_staged_projection;",
+        )
+        .execute(&control)
+        .await
+        .unwrap();
+        let rebuilt = PostgresBackend {
+            pool: control.clone(),
+        }
+        .reconcile_materialized::<ProjectedNote<3>>()
+        .await
+        .unwrap();
+        assert_eq!(
+            rebuilt
+                .load(&"projected".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .history,
+            ["first", "second"]
         );
     }
 

@@ -425,6 +425,7 @@ pub(crate) async fn application_schema(
              SELECT FROM pg_catalog.pg_class relation
              JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
              WHERE namespace.nspname = path.schema AND relation.relname = 'events'
+               AND relation.relkind IN ('r', 'p')
          ) DESC, path.position LIMIT 1",
     )
     .fetch_optional(connection)
