@@ -1135,7 +1135,11 @@ stable for ABI major version 0:
 |    5 | `INVALID_STATE`       | redacted UTF-8 text                                |
 |    6 | `RESOURCE_LIMIT`      | `[resource, observed, limit]`                      |
 |    7 | `ABI_MISMATCH`        | `abi-version-detail`                               |
+|    8 | `SETTLEMENT_UNKNOWN`  | job ID as UTF-8 text                               |
 |  100 | `PANIC`               | `null`                                             |
+
+`SETTLEMENT_UNKNOWN` means a job settlement might have committed. Callers MUST
+NOT automatically retry it or treat it as a definite `JOB_REFUSAL`.
 
 ```cddl
 abi-version-detail = [expected_major: uint, minimum_minor: uint,

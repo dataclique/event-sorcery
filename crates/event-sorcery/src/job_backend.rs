@@ -171,6 +171,15 @@ pub enum JobRuntimeError<BackendError> {
     /// cqrs-es could not load or persist the job aggregate.
     #[error("job aggregate operation failed: {0}")]
     Aggregate(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The settlement may have committed. Do not retry it automatically.
+    #[error("job {job_id} settlement outcome is unknown: {source}")]
+    SettlementUnknown {
+        /// Job whose outcome could not be confirmed.
+        job_id: JobId,
+        /// Backend failure while awaiting commit acknowledgement.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The job aggregate refused the settlement, so resending it cannot help.
     ///
     /// Distinct from [`Self::Aggregate`], which carries the infrastructure
@@ -446,6 +455,14 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 Ok(JobSettlementResult::Fenced)
             }
             SettlementVerdict::Transient(error) => Err(JobRuntimeError::Aggregate(error)),
+            SettlementVerdict::Unconfirmed(source)
+                if Backend::settlement_outcome_unknown(source.as_ref()) =>
+            {
+                Err(JobRuntimeError::SettlementUnknown {
+                    job_id: *job_id,
+                    source,
+                })
+            }
             SettlementVerdict::Unconfirmed(error) => Err(JobRuntimeError::SettlementRefused {
                 job_id: *job_id,
                 source: Box::new(SendError::<JobState>::UnexpectedError(error)),

@@ -2488,7 +2488,7 @@ mod tests {
     async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
         provision_committed_job_feed(&pool).await;
         let job = JobId::new();
-        let result = without_commit_response(&pool, async |writer_pool| {
+        let result = without_commit_response(&pool, 0, async |writer_pool| {
             PostgresEventRepository { pool: writer_pool }
                 .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
                 .await
@@ -2503,7 +2503,7 @@ mod tests {
         provision_committed_job_feed(&pool).await;
         let job = JobId::new();
         let seed = JobSeed::new(job, "ack-lost", json!({}), 0);
-        let result = without_commit_response(&pool, async |writer_pool| {
+        let result = without_commit_response(&pool, 0, async |writer_pool| {
             PostgresBackend { pool: writer_pool }
                 .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
                 .await
@@ -2526,7 +2526,7 @@ mod tests {
             .await
             .unwrap();
 
-        let result = without_commit_response(&pool, async |writer_pool| {
+        let result = without_commit_response(&pool, 0, async |writer_pool| {
             PostgresBackend { pool: writer_pool }
                 .claim(&job_key, |read| {
                     plan_test_claim(&job_key, read, 0, 1_000, 2)
@@ -2547,8 +2547,43 @@ mod tests {
         .await;
     }
 
-    async fn without_commit_response<Output>(
+    #[sqlx::test(migrations = false)]
+    async fn lost_settlement_acknowledgement_is_not_a_refusal(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let jobs = event_sorcery::JobRuntime::build(PostgresBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let job = JobId::new();
+        PostgresEventRepository { pool: pool.clone() }
+            .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+            .await
+            .unwrap();
+        let event_sorcery::JobClaimResult::Claimed(claim) =
+            jobs.claim_job(job, "ack-lost", 0, 1000, 2).await.unwrap()
+        else {
+            panic!("fixture must be claimed");
+        };
+        // Pass the queue startup COMMIT, then drop the settlement acknowledgement.
+        let error = without_commit_response(&pool, 1, async |writer_pool| {
+            let runtime = event_sorcery::JobRuntime::build(PostgresBackend { pool: writer_pool })
+                .await
+                .unwrap();
+            runtime.acknowledge_job(claim.handle).await.unwrap_err()
+        })
+        .await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.events WHERE aggregate_id = $1 AND event_type = 'JobSucceeded'")
+            .bind(job.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 1);
+        let event_sorcery::JobRuntimeError::SettlementUnknown { job_id, source } = error else {
+            panic!("expected an unknown settlement, got {error:?}");
+        };
+        assert_eq!(job_id, job);
+        assert!(source.is::<crate::UnknownCommitOutcome>());
+    }
+
+    pub(crate) async fn without_commit_response<Output>(
         pool: &PgPool,
+        commits_to_pass: usize,
         write: impl AsyncFnOnce(PgPool) -> Output,
     ) -> Output {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -2567,12 +2602,17 @@ mod tests {
             let upstream_port = upstream.get_port();
             if let Some(directory) = upstream.get_socket() {
                 let socket = directory.join(format!(".s.PGSQL.{upstream_port}"));
-                lose_commit_response(client, UnixStream::connect(socket).await.unwrap()).await
+                lose_commit_response(
+                    client,
+                    UnixStream::connect(socket).await.unwrap(),
+                    commits_to_pass,
+                )
+                .await
             } else {
                 let server = TcpStream::connect((upstream.get_host(), upstream_port))
                     .await
                     .unwrap();
-                lose_commit_response(client, server).await
+                lose_commit_response(client, server, commits_to_pass).await
             }
         };
         let client = async {
@@ -2648,6 +2688,7 @@ mod tests {
     async fn lose_commit_response(
         client: TcpStream,
         server: impl AsyncRead + AsyncWrite + Unpin,
+        mut commits_to_pass: usize,
     ) -> io::Result<()> {
         let (mut requests, mut responses) = client.into_split();
         let (mut incoming, mut outgoing) = io::split(server);
@@ -2666,7 +2707,10 @@ mod tests {
                     let mut body = vec![0; size];
                     incoming.read_exact(&mut body).await?;
                     if tag == b'C' && body == b"COMMIT\0" {
-                        return Ok(());
+                        if commits_to_pass == 0 {
+                            return Ok(());
+                        }
+                        commits_to_pass -= 1;
                     }
                     responses.write_u8(tag).await?;
                     responses.write_u32(length).await?;

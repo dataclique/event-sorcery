@@ -280,6 +280,7 @@ data EngineError
   = MalformedInput
   | OptimisticConflict ConflictDetail
   | JobRefused JobRefusalDetail
+  | SettlementUnknown JobId
   | StorageFailure Text
   | InvalidState Text
   | ResourceLimitExceeded ResourceLimitDetail

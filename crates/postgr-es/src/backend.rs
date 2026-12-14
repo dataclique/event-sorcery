@@ -76,6 +76,10 @@ impl EventBackend for PostgresBackend {
     type EventRepo = PostgresStoreRepository;
     type Error = PostgresBackendError;
 
+    fn settlement_outcome_unknown(source: &(dyn std::error::Error + 'static)) -> bool {
+        source.is::<crate::UnknownCommitOutcome>()
+    }
+
     fn event_repo(&self, policy: CompactionPolicy) -> Self::EventRepo {
         PostgresStoreRepository {
             repository: PostgresEventRepository {
