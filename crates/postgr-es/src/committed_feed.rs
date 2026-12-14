@@ -93,9 +93,9 @@ pub(crate) async fn activate_fresh_feed(
     )
     .fetch_one(&mut **transaction)
     .await?;
-    sqlx::query("INSERT INTO public.committed_feed_anchor (generation) VALUES ($1::text::uuid)")
+    sqlx::query("INSERT INTO public.committed_feed_anchor (generation) VALUES ($1::text::uuid) RETURNING singleton")
         .bind(&generation)
-        .execute(&mut **transaction)
+        .fetch_one(&mut **transaction)
         .await?;
     let generation = generation.parse().map_err(sqlx::Error::decode)?;
     Ok(FeedGeneration::from_storage(generation))
@@ -175,6 +175,7 @@ pub async fn provision_committed_feed(
     let role_identifier = indexed_query::quote_identifier(runtime_role);
     let grants = format!(
         "REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+         GRANT TEMPORARY ON DATABASE {database_identifier} TO {role_identifier};
          GRANT USAGE ON SCHEMA public TO {role_identifier};
          GRANT SELECT ON public.events, public.snapshots, public.committed_events,
              public.committed_feed_anchor, public.committed_feed_lifecycle,
@@ -241,7 +242,14 @@ pub(crate) async fn verify_runtime_feed(pool: &sqlx::PgPool) -> Result<(), OpenF
     let mut transaction = repository.read_snapshot().await?;
     validate_runtime_feed_access(&mut transaction).await?;
     verify_active_feed(&mut transaction).await?;
-    if storage_schema(&mut transaction).await? != "public" {
+    let alternate: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT name <> 'public'
+         FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY AS path(name, ordinal)
+         WHERE name <> 'pg_catalog' ORDER BY ordinal LIMIT 1), false)",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    if alternate || storage_schema(&mut transaction).await? != "public" {
         return Err(OpenFeedError::IncompatibleWriter);
     }
     transaction.commit().await?;
@@ -354,9 +362,10 @@ async fn has_restricted_feed_access(
         SELECT EXISTS (
             SELECT FROM runtime
             WHERE pg_catalog.has_schema_privilege(runtime.oid, 'public', 'USAGE')
+              AND pg_catalog.has_database_privilege(runtime.oid, pg_catalog.current_database(), 'TEMPORARY')
         ) AND pg_catalog.to_regclass('public.job_queue_projection') IS NOT NULL
         AND NOT EXISTS (
-            SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE']) AS required(privilege)
+            SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS required(privilege)
             WHERE NOT pg_catalog.has_table_privilege(
                 (SELECT oid FROM runtime),
                 pg_catalog.to_regclass('public.job_queue_projection'),
@@ -411,7 +420,12 @@ pub(crate) async fn application_schema(
     sqlx::query_scalar(
         "SELECT path.schema::text FROM pg_catalog.unnest(pg_catalog.current_schemas(false))
              WITH ORDINALITY AS path(schema, position)
-         WHERE path.schema <> 'pg_catalog' ORDER BY path.position LIMIT 1",
+         WHERE path.schema <> 'pg_catalog'
+         ORDER BY EXISTS (
+             SELECT FROM pg_catalog.pg_class relation
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+             WHERE namespace.nspname = path.schema AND relation.relname = 'events'
+         ) DESC, path.position LIMIT 1",
     )
     .fetch_optional(connection)
     .await
@@ -777,9 +791,13 @@ pub(crate) async fn read_head<'connection>(
                    EXISTS (SELECT 1 FROM public.committed_events
                            WHERE generation = anchor.generation
                              AND position > COALESCE(anchor.position, 0))
-                   OR EXISTS (SELECT 1 FROM public.committed_events
-                              WHERE anchor.generation IS NULL OR generation < anchor.generation
-                                 OR generation > anchor.generation)
+                   OR EXISTS (
+                       SELECT FROM (
+                           (SELECT generation FROM public.committed_events ORDER BY generation LIMIT 1)
+                           UNION ALL
+                           (SELECT generation FROM public.committed_events ORDER BY generation DESC LIMIT 1)
+                       ) extremes WHERE extremes.generation IS DISTINCT FROM anchor.generation
+                   )
             FROM (VALUES (TRUE)) AS singleton(present)
             LEFT JOIN public.committed_feed_lifecycle lifecycle ON lifecycle.singleton = singleton.present
             LEFT JOIN public.committed_feed_anchor anchor ON anchor.singleton = singleton.present
@@ -898,6 +916,20 @@ mod tests {
         ));
 
         let generation = crate::activate_committed_feed(&owner, role).await.unwrap();
+        sqlx::query("REVOKE DELETE ON public.job_queue_projection FROM event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        let reopened = PostgresBackend::open_committed_feed(runtime.clone()).await;
+        sqlx::query("GRANT DELETE ON public.job_queue_projection TO event_sorcery_feed_test")
+            .execute(&owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reopened,
+            Err(crate::OpenFeedError::IncompatibleWriter)
+        ));
+
         sqlx::raw_sql("CREATE SCHEMA other_storage; GRANT USAGE ON SCHEMA other_storage TO event_sorcery_feed_test")
             .execute(&owner).await.unwrap();
         let alternate = PgPoolOptions::new()
@@ -1497,6 +1529,78 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn suppressed_anchor_insert_keeps_activation_retryable(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES;
+             CREATE FUNCTION skip_anchor() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END; $$;
+             CREATE TRIGGER skip_anchor BEFORE INSERT ON public.committed_feed_anchor
+                 FOR EACH ROW EXECUTE FUNCTION skip_anchor();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut activation = pool.begin().await.unwrap();
+        let result = super::activate_fresh_feed(&mut activation).await;
+        activation.rollback().await.unwrap();
+        assert!(matches!(
+            result,
+            Err(super::ActivateFeedError::Storage(sqlx::Error::RowNotFound))
+        ));
+        sqlx::query("DROP TRIGGER skip_anchor ON public.committed_feed_anchor")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut retry = pool.begin().await.unwrap();
+        let generation = super::activate_fresh_feed(&mut retry).await.unwrap();
+        retry.commit().await.unwrap();
+        assert_eq!(
+            PostgresEventRepository { pool }
+                .committed_head()
+                .await
+                .unwrap(),
+            CommittedHead::Empty { generation }
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn suppressed_anchor_update_rolls_back_enqueue(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION skip_anchor() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END; $$;
+             CREATE TRIGGER skip_anchor BEFORE UPDATE ON public.committed_feed_anchor
+                 FOR EACH ROW EXECUTE FUNCTION skip_anchor();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let result = repository
+            .enqueue(JobSeed::new(JobId::new(), "fixture", json!({}), 0))
+            .await;
+        let stored: (i64, i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM public.events),
+                    (SELECT count(*) FROM public.committed_events),
+                    (SELECT count(*) FROM public.job_queue_projection),
+                    position FROM public.committed_feed_anchor WHERE singleton",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (0, 0, 0, None), "enqueue result: {result:?}");
+        let cqrs_es::persist::PersistenceError::ConnectionError(cause) = result.unwrap_err() else {
+            panic!("expected a feed append error");
+        };
+        let error = cause.downcast_ref::<sqlx::Error>().unwrap();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn fenced_append_rolls_back_when_storage_skips_the_reference(pool: PgPool) {
         provision_committed_job_feed(&pool).await;
         sqlx::raw_sql(
@@ -1723,6 +1827,31 @@ mod tests {
             serde_json::to_value(cursor).unwrap(),
             json!({"generation": generation, "position": 9})
         );
+
+        for other in [
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ] {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query(
+                "INSERT INTO public.committed_events
+                         (generation, position, aggregate_type, aggregate_id, sequence)
+                         SELECT $1::text::uuid, 1, aggregate_type, aggregate_id, sequence
+                         FROM public.events WHERE aggregate_id = $2",
+            )
+            .bind(other)
+            .bind(second.to_string())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+            assert!(matches!(
+                super::read_head(&mut *transaction).await,
+                Err(CommittedReadError::IncompleteHistory(
+                    HistoryFault::InvalidMetadata
+                ))
+            ));
+            transaction.rollback().await.unwrap();
+        }
 
         sqlx::query(insert_reference)
             .bind(second.to_string())
@@ -2359,7 +2488,7 @@ mod tests {
     async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
         provision_committed_job_feed(&pool).await;
         let job = JobId::new();
-        let result = without_commit_response(&pool, async |writer_pool| {
+        let result = without_commit_response(&pool, 0, async |writer_pool| {
             PostgresEventRepository { pool: writer_pool }
                 .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
                 .await
@@ -2374,7 +2503,7 @@ mod tests {
         provision_committed_job_feed(&pool).await;
         let job = JobId::new();
         let seed = JobSeed::new(job, "ack-lost", json!({}), 0);
-        let result = without_commit_response(&pool, async |writer_pool| {
+        let result = without_commit_response(&pool, 0, async |writer_pool| {
             PostgresBackend { pool: writer_pool }
                 .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
                 .await
@@ -2397,7 +2526,7 @@ mod tests {
             .await
             .unwrap();
 
-        let result = without_commit_response(&pool, async |writer_pool| {
+        let result = without_commit_response(&pool, 0, async |writer_pool| {
             PostgresBackend { pool: writer_pool }
                 .claim(&job_key, |read| {
                     plan_test_claim(&job_key, read, 0, 1_000, 2)
@@ -2418,8 +2547,43 @@ mod tests {
         .await;
     }
 
-    async fn without_commit_response<Output>(
+    #[sqlx::test(migrations = false)]
+    async fn lost_settlement_acknowledgement_is_not_a_refusal(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        let jobs = event_sorcery::JobRuntime::build(PostgresBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let job = JobId::new();
+        PostgresEventRepository { pool: pool.clone() }
+            .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+            .await
+            .unwrap();
+        let event_sorcery::JobClaimResult::Claimed(claim) =
+            jobs.claim_job(job, "ack-lost", 0, 1000, 2).await.unwrap()
+        else {
+            panic!("fixture must be claimed");
+        };
+        // Pass the queue startup COMMIT, then drop the settlement acknowledgement.
+        let error = without_commit_response(&pool, 1, async |writer_pool| {
+            let runtime = event_sorcery::JobRuntime::build(PostgresBackend { pool: writer_pool })
+                .await
+                .unwrap();
+            runtime.acknowledge_job(claim.handle).await.unwrap_err()
+        })
+        .await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.events WHERE aggregate_id = $1 AND event_type = 'JobSucceeded'")
+            .bind(job.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 1);
+        let event_sorcery::JobRuntimeError::SettlementUnknown { job_id, source } = error else {
+            panic!("expected an unknown settlement, got {error:?}");
+        };
+        assert_eq!(job_id, job);
+        assert!(source.is::<crate::UnknownCommitOutcome>());
+    }
+
+    pub(crate) async fn without_commit_response<Output>(
         pool: &PgPool,
+        commits_to_pass: usize,
         write: impl AsyncFnOnce(PgPool) -> Output,
     ) -> Output {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -2438,12 +2602,17 @@ mod tests {
             let upstream_port = upstream.get_port();
             if let Some(directory) = upstream.get_socket() {
                 let socket = directory.join(format!(".s.PGSQL.{upstream_port}"));
-                lose_commit_response(client, UnixStream::connect(socket).await.unwrap()).await
+                lose_commit_response(
+                    client,
+                    UnixStream::connect(socket).await.unwrap(),
+                    commits_to_pass,
+                )
+                .await
             } else {
                 let server = TcpStream::connect((upstream.get_host(), upstream_port))
                     .await
                     .unwrap();
-                lose_commit_response(client, server).await
+                lose_commit_response(client, server, commits_to_pass).await
             }
         };
         let client = async {
@@ -2519,6 +2688,7 @@ mod tests {
     async fn lose_commit_response(
         client: TcpStream,
         server: impl AsyncRead + AsyncWrite + Unpin,
+        mut commits_to_pass: usize,
     ) -> io::Result<()> {
         let (mut requests, mut responses) = client.into_split();
         let (mut incoming, mut outgoing) = io::split(server);
@@ -2537,7 +2707,10 @@ mod tests {
                     let mut body = vec![0; size];
                     incoming.read_exact(&mut body).await?;
                     if tag == b'C' && body == b"COMMIT\0" {
-                        return Ok(());
+                        if commits_to_pass == 0 {
+                            return Ok(());
+                        }
+                        commits_to_pass -= 1;
                     }
                     responses.write_u8(tag).await?;
                     responses.write_u32(length).await?;
