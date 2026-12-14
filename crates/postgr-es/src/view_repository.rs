@@ -425,7 +425,8 @@ where
             let qualified = resolved_view_table(&self.pool, &self.table)
                 .await
                 .map_err(EngineError::from)?;
-            format!("WITH job_queue_projection AS (SELECT * FROM {qualified}) {sql}")
+            qualify_queue_query(&qualified, &sql)
+                .map_err(|source| PersistenceError::UnknownError(Box::new(source)))?
         } else {
             sql
         };
@@ -436,6 +437,23 @@ where
             .await
             .map_err(EngineError::from)?)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("expected an indexed SELECT without a leading clause")]
+struct UnexpectedQueueQuery;
+
+fn qualify_queue_query(qualified: &str, sql: &str) -> Result<String, UnexpectedQueueQuery> {
+    if !sql
+        .split_whitespace()
+        .next()
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("SELECT"))
+    {
+        return Err(UnexpectedQueueQuery);
+    }
+    Ok(format!(
+        "WITH job_queue_projection AS (SELECT * FROM {qualified}) {sql}"
+    ))
 }
 
 fn encode_argument(
@@ -548,6 +566,13 @@ pub(crate) mod tests {
                 other => panic!("unexpected version failure: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn queue_qualification_rejects_a_second_with_clause() {
+        let query = "  with jobs as (select * from job_queue_projection) select view_id from jobs";
+        let UnexpectedQueueQuery = qualify_queue_query("public.job_queue_projection", query)
+            .expect_err("a second WITH would make the query invalid");
     }
 
     fn query_error(result: Result<Vec<String>, PersistenceError>) -> ProjectionQueryError {
