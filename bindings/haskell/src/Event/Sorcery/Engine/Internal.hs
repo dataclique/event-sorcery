@@ -492,6 +492,7 @@ decodeEngineErrorDetail 6 = do
   observed <- decodeWord64
   limit <- decodeWord64
   pure (ResourceLimitExceeded (ResourceLimitDetail {resource, observed, limit}))
+decodeEngineErrorDetail 8 = SettlementUnknown . JobId <$> decodeString
 decodeEngineErrorDetail 100 = do
   decodeNull
   pure EnginePanic
