@@ -50,6 +50,18 @@ pub enum CommittedHead {
     At(CommittedPosition),
 }
 
+impl CommittedHead {
+    /// Identifies the active feed even before its first committed event.
+    pub fn generation(&self) -> FeedGeneration {
+        use CommittedHead::{At, Empty};
+
+        match self {
+            Empty { generation } => *generation,
+            At(position) => position.generation,
+        }
+    }
+}
+
 /// Reference to a stored event in the committed feed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedEventRef {
@@ -210,7 +222,9 @@ impl TryFrom<StoredPosition> for CommittedPosition {
 mod tests {
     use serde_json::json;
 
-    use super::{CommittedPosition, EnvelopeDecodeError, HistoryFault};
+    use super::{
+        CommittedHead, CommittedPosition, EnvelopeDecodeError, FeedGeneration, HistoryFault,
+    };
 
     const GENERATION: &str = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
 
@@ -234,6 +248,18 @@ mod tests {
             .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
             .unwrap();
         assert_eq!(cause.classify(), serde_json::error::Category::Eof);
+    }
+
+    #[test]
+    fn head_preserves_the_feed_generation_before_and_after_the_first_append() {
+        use CommittedHead::{At, Empty};
+
+        let identity = GENERATION.parse().unwrap();
+        let generation = FeedGeneration::from_storage(identity);
+        let first = CommittedPosition::from_storage(identity, 1).unwrap();
+
+        assert_eq!(Empty { generation }.generation(), generation);
+        assert_eq!(At(first).generation(), generation);
     }
 
     #[test]

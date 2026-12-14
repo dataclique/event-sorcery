@@ -334,7 +334,7 @@ impl PostgresEventRepository {
             WriteContext::Ordinary
         };
         let (mut transaction, schema, mut feed) =
-            Box::pin(begin_serializable_write(&self.pool, write_context)).await?;
+            Box::pin(begin_fenced_write(&self.pool, write_context)).await?;
         let events_table = storage_table(&schema, "events");
         let snapshots = storage_table(&schema, "snapshots");
         let locked_settlement = if let Some(settlement) = settlement {
@@ -439,7 +439,7 @@ impl PostgresEventRepository {
     }
 }
 
-async fn begin_serializable_write(
+async fn begin_fenced_write(
     pool: &sqlx::PgPool,
     context: WriteContext,
 ) -> Result<
@@ -450,43 +450,33 @@ async fn begin_serializable_write(
     ),
     PersistenceError,
 > {
-    const FENCE_RETRIES: usize = 3;
-
-    let mut remaining = FENCE_RETRIES;
-    loop {
-        let mut transaction = pool.begin().await.map_err(EngineError::from)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-            .execute(&mut *transaction)
-            .await
-            .map_err(EngineError::from)?;
-
-        // Only the initial fence query is retried. No domain writes or COMMIT
-        // have been attempted, and each retry takes a new transaction snapshot.
-        let schema = Box::pin(storage_schema(&mut transaction))
-            .await
-            .map_err(|error| context.persistence_error(error))?;
-        match FeedAppend::lock_metadata_in(&mut transaction, &schema).await {
-            Ok(generation) => {
-                let feed = FeedAppend::read_locked(&mut transaction, generation, context).await?;
-                return Ok((transaction, schema, feed));
-            }
-            Err(error)
-                if matches!(context, WriteContext::Ordinary)
-                    && error
-                        .as_database_error()
-                        .and_then(sqlx::error::DatabaseError::code)
-                        .as_deref()
-                        == Some("40001") =>
-            {
-                if remaining == 0 {
-                    return Err(EngineError::Sql(error).into());
-                }
-                transaction.rollback().await.map_err(EngineError::from)?;
-                remaining -= 1;
-            }
-            Err(error) => return Err(context.persistence_error(error)),
-        }
+    // The anchor serializes active writers. A snapshot taken before waiting for it
+    // would be stale as soon as the preceding writer commits.
+    let mut transaction = pool.begin().await.map_err(EngineError::from)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *transaction)
+        .await
+        .map_err(EngineError::from)?;
+    let schema = Box::pin(storage_schema(&mut transaction))
+        .await
+        .map_err(|error| context.persistence_error(error))?;
+    if let Some(feed) = FeedAppend::lock_in(&mut transaction, &schema, context).await? {
+        return Ok((transaction, schema, Some(feed)));
     }
+
+    // Unmarked stores have no anchor. Start over before any domain writes and
+    // resolve both schema and feed state again in the serializable transaction.
+    transaction.rollback().await.map_err(EngineError::from)?;
+    let mut transaction = pool.begin().await.map_err(EngineError::from)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *transaction)
+        .await
+        .map_err(EngineError::from)?;
+    let schema = Box::pin(storage_schema(&mut transaction))
+        .await
+        .map_err(|error| context.persistence_error(error))?;
+    let feed = FeedAppend::lock_in(&mut transaction, &schema, context).await?;
+    Ok((transaction, schema, feed))
 }
 
 async fn persist_snapshot(
