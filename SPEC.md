@@ -210,6 +210,7 @@ pub trait CommittedEventReader {
     ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Self::Error>>> + Send;
 }
 
+#[non_exhaustive]
 pub enum CommittedHead {
     /// The active generation has no committed events.
     Empty { generation: FeedGeneration },
@@ -236,6 +237,7 @@ pub struct CommittedEventRef {
     pub sequence: NonZeroUsize,
 }
 
+#[non_exhaustive]
 pub enum CommittedReadError<StorageError> {
     Inactive,
     ForeignGeneration,
@@ -245,6 +247,7 @@ pub enum CommittedReadError<StorageError> {
     Storage(StorageError),
 }
 
+#[non_exhaustive]
 pub enum HistoryFault {
     MissingAnchor,
     InvalidMetadata,
