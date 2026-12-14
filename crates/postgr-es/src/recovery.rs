@@ -230,6 +230,18 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                     .map_err(recovery_error)?;
                 return recovery.finish().await;
             };
+            // Resolve custom search-path tables before the temporary spool can shadow them.
+            let Table(table) = Entity::MATERIALIZED_VIEW;
+            let target: String = sqlx::query_scalar(
+                "SELECT pg_catalog.format('%I.%I', namespace.nspname, relation.relname)
+                 FROM pg_catalog.pg_class relation
+                 JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+                 WHERE relation.oid = pg_catalog.to_regclass($1)
+                   AND relation.relpersistence <> 't'",
+            )
+            .bind(view_table(&schema, table))
+            .fetch_one(&mut *snapshot)
+            .await?;
             let mut staged = StagedProjection {
                 source: PostgresMaterializedViewRecovery {
                     connection: &mut snapshot,
@@ -240,8 +252,6 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                 .await
                 .map_err(recovery_error)?;
 
-            let Table(table) = Entity::MATERIALIZED_VIEW;
-            let target = view_table(&schema, table);
             // Release the preflight lock at the savepoint before taking the feed fence.
             let mut available = snapshot.begin().await?;
             sqlx::query(AssertSqlSafe(format!(
