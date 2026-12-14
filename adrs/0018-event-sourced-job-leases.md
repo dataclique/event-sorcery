@@ -1,6 +1,6 @@
 # 0018. Event-sourced job leases
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 - Issue: [#168](https://github.com/dataclique/event-sorcery/issues/168)
 
@@ -40,3 +40,4 @@ Renewal adds retained events. Before upgrading, quiesce all workers and upgrade
 them together. Startup rebuilds legacy checkpoints from the recorded history;
 old extensions that were never recorded cannot be restored. The wire ABI and
 existing claim handles do not change.
+
