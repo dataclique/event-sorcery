@@ -945,7 +945,8 @@ backend, a claim or renewal MUST append its event and update the polling
 projection in the same transaction. The indexed `lease_until` column is a
 derived field, never an independent source of truth. Catch-up and rebuild MUST
 reproduce the same ownership and deadline by replaying the claim and renewal
-events. Unrecorded extensions cannot be recovered or treated as committed facts.
+events. A deadline written only to the polling row is not durable. Replay can
+make a job eligible for reclaim while an earlier worker is still running.
 
 `ClaimId` and the sequence of its claim event remain stable across renewals. The
 stream version and the projection checkpoint advance with each renewal; neither
@@ -973,12 +974,14 @@ arrives. A claimed job becomes eligible only after its recorded deadline. SQLite
 acquires the writer lock with `BEGIN IMMEDIATE`; PostgreSQL locks the queue row.
 A competing claimant that no longer sees eligible work MUST NOT execute it.
 
-The native worker reserves execution capacity before claiming work. It MUST NOT
-start a handler after the claim has already expired. Lease renewal reduces the
-chance of concurrent execution but cannot cancel an external request already in
-flight. A worker that loses its claim MUST NOT settle the replacement claim. An
-optimistic conflict with a renewal does not by itself prove ownership loss. The
-worker checks the claim again within the settlement timeout.
+The native worker reserves execution capacity before claiming work. It MUST
+check the deadline before polling the handler and refuse execution if the lease
+has expired. The lease can expire between that check and the first poll. Lease
+renewal reduces the chance of concurrent execution but cannot cancel an external
+request already in flight. A worker that loses its claim MUST NOT settle the
+replacement claim. An optimistic conflict with a renewal does not by itself
+prove ownership loss. The worker checks the claim again within the settlement
+timeout.
 
 #### Retry, deferral and recovery
 
@@ -993,7 +996,8 @@ worker checks the claim again within the settlement timeout.
 - A succeeded or dead job is not runnable. Terminal history remains available
   for reconciliation. A dead job does not stop later jobs of the same kind.
 
-Execution is at least once, not exactly once. A crash can separate an external
+A handler can run more than once, or not at all if every claim expires before
+execution and the claim budget runs out. A crash can separate an external
 success from its durable acknowledgement. Consumers MUST deduplicate by a stable
 operation key. `JobContext::job_id` is stable across retries of one job, not
 across separate enqueues of the same business operation. For entity jobs,

@@ -175,10 +175,9 @@ stays consumer code — that ordering _is_ the domain. Each leg becomes one
   path; a persistently failing origin entity will hold its job in retry. That is
   the correct failure mode (fail-stop, visible), consistent with ADR-0007's
   fail-stop direction.
-- The state guard subsumes the entity-driven part of ADR-0007 item 3 (dedup);
-  items 3-6 (dedup keys for standalone enqueue, terminal-failure hook, cancel,
-  prune) remain planned and compose with this design — terminal-failure hooks in
-  particular become "deliver `Failed` to the origin".
+- The entity guard prevents overlapping dispatches. Standalone deduplication,
+  terminal failure hooks, cancellation and pruning are separate policies
+  described in [ADR 0007](0007-reactor-side-job-enqueue.md).
 - SPEC.md must gain a durable-operations section (and its stale
   `EventSourced::Services` write-path text must be replaced by the
   jobs/operations model) before implementation, per the repo's spec-first rule.

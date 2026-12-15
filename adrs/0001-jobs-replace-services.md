@@ -46,8 +46,7 @@ pub trait EventSourced: /* existing bounds */ {
     fn originate(event: &Self::Event) -> Option<Self>;
     fn evolve(entity: &Self, event: &Self::Event) -> Result<Option<Self>, Self::Error>;
 
-    /// Handlers receive a [`JobQueue`] and enqueue jobs through it directly,
-    /// mirroring the reference module's `JobQueue::push` ergonomics. Pushes
+    /// Handlers enqueue jobs through `JobQueue::push`. Pushes
     /// are buffered on the queue handle and flushed by the framework in the
     /// same SQL transaction that commits the returned events — so jobs are
     /// enqueued iff their triggering events commit, regardless of crash
@@ -74,10 +73,9 @@ supplies them at dispatch time.
 
 ### `Job` trait
 
-The reference trait carries its context as a generic parameter (`Job<Ctx>`).
-This ADR instead makes the context an associated `Input` type on the trait, so a
-`Job` impl is fully self-describing and `EventSourced` does not need to forward
-a separate context type.
+The associated `Input` type identifies the dependencies of each job, so a `Job`
+impl is fully self-describing and `EventSourced` does not need to forward a
+separate context type.
 
 ```rust
 pub trait Job: Serialize + DeserializeOwned + Send + 'static {
@@ -145,9 +143,8 @@ list -- checked at compile time. A `Nil` list admits no pushes.
 
 - `Label`, `JobError`, `QueuePushError`, `ExponentialBackoff`, `RETRY_BACKOFF`,
   `FAIL_STOP_RECOVERY_TIMEOUT`, `build_poll_config`.
-- Two related types share the `JobQueue` name in the reference; this ADR splits
-  them. `JobQueue<J>` is what the handler sees; `JobBackend<J>` is what the
-  worker macro consumes.
+- Handlers buffer work in `JobQueue<J>`. The worker macro consumes
+  `JobBackend<J>`.
 
 ```rust
 /// Handler-facing job handle. `push` / `push_with_delay` are sync and
@@ -187,8 +184,7 @@ impl<Jobs: JobList> JobQueue<Jobs> {
 
 /// Apalis-backed storage for a single job type. Built once at startup;
 /// owned by the worker side. `Store::send` borrows the pool/storage from
-/// this when flushing a `JobQueue` at commit time. Mirrors the reference
-/// module's `JobQueue<Task>` surface minus the handler-facing `push`.
+/// this when flushing a `JobQueue` at commit time.
 pub struct JobBackend<J: Job> {
     storage: apalis_sqlite::SqliteStorage<
         J,
@@ -201,7 +197,7 @@ impl<J: Job> JobBackend<J> {
     pub fn new(pool: &SqlitePool) -> Self { /* SqliteStorage::new_with_config */ }
     pub fn into_storage(self) -> /* SqliteStorage<...> */ { self.storage }
     pub fn pool(&self) -> &SqlitePool { self.storage.pool() }
-    pub async fn cancel_all_pending(&self) { /* same query as reference */ }
+    pub async fn cancel_all_pending(&self) { /* cancel pending jobs of this kind */ }
 }
 ```
 
@@ -233,11 +229,8 @@ event store uses. The framework's write path becomes:
    the same transaction.
 6. Commit. On rollback, neither events nor jobs are visible.
 
-This is why the handler-facing `JobQueue::push` is sync and buffered rather than
-the reference module's async direct push: a direct `INSERT INTO Jobs` inside the
-handler races with the event commit and reopens the crash-safety hole this ADR
-exists to close. Buffering keeps the handler I/O-free and lets the framework own
-atomicity.
+Buffering keeps handlers free of I/O. A separate insert from the handler could
+publish a job even if its command rolls back.
 
 The crash-safety guarantee requires the buffer to flush inside the same
 transaction that writes the events. The implementation threads this through a
@@ -326,9 +319,8 @@ re-exports the minimal subset consumers need.
   couples them and bloats a single worker's `Input`. A type-level `JobList` lets
   each command invoke whichever job(s) it needs -- per-job workers -- without
   losing the compile-time membership guarantee (`HasJob<J>`).
-- **Marker `Job` trait, no `perform`, consumer brings the queue.** Rejected:
-  this was the previous version of this ADR and it ignored the reference module
-  entirely. The library ships the queue _and_ the worker contract.
+- **Marker `Job` trait, no `perform`, consumer brings the queue.** Rejected: a
+  marker alone cannot specify how workers execute committed jobs.
 - **Enqueue from a reactor instead of inside the event-write transaction.**
   Rejected: reintroduces the crash-safety window this whole change exists to
   close.
