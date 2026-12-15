@@ -333,14 +333,18 @@ pub(crate) enum JobEvent {
 
 impl JobEvent {
     fn type_name(&self) -> &'static str {
+        use JobEvent::{
+            Claimed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled, Succeeded,
+        };
+
         match self {
-            Self::Enqueued { .. } => "JobEnqueued",
-            Self::Claimed { .. } => "JobClaimed",
-            Self::LeaseRenewed { .. } => "JobLeaseRenewed",
-            Self::Succeeded => "JobSucceeded",
-            Self::RetryScheduled { .. } => "JobRetryScheduled",
-            Self::Rescheduled { .. } => "JobRescheduled",
-            Self::Dead { .. } => "JobDead",
+            Enqueued { .. } => "JobEnqueued",
+            Claimed { .. } => "JobClaimed",
+            LeaseRenewed { .. } => "JobLeaseRenewed",
+            Succeeded => "JobSucceeded",
+            RetryScheduled { .. } => "JobRetryScheduled",
+            Rescheduled { .. } => "JobRescheduled",
+            Dead { .. } => "JobDead",
         }
     }
 
@@ -493,18 +497,21 @@ impl EventSourced for JobState {
     }
 
     fn evolve(entity: &Self, event: &JobEvent) -> Result<Option<Self>, JobError> {
+        use JobEvent::{LeaseRenewed, Rescheduled, RetryScheduled, Succeeded};
+        use JobState::{Claimed, Dead, Done, Pending};
+
         let next = match (entity, event) {
             // Claim or lease-expiry re-claim: adopt the new claim, count it, keep
             // the attempt: a crash is not a failed attempt.
             (
-                Self::Pending {
+                Pending {
                     kind,
                     payload,
                     run_at,
                     attempt,
                     claims,
                 }
-                | Self::Claimed {
+                | Claimed {
                     kind,
                     payload,
                     run_at,
@@ -517,7 +524,7 @@ impl EventSourced for JobState {
                     claim_id,
                     lease_until,
                 },
-            ) => Self::Claimed {
+            ) => Claimed {
                 kind: kind.clone(),
                 payload: payload.clone(),
                 worker: worker.clone(),
@@ -528,7 +535,7 @@ impl EventSourced for JobState {
                 claims: claims + 1,
             },
             (
-                Self::Claimed {
+                Claimed {
                     kind,
                     payload,
                     worker,
@@ -538,11 +545,11 @@ impl EventSourced for JobState {
                     attempt,
                     claims,
                 },
-                JobEvent::LeaseRenewed {
+                LeaseRenewed {
                     claim_id,
                     lease_until,
                 },
-            ) if owner == claim_id && current_deadline < lease_until => Self::Claimed {
+            ) if owner == claim_id && current_deadline < lease_until => Claimed {
                 kind: kind.clone(),
                 payload: payload.clone(),
                 worker: worker.clone(),
@@ -552,18 +559,18 @@ impl EventSourced for JobState {
                 attempt: *attempt,
                 claims: *claims,
             },
-            (Self::Claimed { kind, .. }, JobEvent::Succeeded) => Self::Done { kind: kind.clone() },
+            (Claimed { kind, .. }, Succeeded) => Done { kind: kind.clone() },
             (
-                Self::Claimed {
+                Claimed {
                     kind,
                     payload,
                     claims,
                     ..
                 },
-                JobEvent::RetryScheduled {
+                RetryScheduled {
                     run_at, attempt, ..
                 },
-            ) => Self::Pending {
+            ) => Pending {
                 kind: kind.clone(),
                 payload: payload.clone(),
                 run_at: *run_at,
@@ -574,24 +581,21 @@ impl EventSourced for JobState {
             // re-arm run_at, and reset the claim budget so a poller may defer
             // indefinitely (the budget only catches claims with no outcome).
             (
-                Self::Claimed {
+                Claimed {
                     kind,
                     payload,
                     attempt,
                     ..
                 },
-                JobEvent::Rescheduled { run_at },
-            ) => Self::Pending {
+                Rescheduled { run_at },
+            ) => Pending {
                 kind: kind.clone(),
                 payload: payload.clone(),
                 run_at: *run_at,
                 attempt: *attempt,
                 claims: 0,
             },
-            (
-                Self::Pending { kind, .. } | Self::Claimed { kind, .. },
-                JobEvent::Dead { reason, .. },
-            ) => Self::Dead {
+            (Pending { kind, .. } | Claimed { kind, .. }, JobEvent::Dead { reason, .. }) => Dead {
                 kind: kind.clone(),
                 reason: reason.clone(),
             },
@@ -599,6 +603,7 @@ impl EventSourced for JobState {
             // loudly rather than silently no-op.
             _ => return Ok(None),
         };
+
         Ok(Some(next))
     }
 
@@ -740,38 +745,46 @@ pub struct JobSettlement(JobEvent);
 impl JobSettlement {
     /// Identifies a settlement command's outcome, excluding enqueue and claim events.
     pub fn from_events(events: &[SerializedEvent]) -> Result<Option<Self>, JobSettlementFoldError> {
+        use JobEvent::{
+            Claimed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled, Succeeded,
+        };
+
         let Some(first) = events
             .first()
             .filter(|event| event.aggregate_type == JOB_AGGREGATE_TYPE)
         else {
             return Ok(None);
         };
+
         if events.len() != 1 {
             return Err(JobSettlementFoldError::InvalidEvent);
         }
+
         let event: JobEvent = serde_json::from_value(first.payload.clone())?;
+
         if first.event_type != event.type_name() || first.event_version != JOB_EVENT_VERSION {
             return Err(JobSettlementFoldError::InvalidEvent);
         }
+
         match event {
-            JobEvent::Enqueued { .. }
-            | JobEvent::Claimed { .. }
-            | JobEvent::LeaseRenewed { .. } => Ok(None),
-            JobEvent::Succeeded
-            | JobEvent::RetryScheduled { .. }
-            | JobEvent::Rescheduled { .. }
-            | JobEvent::Dead { .. } => Ok(Some(Self(event))),
+            Enqueued { .. } | Claimed { .. } | LeaseRenewed { .. } => Ok(None),
+            Succeeded | RetryScheduled { .. } | Rescheduled { .. } | Dead { .. } => {
+                Ok(Some(Self(event)))
+            }
         }
     }
 
     /// Folds the outcome into the current live claim using the existing job transitions.
     pub fn fold(self, checkpoint: &str) -> Result<String, JobSettlementFoldError> {
         let state: Lifecycle<JobState> = serde_json::from_str(checkpoint)?;
+
         let Lifecycle::Live(claim @ JobState::Claimed { .. }) = state else {
             return Err(JobSettlementFoldError::NotClaimed);
         };
+
         let next =
             JobState::evolve(&claim, &self.0)?.ok_or(JobSettlementFoldError::InvalidEvent)?;
+
         Ok(serde_json::to_string(&Lifecycle::Live(next))?)
     }
 }
@@ -821,9 +834,12 @@ pub(crate) fn plan_claim(
     lease_ms: i64,
     max_claims: u32,
 ) -> ClaimDecision<WonClaim> {
+    use JobState::{Claimed, Dead, Done, Pending};
+
     let Some(read) = read else {
         return ClaimDecision::Skip;
     };
+
     let lifecycle: Lifecycle<JobState> = match serde_json::from_str(&read.payload) {
         Ok(lifecycle) => lifecycle,
         Err(error) => {
@@ -835,28 +851,30 @@ pub(crate) fn plan_claim(
             return ClaimDecision::Skip;
         }
     };
+
     let Lifecycle::Live(state) = lifecycle else {
         return ClaimDecision::Skip;
     };
 
     let runnable = match &state {
-        JobState::Pending { run_at, .. } => run_at.timestamp_millis() <= now_ms,
-        JobState::Claimed { lease_until, .. } => lease_until.timestamp_millis() < now_ms,
-        JobState::Done { .. } | JobState::Dead { .. } => false,
+        Pending { run_at, .. } => run_at.timestamp_millis() <= now_ms,
+        Claimed { lease_until, .. } => lease_until.timestamp_millis() < now_ms,
+        Done { .. } | Dead { .. } => false,
     };
+
     if !runnable {
         return ClaimDecision::Skip;
     }
 
     let (kind, payload, run_at, attempt, claims) = match state {
-        JobState::Pending {
+        Pending {
             kind,
             payload,
             run_at,
             attempt,
             claims,
         }
-        | JobState::Claimed {
+        | Claimed {
             kind,
             payload,
             run_at,
@@ -864,7 +882,7 @@ pub(crate) fn plan_claim(
             claims,
             ..
         } => (kind, payload, run_at, attempt, claims),
-        JobState::Done { .. } | JobState::Dead { .. } => return ClaimDecision::Skip,
+        Done { .. } | Dead { .. } => return ClaimDecision::Skip,
     };
 
     let claim_seq = read.version + 1;
@@ -881,17 +899,21 @@ pub(crate) fn plan_claim(
         error!(%job_id, now_ms, lease_ms, "job lease instant out of range");
         return ClaimDecision::Skip;
     };
+
     let Ok(lease_until) = instant_from_millis(lease_until_ms) else {
         error!(%job_id, lease_until_ms, "job lease instant out of range");
         return ClaimDecision::Skip;
     };
+
     let claim_id = ClaimId::new();
+
     let claimed = JobEvent::Claimed {
         worker: worker.clone(),
         claim_id: claim_id.clone(),
         lease_until,
     };
-    let new_state = JobState::Claimed {
+
+    let new_state = Claimed {
         kind,
         payload: payload.clone(),
         worker: worker.clone(),
@@ -901,6 +923,7 @@ pub(crate) fn plan_claim(
         attempt,
         claims: claims + 1,
     };
+
     let (Ok(event), Ok(payload_str)) = (
         claimed.serialized(job_id, claim_seq_usize),
         serde_json::to_string(&Lifecycle::Live(new_state)),
@@ -928,6 +951,7 @@ fn plan_abandon(job_id: JobId, kind: &JobKind, claim_seq_usize: usize) -> ClaimD
         reason: DeadReason::Abandoned,
         error: "claim budget exhausted".to_string(),
     };
+
     let (Ok(event), Ok(payload_str)) = (
         dead.serialized(job_id, claim_seq_usize),
         serde_json::to_string(&Lifecycle::<JobState>::Live(JobState::Dead {

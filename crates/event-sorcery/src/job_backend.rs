@@ -302,27 +302,34 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         lease_ms: i64,
         max_claims: u32,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
+        use ClaimOutcome::{Abandoned, Contended, Skip, Won};
+
         if lease_ms <= 0 || max_claims == 0 {
             return Err(JobRuntimeError::InvalidClaimPolicy);
         }
+
         let job_id_text = job_id.to_string();
         let mut clock_check = Ok(());
+
         let outcome = self
             .backend
             .claim(&job_id_text, |read| {
                 let now_ms = claim_time_ms();
+
                 if !valid_claim_deadline(now_ms, lease_ms) {
                     clock_check = Err(JobRuntimeError::InvalidClaimPolicy);
                     return crate::ClaimDecision::Skip;
                 }
+
                 plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims)
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
+
         clock_check?;
 
         Ok(match outcome {
-            ClaimOutcome::Won(won) => JobClaimResult::Claimed(ClaimedJob {
+            Won(won) => JobClaimResult::Claimed(ClaimedJob {
                 handle: JobClaimHandle {
                     job_id,
                     claim_seq: won.claim_seq,
@@ -332,9 +339,9 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 },
                 payload: won.args,
             }),
-            ClaimOutcome::Abandoned => JobClaimResult::Abandoned,
-            ClaimOutcome::Contended => JobClaimResult::Contended,
-            ClaimOutcome::Skip => JobClaimResult::Skipped,
+            Abandoned => JobClaimResult::Abandoned,
+            Contended => JobClaimResult::Contended,
+            Skip => JobClaimResult::Skipped,
         })
     }
 
@@ -438,6 +445,8 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         job_id: &JobId,
         command: JobCommand,
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
+        use SettlementVerdict::{Applied, Fenced, Rejected, Transient};
+
         let settled = settled_outcome(&command);
 
         let deadline = Instant::now()
@@ -449,13 +458,13 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
             .map_err(|elapsed| JobRuntimeError::Aggregate(Box::new(elapsed)))?;
 
         match verdict {
-            SettlementVerdict::Applied => Ok(JobSettlementResult::Applied),
-            SettlementVerdict::Fenced => {
+            Applied => Ok(JobSettlementResult::Applied),
+            Fenced => {
                 report_fenced_settlement(*job_id, settled);
                 Ok(JobSettlementResult::Fenced)
             }
-            SettlementVerdict::Transient(error) => Err(JobRuntimeError::Aggregate(error)),
-            SettlementVerdict::Rejected(error) => Err(JobRuntimeError::SettlementRefused {
+            Transient(error) => Err(JobRuntimeError::Aggregate(error)),
+            Rejected(error) => Err(JobRuntimeError::SettlementRefused {
                 job_id: *job_id,
                 source: Box::new(error),
             }),
@@ -1245,6 +1254,7 @@ async fn ack<Backend: EventBackend>(
 ) -> Result<(), BoxDynError> {
     let command = ack_command(config, clock, ctx, plan)?;
     let settled = settled_outcome(&command);
+
     let deadline = Instant::now()
         .checked_add(config.settlement_timeout)
         .ok_or(SettlementTimeoutOutOfRange)?;
@@ -1266,13 +1276,15 @@ where
     Attempt: Future<Output = Result<SettlementVerdict, SettlementDeadlineElapsed>> + Send,
 {
     loop {
+        use SettlementVerdict::{Applied, Fenced, Rejected, Transient};
+
         match send().await? {
-            SettlementVerdict::Applied => return Ok(()),
-            SettlementVerdict::Fenced => {
+            Applied => return Ok(()),
+            Fenced => {
                 report_fenced_settlement(job_id, settled);
                 return Ok(());
             }
-            SettlementVerdict::Transient(error) => {
+            Transient(error) => {
                 if timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
                     .await
                     .is_err()
@@ -1280,9 +1292,10 @@ where
                 {
                     return Err(error);
                 }
+
                 warn!(?error, %job_id, "ack transient error; retrying settlement");
             }
-            SettlementVerdict::Rejected(error) => {
+            Rejected(error) => {
                 error!(?error, %job_id, "ack rejected by the job aggregate; giving up");
                 return Ok(());
             }
@@ -1333,6 +1346,8 @@ where
     Attempt: Future<Output = Result<(), SendError<JobState>>> + Send,
 {
     loop {
+        use AggregateError::{AggregateConflict, DatabaseConnectionError, UserError};
+
         if Instant::now() >= deadline {
             return Err(SettlementDeadlineElapsed);
         }
@@ -1342,15 +1357,15 @@ where
             .map_err(|_| SettlementDeadlineElapsed)?
         {
             Ok(()) => return Ok(SettlementVerdict::Applied),
-            Err(AggregateError::UserError(LifecycleError::Apply(JobError::Fenced))) => {
+            Err(UserError(LifecycleError::Apply(JobError::Fenced))) => {
                 return Ok(SettlementVerdict::Fenced);
             }
-            Err(AggregateError::AggregateConflict) => {
+            Err(AggregateConflict) => {
                 timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
                     .await
                     .map_err(|_| SettlementDeadlineElapsed)?;
             }
-            Err(AggregateError::DatabaseConnectionError(error)) => {
+            Err(DatabaseConnectionError(error)) => {
                 return Ok(SettlementVerdict::Transient(error));
             }
             Err(error) => return Ok(SettlementVerdict::Rejected(error)),
