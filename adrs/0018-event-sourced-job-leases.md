@@ -36,8 +36,5 @@ rebuild. Apalis continues to run the existing worker.
 
 ## Consequences
 
-Renewal adds retained events. Before upgrading, quiesce all workers and upgrade
-them together. Startup rebuilds legacy checkpoints from the recorded history;
-old extensions that were never recorded cannot be restored. The wire ABI and
-existing claim handles do not change.
-
+Renewals add retained events. Replay restores only recorded deadlines. The wire
+ABI and existing claim handles do not change.

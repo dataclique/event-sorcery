@@ -178,13 +178,6 @@ fixed as renewals advance the stream and queue checkpoint. Reclaim and
 settlement end the previous claim's authority to renew. Replay restores the last
 recorded deadline; an expired claim can be reclaimed.
 
-Before upgrading from projection-only renewals, stop all workers that use the
-queue and let in-flight jobs finish or stop. Upgrade all workers together.
-Startup rebuilds the job queue from recorded history. Extensions that the old
-version never recorded are not restored; the initial claim deadline is the only
-recorded one for those claims. Do not run old and new workers against the same
-queue.
-
 ### Run a worker
 
 After applying the library and application migrations, build one job runtime and
