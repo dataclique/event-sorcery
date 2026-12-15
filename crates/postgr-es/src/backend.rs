@@ -76,11 +76,11 @@ impl EventBackend for PostgresBackend {
         claim_seq: i64,
         new_lease_until_ms: i64,
     ) -> Result<LeaseRenewal, Self::Error> {
-        Ok(PostgresEventRepository {
+        PostgresEventRepository {
             pool: self.pool.clone(),
         }
         .renew_job(job_id, claim_seq, new_lease_until_ms)
-        .await?)
+        .await
     }
 
     async fn enqueue(&self, event: SerializedEvent, payload: String) -> Result<(), Self::Error> {

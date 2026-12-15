@@ -143,12 +143,18 @@ when required storage is unavailable rather than silently skip.
 
 ## Projections and materialized views
 
-A projection derives state from events. A materialized view persists that
-projection for queries; mirroring one aggregate instance per row is one
-specialization, not the general projection abstraction. The aggregate-state API
-MUST use `MaterializedView` terminology. Its breaking rename MUST include a
-package version bump without compatibility aliases, while preserving physical
-table names and stored data.
+A projection derives state from committed events. The event store is the sole
+authority for event-sourced facts. Neither the library nor its consumers may
+change those facts by writing directly to a projection or another store. Replay
+must reconstruct the same state from the recorded history; an index, cache, or
+materialized view must not contain independently mutable facts needed for
+correctness.
+
+A materialized view persists a projection for queries; mirroring one aggregate
+instance per row is one specialization, not the general projection abstraction.
+The aggregate-state API MUST use `MaterializedView` terminology. Its breaking
+rename MUST include a package version bump without compatibility aliases, while
+preserving physical table names and stored data.
 
 General multi-aggregate projections MUST use a synchronous deterministic fold
 with an associated serializable payload and typed error, separate from the
@@ -277,16 +283,21 @@ The current `JobEvent`, `JobState`, `plan_claim`, `JobBackend`, `JobContext`,
 lease renewal, acknowledgement, retry, defer, and dead-letter paths define the
 job protocol.
 
-The `job` aggregate event stream is the sole durable source of job lifecycle
-truth. `job_queue_projection` remains its rebuildable polling projection. A
-claim appends the job event and advances that projection in one transaction. The
-projection-only lease is operational coordination state and MUST NOT redefine
-the event-sourced lifecycle.
+The `job` aggregate event stream is the sole authority for job state, claim
+ownership, and the lease deadline. Every change to any of them, including a
+heartbeat that extends a lease, MUST be recorded as a job event. On every
+backend, a claim or renewal MUST append its event and update the polling
+projection in the same transaction. The indexed `lease_until` column is a
+derived field, never an independent source of truth. Catch-up and rebuild MUST
+reproduce the same ownership and deadline by replaying the claim and renewal
+events. Unrecorded extensions cannot be recovered or treated as committed facts.
 
-`ClaimId` and the persisted claim sequence remain the fencing identity. The
-current first-execution versus reconciliation routing remains based on the
-existing claim sequence contract. The ABI MAY encode these values as an opaque
-claim handle, but MUST NOT replace them with a newly invented token model.
+`ClaimId` and the sequence of its claim event remain stable across renewals. The
+stream version and the projection checkpoint advance with each renewal; neither
+replaces the claim's fencing identity. Only the current claim may renew or
+settle. First execution versus reconciliation still depends on the claim, not on
+the number of renewals. The ABI MAY encode these values as an opaque claim
+handle, but MUST NOT replace them with a newly invented token model.
 
 Apalis remains the native Rust worker host. A foreign-language worker adapter
 may poll and settle jobs through the facade, but it MUST invoke the same claim,

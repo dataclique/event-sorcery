@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "version",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "job_queue_projection",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "name": "lease_until",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "job_queue_projection",
+            "name": "lease_until"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "df183cfc8f5086a1afc45d70b203df31890fd07ba21c86ba86c513ea86994c32"
+}

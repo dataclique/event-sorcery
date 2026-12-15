@@ -12,7 +12,7 @@ pub struct ClaimRead {
     pub version: i64,
     /// The serialized `Lifecycle<JobState>` projection payload.
     pub payload: String,
-    /// The projection-only lease column -- the value the runnable check reads.
+    /// Indexed copy of the event-derived deadline, in Unix milliseconds.
     pub lease_until_ms: Option<i64>,
 }
 
@@ -60,8 +60,8 @@ pub enum ClaimOutcome<Won> {
 
 /// Outcome of the lease renewal write.
 pub enum LeaseRenewal {
-    /// The update matched the claimed row: the lease is still held.
+    /// The same claim remains current and its deadline covers the requested instant.
     Held,
-    /// Zero rows matched: the ack advanced the row, or a re-claimer took it.
+    /// The job was settled or the claim was replaced.
     Lost,
 }

@@ -9,12 +9,9 @@ use crate::{ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, LeaseRenew
 /// A complete event-sorcery backend.
 ///
 /// Beyond the cqrs-es event repository, it exposes exactly two job-shaped
-/// primitives that cqrs-es cannot: a write-locked compare-and-swap
-/// [`claim`](Self::claim) (whose runnable check must read the projection-only
-/// lease column, not a folded event lease), and a projection-only
-/// [`renew`](Self::renew). Everything else -- the claim/ack CAS, the fence, the
-/// retry, the dead-letter, the poll -- is cqrs-es `execute` + the generic
-/// projection. Used only as a generic bound, never `dyn`.
+/// primitives that serialize queue ownership decisions with their writes:
+/// [`claim`](Self::claim) and [`renew`](Self::renew). The event stream owns the
+/// claim and its deadline; the queue is derived from that stream.
 pub trait EventBackend: Clone + Send + Sync + 'static {
     /// The cqrs-es event repository. Its `persist` flushes buffered `Enqueued`
     /// events AND seeds their `job_queue_projection` rows in the same transaction that
@@ -45,10 +42,11 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
         Decide: FnOnce(Option<ClaimRead>) -> ClaimDecision<Won> + Send,
         Won: Send;
 
-    /// Projection-only lease renewal: bump `lease_until` on the claimed row,
-    /// keyed on its `version` (== the claim sequence), without touching
-    /// `version`. Zero rows matched (the ack already advanced/changed the row, or
-    /// a re-claimer took it) -> [`LeaseRenewal::Lost`].
+    /// Extend the current claim in Unix milliseconds by appending the renewal
+    /// event and updating the queue checkpoint atomically. `claim_seq` names the
+    /// original claim event and does not change when the stream version advances.
+    /// A deadline already covered by the current lease is a no-op; a claim
+    /// that has been replaced or settled returns [`LeaseRenewal::Lost`].
     fn renew(
         &self,
         job_id: &str,

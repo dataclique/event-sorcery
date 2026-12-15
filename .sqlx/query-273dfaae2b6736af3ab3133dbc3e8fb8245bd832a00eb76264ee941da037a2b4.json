@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE job_queue_projection SET\n                payload = json_remove(payload, '$.Live.Claimed.lease_until'), lease_until = 60000\n             WHERE view_id = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "273dfaae2b6736af3ab3133dbc3e8fb8245bd832a00eb76264ee941da037a2b4"
+}

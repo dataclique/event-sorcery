@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM job_queue_projection WHERE view_id = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "d06a33b98bdbc2245ea35175df25aa88dff28bff798fee72f4be1c8cc78191ca"
+}
