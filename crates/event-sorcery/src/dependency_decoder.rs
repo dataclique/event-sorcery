@@ -17,6 +17,16 @@ pub struct ScopedUpcaster {
     pub upcaster: Box<dyn EventUpcaster>,
 }
 
+impl ScopedUpcaster {
+    /// Scope a transformation to the stored aggregate type declared by the entity.
+    pub fn for_entity<Entity: EventSourced>(upcaster: impl EventUpcaster + 'static) -> Self {
+        Self {
+            aggregate_type: Entity::AGGREGATE_TYPE,
+            upcaster: Box::new(upcaster),
+        }
+    }
+}
+
 /// Decodes events for a declared dependency list using ordered CQRS upcasters.
 pub struct DependencyDecoder<Dependencies> {
     upcasters: Vec<ScopedUpcaster>,
@@ -35,14 +45,16 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
     /// aggregate type outside the dependency list.
     /// Dependency ID parsers must return a thread-safe error with a static lifetime
     /// so failed decoding can preserve its source. This bound is specific to replay.
-    pub fn new(upcasters: Vec<ScopedUpcaster>) -> Result<Self, DependencyDecodeError> {
+    pub fn new(upcasters: Vec<ScopedUpcaster>) -> Result<Self, DependencyDecoderConfigError> {
         let mut types = HashSet::new();
         Dependencies::validate(&mut types)?;
         for upcaster in &upcasters {
             if !types.contains(upcaster.aggregate_type) {
-                return Err(DependencyDecodeError::UndeclaredUpcasterAggregateType {
-                    aggregate_type: upcaster.aggregate_type,
-                });
+                return Err(
+                    DependencyDecoderConfigError::UndeclaredUpcasterAggregateType {
+                        aggregate_type: upcaster.aggregate_type,
+                    },
+                );
             }
         }
         Ok(Self {
@@ -63,9 +75,9 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
     }
 }
 
-/// Failure to configure a decoder or decode an event for a declared dependency.
+/// An invalid dependency list or upcaster registration detected at construction.
 #[derive(Debug, thiserror::Error)]
-pub enum DependencyDecodeError {
+pub enum DependencyDecoderConfigError {
     /// More than one dependency uses this aggregate type.
     #[error("duplicate dependency aggregate type '{0}'")]
     DuplicateAggregateType(&'static str),
@@ -75,6 +87,11 @@ pub enum DependencyDecodeError {
         /// Stored aggregate type declared by the upcaster.
         aggregate_type: &'static str,
     },
+}
+
+/// Failure to decode a stored event for a declared dependency.
+#[derive(Debug, thiserror::Error)]
+pub enum DependencyDecodeError {
     /// The stored ID did not parse as the declared dependency's ID type.
     #[error("invalid dependency ID for {stream:?} at sequence {sequence}")]
     InvalidId {
@@ -161,7 +178,7 @@ mod dispatch {
     use cqrs_es::persist::SerializedEvent;
     use std::collections::HashSet;
 
-    use super::{DependencyDecodeError, ScopedUpcaster};
+    use super::{DependencyDecodeError, DependencyDecoderConfigError, ScopedUpcaster};
     use crate::EntityList;
 
     pub struct Validated(());
@@ -169,7 +186,7 @@ mod dispatch {
     pub(super) const VALIDATED: Validated = Validated(());
 
     pub trait StoredDispatch: EntityList {
-        fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError>;
+        fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecoderConfigError>;
 
         fn decode(
             stored: SerializedEvent,
@@ -180,7 +197,7 @@ mod dispatch {
 }
 
 impl dispatch::StoredDispatch for Nil {
-    fn validate(_types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError> {
+    fn validate(_types: &mut HashSet<&'static str>) -> Result<(), DependencyDecoderConfigError> {
         Ok(())
     }
 
@@ -199,9 +216,9 @@ where
     Tail: DecodeDependencies,
     <Head::Id as FromStr>::Err: Error + Send + Sync + 'static,
 {
-    fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecodeError> {
+    fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecoderConfigError> {
         if !types.insert(Head::AGGREGATE_TYPE) {
-            return Err(DependencyDecodeError::DuplicateAggregateType(
+            return Err(DependencyDecoderConfigError::DuplicateAggregateType(
                 Head::AGGREGATE_TYPE,
             ));
         }

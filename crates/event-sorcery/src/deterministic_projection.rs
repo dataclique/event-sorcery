@@ -13,14 +13,14 @@ use crate::{Dependent, EntityList};
 /// or current aggregate state, and must not dispatch commands or invoke reactors.
 pub trait Projection: Dependent {
     /// Read model payload; `Default` represents its empty state.
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
     /// Domain failure when a dependency event cannot be folded.
-    type Error: Error + Send + Sync;
+    type Error: Error + Send + Sync + 'static;
 
     /// Return the next payload or a typed failure for this dependency event.
     fn apply(
         &self,
-        current: &Self::Payload,
+        current: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error>;
 }

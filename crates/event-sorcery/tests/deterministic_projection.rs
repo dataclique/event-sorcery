@@ -176,32 +176,29 @@ impl Projection for DirectoryConfig {
 
     fn apply(
         &self,
-        current: &Self::Payload,
+        mut current: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error> {
         let Self::V1 { badge_label } = self;
 
-        event
-            .sync()
-            .on(|member_id, MemberRegistered| {
-                let mut members = current.members.clone();
-                members.entry(member_id).or_default();
-                Ok(BadgeDirectory { members })
-            })
-            .on(|badge_id, BadgeAwarded { member_id }| {
-                if !current.members.contains_key(&member_id) {
+        use event_sorcery::OneOf::{Here, There};
+
+        match event {
+            Here((member_id, MemberRegistered)) => {
+                current.members.entry(member_id).or_default();
+            }
+            There(Here((badge_id, BadgeAwarded { member_id }))) => {
+                let Some(badges) = current.members.get_mut(&member_id) else {
                     return Err(UnregisteredMember {
                         member_id,
                         badge_id,
                     });
-                }
-                let mut members = current.members.clone();
-                members.entry(member_id).and_modify(|badges| {
-                    badges.insert(badge_id, badge_label.clone());
-                });
-                Ok(BadgeDirectory { members })
-            })
-            .exhaustive()
+                };
+                badges.insert(badge_id, badge_label.clone());
+            }
+            There(There(never)) => match never {},
+        }
+        Ok(current)
     }
 }
 
@@ -229,7 +226,7 @@ fn replay_uses_supplied_order_and_immutable_versioned_configuration() {
         [registration(), award(BadgeId(7))]
             .into_iter()
             .try_fold(BadgeDirectory::default(), |current, event| {
-                projection.apply(&current, event)
+                projection.apply(current, event)
             })
     };
     let expected = BadgeDirectory {
@@ -254,7 +251,7 @@ fn replay_uses_supplied_order_and_immutable_versioned_configuration() {
     assert_eq!(
         std::iter::empty::<DirectoryEvent>()
             .try_fold(BadgeDirectory::default(), |current, event| first
-                .apply(&current, event))
+                .apply(current, event))
             .unwrap(),
         BadgeDirectory::default()
     );
@@ -262,7 +259,7 @@ fn replay_uses_supplied_order_and_immutable_versioned_configuration() {
     let mut reversed = [award(BadgeId(7)), registration()].into_iter();
     assert_eq!(
         reversed.try_fold(BadgeDirectory::default(), |current, event| first
-            .apply(&current, event)),
+            .apply(current, event)),
         Err(UnregisteredMember {
             member_id: MemberId("riley".into()),
             badge_id: BadgeId(7)
@@ -290,7 +287,7 @@ fn irrelevant_stored_events_do_not_reach_the_fold() {
         BadgeDirectory::default(),
         |current, event| {
             calls += 1;
-            projection.apply(&current, event)
+            projection.apply(current, event)
         },
     );
 
@@ -333,7 +330,7 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
     let replay = |stored: &mut IntoIter<SerializedEvent>| {
         stored.try_fold(BadgeDirectory::default(), |mut current, envelope| {
             if let Some(event) = decoder.decode(envelope)? {
-                current = projection.apply(&current, event)?;
+                current = projection.apply(current, event)?;
             }
             Ok::<_, StoredReplayError>(current)
         })
