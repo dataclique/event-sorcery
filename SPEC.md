@@ -1,8 +1,8 @@
 # event-sorcery 0.4.0 system specification
 
-This document specifies the 0.4.0 monorepo migration. It replaces the previous
-`SPEC.md` in full. The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are
-to be interpreted as described in RFC 2119.
+This specification defines the shared Rust engine and its language bindings. The
+key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are to be interpreted as
+described in RFC 2119.
 
 This specification takes precedence over conflicting implementation,
 documentation, and architectural decisions. Existing behavior that is not
@@ -18,8 +18,7 @@ typed language surfaces:
 - an idiomatic Haskell binding over a versioned C ABI.
 
 Data Clique Software Design FZCO maintains the open-source
-`dataclique/event-sorcery` repository governed by this specification. The
-project began as a fork of the ST0x implementation.
+`dataclique/event-sorcery` repository.
 
 The shared engine MUST be extracted from the implementation already present in
 this repository. It MUST continue to build on:
@@ -31,10 +30,9 @@ this repository. It MUST continue to build on:
 - the existing event-sourced job, dispatch, reactor, projection, schema, and
   delivery implementations.
 
-The binding migration extracts the existing implementation. Additional storage
-backends extend its repository contracts, not its execution or lifecycle
-semantics. Neither permits a second event store, queue, workflow engine, or set
-of durable decisions.
+Additional storage backends extend its repository contracts, not its execution
+or lifecycle semantics. Neither permits a second event store, queue, workflow
+engine, or set of durable decisions.
 
 ## Goals
 
@@ -960,6 +958,48 @@ Apalis remains the native Rust worker host. A foreign-language worker adapter
 may poll and settle jobs through the facade, but it MUST invoke the same claim,
 renewal, and settlement operations as the Apalis backend.
 
+#### Enqueue and execution
+
+`Effect::Dispatch` commits the job's `Enqueued` event and initial queue row with
+the originating command's events and any snapshot. A failed commit MUST leave
+neither the command nor the job partially published. Standalone
+`JobRuntime::enqueue` and `enqueue_with_delay` commit the job event and row in
+their own transaction. They cannot make a previous event or external effect
+atomic with the enqueue.
+
+A poll identifies candidates, not owners. The backend MUST recheck eligibility
+inside the claim transaction. A pending job is eligible when its scheduled time
+arrives. A claimed job becomes eligible only after its recorded deadline. SQLite
+acquires the writer lock with `BEGIN IMMEDIATE`; PostgreSQL locks the queue row.
+A competing claimant that no longer sees eligible work MUST NOT execute it.
+
+The native worker reserves execution capacity before claiming work. It MUST NOT
+start a handler after the claim has already expired. Lease renewal reduces the
+chance of concurrent execution but cannot cancel an external request already in
+flight. A worker that loses its claim MUST NOT settle the replacement claim. An
+optimistic conflict with a renewal does not by itself prove ownership loss. The
+worker checks the claim again within the settlement timeout.
+
+#### Retry, deferral and recovery
+
+- A recorded transient failure consumes an attempt. `RetryScheduled` preserves
+  the claim count and schedules another run with backoff. Exhausting the attempt
+  budget or reporting a terminal failure ends execution in `Dead`.
+- `JobOutcome::Defer` records `Rescheduled`, preserves the attempt count and
+  resets the claim count. Waiting for an external result is not a failure.
+- A crash before settlement can consume a claim without recording an attempt.
+  When eligible work has exhausted `max_claims`, the next claim decision records
+  `Dead` with `DeadReason::Abandoned` instead of starting another run.
+- A succeeded or dead job is not runnable. Terminal history remains available
+  for reconciliation. A dead job does not stop later jobs of the same kind.
+
+Execution is at least once, not exactly once. A crash can separate an external
+success from its durable acknowledgement. Consumers MUST deduplicate by a stable
+operation key. `JobContext::job_id` is stable across retries of one job, not
+across separate enqueues of the same business operation. For entity jobs,
+reconcile a later claim before submitting again. `NotSubmitted` permits another
+submission; `Indeterminate` requires deferral.
+
 ### Entity-scoped dispatch
 
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
@@ -1322,24 +1362,6 @@ Benchmarks cover at least aggregate load/replay, command commit, job
 claim/settlement, and reactor or projection catch-up. Haskell benchmarks MUST
 include enough repeated work to expose laziness, allocation, FFI-copying, and GC
 regressions. Benchmark results are release evidence, not git hooks.
-
-## Migration order
-
-The migration proceeds as one stacked series of draft pull requests:
-
-1. Correct this specification and the architectural record.
-2. Add characterization tests for the existing Rust behavior.
-3. Extract the erased facade from the existing implementation.
-4. Route the existing native Rust API through the facade.
-5. Add deterministic ABI codecs, the C ABI, and generated header.
-6. Bring the Haskell typed surface into the monorepo and replace its production
-   backends and decision machinery with the engine adapter.
-7. Add cross-binding conformance tests and benchmarks.
-8. Delete the superseded `event-sorcery-hs` GitHub repository after the full
-   stack is published and green.
-
-Each implementation pull request MUST remain reviewable and MUST not introduce a
-temporary parallel engine.
 
 ## Release criteria
 

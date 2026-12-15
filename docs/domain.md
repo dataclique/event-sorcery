@@ -249,7 +249,7 @@ the consumer is using cqrs-es directly?" If yes, rename.
 `EventSourced::AGGREGATE_TYPE` is a stable string written into the `events`
 table. **Once set, never change it** — the same string must forever resolve to
 the same aggregate. Convention: PascalCase matching the Rust type name
-(`"Position"`, `"OffchainOrder"`).
+(`"Position"`, `"Order"`).
 
 ### Event types
 

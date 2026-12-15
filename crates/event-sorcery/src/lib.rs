@@ -207,7 +207,7 @@ pub mod __worker {
 /// The core abstraction for event-sourced domain entities.
 ///
 /// Implement this trait on your domain type (e.g., `Position`,
-/// `OffchainOrder`) to get a complete event-sourcing setup:
+/// `Order`) to get a complete event-sourcing setup:
 /// `Lifecycle` provides a blanket `Aggregate` impl, and
 /// [`Store`] provides type-safe command dispatch.
 ///
@@ -369,7 +369,7 @@ pub trait EventSourced:
 /// ```ignore
 /// let positions: Store<Position, Backend> = /* built by StoreBuilder */;
 ///
-/// // Typed ID -- can't accidentally pass an OffchainOrderId
+/// // Typed ID -- can't accidentally pass an OrderId
 /// let symbol = Symbol::new("AAPL").unwrap();
 /// positions.send(&symbol, PositionCommand::AcknowledgeFill { .. }).await?;
 /// ```

@@ -24,29 +24,6 @@ Handlers must become pure `(state, command) -> Vec<Event>`. All side effects
 move to durable, retryable apalis-backed jobs whose enqueue commits in the same
 SQLite transaction as the events that trigger them.
 
-The shape of the job machinery is not a new design; it already exists, battle-
-tested, in the `st0x.liquidity` consumer at `src/conductor/job.rs`:
-
-- `trait Job<Ctx>` with `perform(&self, ctx: &Ctx)`, `WORKER_NAME`, `label()`,
-  `Output`, `Error`. (This ADR reshapes `Ctx` into an associated `Input` type on
-  the trait — see "`Job` trait" below.)
-- `JobQueue<Task>` newtype around
-  `apalis_sqlite::SqliteStorage<Task, JsonCodec,
-  SqliteFetcher>` with `push`,
-  `push_with_delay`, `cancel_all_pending`.
-- `build_supervised_worker!` macro that wires a `WorkerBuilder` with retry
-  policy + `ExponentialBackoff` + circuit breaker (`FAIL_STOP_RECOVERY_TIMEOUT`)
-  - terminal-failure notifier.
-- `work::<Ctx, J>` apalis handler (test-support and production variants).
-- `FailureInjector` keyed by a `JobKind` enum for end-to-end fault testing.
-- `Label` newtype for structured logging.
-- Tuned poll-interval config to meet a sub-second pickup SLO.
-
-This ADR lifts that machinery into `event-sorcery`, generalizes the
-consumer-specific bits (the `JobKind` enum's variants, anything liquidity-
-specific), wires job dispatch into the framework so events and job enqueue
-commit atomically, and removes `Services`.
-
 ## Decision
 
 ### `EventSourced` shape (after)
@@ -95,7 +72,7 @@ Handlers are sync. `Services` is gone. Reads the handler used to do via services
 (clock, config, idempotency keys) move into the `Command` itself — the caller
 supplies them at dispatch time.
 
-### `Job` trait — lifted from `conductor::job::Job` into event-sorcery
+### `Job` trait
 
 The reference trait carries its context as a generic parameter (`Job<Ctx>`).
 This ADR instead makes the context an associated `Input` type on the trait, so a
@@ -130,9 +107,7 @@ pub trait Job: Serialize + DeserializeOwned + Send + 'static {
 apalis workers require the returned future to be `Send`, which a bare `async fn`
 in a trait does not guarantee.
 
-`JOB_KIND` (which references a liquidity-specific `JobKind` enum used by
-`FailureInjector`) collapses into the generic `KIND: &'static str` so the
-failure-injection registry can key on it without naming consumer variants.
+A stable `KIND` identifies the job without an application-specific enum.
 
 ### `JobList` / `HasJob` -- one aggregate, many job types
 
@@ -313,20 +288,10 @@ re-exports the minimal subset consumers need.
 - Crash safety. Job enqueue and event persistence commit in the same SQLite
   transaction, so a crash can never leave a side effect without the event that
   records it (or vice versa).
-- One opinionated queue/worker stack across consumers; the liquidity bot's
-  `conductor::job` module collapses to consumer-specific `Job` impls + the
-  `Input` struct.
 - Sync, pure handlers.
 
-**Negative / migration cost**
+**Tradeoffs**
 
-- Breaking change across every `impl EventSourced` (workspace + downstream):
-  - drop `type Services`, add `type Jobs` (`Nil` if no jobs),
-  - remove `async fn` / `&services`; accept `&mut JobQueue<Self::Jobs>`,
-  - move external calls into `Job` variants and declare each job's `Input`,
-  - return `Vec<Self::Event>` (jobs are pushed through the queue handle).
-- `send_command`, `TestHarness::with(services)`, `wire::sqlite_snapshot_cqrs`
-  lose their services parameter and gain (where relevant) job-queue plumbing.
 - Runtime context moves from handler-time reads to command construction: every
   call site that leaned on `Services` to fetch the clock, config values, or
   idempotency keys on demand now gathers them and puts them on the `Command`
@@ -372,7 +337,6 @@ re-exports the minimal subset consumers need.
 
 ## Out of scope
 
-- `Input` construction (consumer concern; same as today in `conductor::job`
-  tests).
+- Construction of the worker input belongs to the application.
 - Schema migrations for the `Jobs` table beyond what apalis ships.
 - Multi-queue prioritization across aggregates.

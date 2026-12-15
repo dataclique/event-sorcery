@@ -1,9 +1,6 @@
 # Examples
 
-Runnable, end-to-end examples of the `event-sorcery` crate. Two examples cover
-the full surface: a simple single-entity flow, and a more realistic multi-entity
-domain with cross-entity reactors. Patterns are validated against production
-usage in `st0x.liquidity` and `st0x.issuance`.
+Run a single-entity workflow or follow events across entities with reactors.
 
 | Example               | Domain                                                                                                                    |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------- |

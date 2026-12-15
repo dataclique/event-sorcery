@@ -224,15 +224,15 @@ let position: Option<Position> = projection.load(&symbol).await?;
 ```
 
 Projections are materialized views stored in SQLite tables (named by
-`MATERIALIZED_VIEW` constant). `StoreBuilder::build()` automatically creates and wires
-projections for entities with `type Materialized = Table`.
+`MATERIALIZED_VIEW` constant). `StoreBuilder::build()` automatically creates and
+wires projections for entities with `type Materialized = Table`.
 
 ### Filtered Queries with Columns
 
 ```rust
 const STATUS: Column = Column("status");
 
-let pending_orders: Vec<OffchainOrder> = projection
+let pending_orders: Vec<Order> = projection
     .load_where(STATUS, "Pending")
     .await?;
 ```
@@ -297,7 +297,7 @@ dependencies once with `deps!`, then handle each entity in the `.on()` /
 `.exhaustive()` chain:
 
 ```rust
-deps!(RebalancingTrigger, [Position, TokenizedEquityMint]);
+deps!(RebalancingTrigger, [Position, Order]);
 
 #[async_trait]
 impl Reactor for RebalancingTrigger {
@@ -312,7 +312,7 @@ impl Reactor for RebalancingTrigger {
                 self.on_position(symbol, event).await
             })
             .on(|id, event| async move {
-                self.on_mint(id, event).await
+                self.on_order(id, event).await
             })
             .exhaustive()
             .await
@@ -667,7 +667,8 @@ events.
   and migration code
 - **NEVER create multiple `Store<Entity, Backend>` for the same entity type** --
   each entity type must have exactly ONE `Store<Entity, Backend>` instance,
-  constructed once in `Conductor::start` via `StoreBuilder`, then shared
+  constructed once in the application startup path via `StoreBuilder`, then
+  shared
   - **WHY**: multiple instances cause silent production bugs -- events persist
     but query processors registered on other instances never see them, so views
     and projections go stale without warnings
@@ -846,9 +847,9 @@ When `T` is a **struct** (e.g., `Position`, `OnChainTrade`), `<data>` is a flat
 JSON object: `{"Live": {"symbol": "AAPL", "net": "0", ...}}`. JSON paths:
 `$.Live.symbol`, `$.Live.net`.
 
-When `T` is an **enum** (e.g., `OffchainOrder`, `UsdcRebalance`), `<data>` is
-another tagged enum: `{"Live": {"Pending": {"symbol": "AAPL", ...}}}`. JSON
-paths depend on the active variant and are unsuitable for generated columns. Use
+When `T` is an **enum** (e.g., `Order`), `<data>` is another tagged enum:
+`{"Live": {"Pending": {"symbol": "AAPL", ...}}}`. JSON paths depend on the
+active variant and are unsuitable for generated columns. Use
 `GenericQuery::load()` and deserialize in Rust instead.
 
 ### Generated Columns on Views
