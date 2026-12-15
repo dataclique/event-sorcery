@@ -86,6 +86,10 @@ manifest). Run both examples' formatting, linting, tests, and demos with
 
 ## Development
 
+Before running the workspace tests, start [local PostgreSQL](#local-postgresql)
+in a separate terminal. Nextest runs unit and integration tests; Cargo runs the
+separate doctest suite.
+
 ```bash
 nix develop --impure # devenv shell: Rust, GHC, Stack and development tools
 cargo check --workspace

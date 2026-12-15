@@ -120,11 +120,13 @@ package builds and [git-hooks.nix](git-hooks.nix) for hook configuration.
   focused regression. Defer Clippy and the full workspace test run until
   substantive edits are complete. Never use `cargo build` for verification.
 
-Before handing over code, run:
+Before handing over code, run the workspace checks. Nextest runs unit and
+integration tests. Run doctests separately with Cargo:
 
 ```sh
 cargo check --workspace
 cargo nextest run --workspace --all-features
+cargo test --locked --workspace --all-features --doc
 cargo clippy --workspace --all-targets --all-features
 cargo fmt
 ```
