@@ -100,8 +100,9 @@ pub struct PublishedRow {
 ///
 /// Reads validate the registration before the row. The adapter must bind the
 /// executable definition to the registered schema version and configuration revision.
-/// Publication atomically checks the token, row fence, feed generation and
-/// checkpoint non-regression before writing.
+/// Publication atomically checks the token, row fence, active feed generation and
+/// checkpoint non-regression before writing. Matching the saved row's generation
+/// alone cannot detect a replaced feed.
 pub trait CatchUpStorage: Sync {
     /// Adapter-specific registration, storage, or publication failure.
     type Error: std::error::Error + Send + Sync;
@@ -316,23 +317,21 @@ struct ReplayBoundary {
 
 impl ReplayBoundary {
     fn new(head: CommittedHead, row: Option<&PublishedRow>) -> Option<Self> {
-        let (generation, through) = match head {
-            CommittedHead::Empty { generation } => (generation, None),
-            CommittedHead::At(position) => {
-                let (generation, _) = position.into_storage().ok()?;
-                (FeedGeneration::from_storage(generation), Some(position))
-            }
+        use CommittedHead::{At, Empty};
+
+        let generation = head.generation();
+        let through = match head {
+            Empty { .. } => None,
+            At(position) => Some(position),
         };
         if let Some(row) = row {
             if row.state.generation != generation {
                 return None;
             }
-            if let Some(saved) = row.state.checkpoint {
-                let (saved_generation, saved_position) = saved.into_storage().ok()?;
-                let (head_generation, head_position) = through?.into_storage().ok()?;
-                if saved_generation != head_generation || saved_position > head_position {
-                    return None;
-                }
+            if let Some(saved) = row.state.checkpoint
+                && !saved.is_at_or_before(through?)
+            {
+                return None;
             }
         }
         Some(Self {
@@ -377,6 +376,20 @@ where
             })
         };
     };
+
+    let mut previous = after;
+    for reference in &page {
+        let position = reference.position;
+        if !position.is_at_or_before(through)
+            || previous.is_some_and(|prior| prior == position || !prior.is_at_or_before(position))
+        {
+            return Err(ReplayError::Page {
+                through,
+                source: HistoryFault::InvalidMetadata.into(),
+            });
+        }
+        previous = Some(position);
+    }
 
     let checkpoint = last.position;
     let payload = fold_page(reader, model, decoder, &page, payload).await?;

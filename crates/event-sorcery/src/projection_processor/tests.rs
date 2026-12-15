@@ -740,6 +740,35 @@ fn rebuild_fixture() -> (GrowingFeed, MemoryRow, PublishedRow) {
 }
 
 #[tokio::test]
+async fn catch_up_rejects_out_of_range_references_before_publishing() {
+    let foreign = "4647b956-0af1-47fd-89a0-6a17f81e3d4d".parse().unwrap();
+    for invalid in [
+        rebuild_fixture().0.references[2].position,
+        CommittedPosition::from_storage(foreign, 1).unwrap(),
+    ] {
+        let (mut feed, store, original) = rebuild_fixture();
+        feed.references[0].position = invalid;
+        let boundary = feed.references[1].position;
+        let result = catch_up(
+            &feed,
+            &store,
+            store.token,
+            &NoDependencies,
+            &DependencyDecoder::new(vec![]).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CatchUpError::Replay(ReplayError::Page {
+            through, source: CommittedReadError::IncompleteHistory(HistoryFault::InvalidMetadata),
+        })) if through == boundary),
+            "{result:?}"
+        );
+        assert_eq!(store.load(store.token).await.unwrap(), Some(original));
+    }
+}
+
+#[tokio::test]
 async fn rebuild_later_page_failure_preserves_the_published_row() {
     let (feed, store, original) = rebuild_fixture();
     let missing = feed.references[1].position;

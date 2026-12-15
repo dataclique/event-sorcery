@@ -183,6 +183,11 @@ struct StoredPosition {
 }
 
 impl CommittedPosition {
+    /// Compare replay bounds internally without exposing cursor ordering to callers.
+    pub(crate) fn is_at_or_before(self, boundary: Self) -> bool {
+        self.generation == boundary.generation && self.position <= boundary.position
+    }
+
     /// Decode the generation and signed position read by a storage adapter.
     #[doc(hidden)]
     pub fn from_storage(generation: Uuid, position: i64) -> Result<Self, HistoryFault> {
