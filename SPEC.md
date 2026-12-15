@@ -980,8 +980,8 @@ has expired. The lease can expire between that check and the first poll. Lease
 renewal reduces the chance of concurrent execution but cannot cancel an external
 request already in flight. A worker that loses its claim MUST NOT settle the
 replacement claim. An optimistic conflict with a renewal does not by itself
-prove ownership loss. The worker checks the claim again within the settlement
-timeout.
+prove ownership loss. The worker retries the claim check only if time remains
+before the settlement deadline after the retry delay.
 
 #### Retry, deferral and recovery
 
