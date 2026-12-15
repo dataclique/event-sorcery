@@ -227,8 +227,11 @@ impl PostgresEventRepository {
             lease_until_ms: None,
         };
 
-        let Some(PreparedJobRenewal { event, payload }) =
-            plan_job_renewal(job_id, &checkpoint, new_lease_until_ms)?
+        let Some(PreparedJobRenewal { event, payload }) = plan_job_renewal(
+            event_sorcery::JobId::from_stream_key(job_id)?,
+            &checkpoint,
+            new_lease_until_ms,
+        )?
         else {
             transaction.rollback().await?;
             return Ok(LeaseRenewal::Held);
@@ -1783,7 +1786,7 @@ mod tests {
 
         let claim = backend
             .claim(&job_key, |read| {
-                plan_test_claim(&job_key, read, run_at, 1_000, 2)
+                plan_test_claim(job_id, read, run_at, 1_000, 2)
             })
             .await
             .unwrap();
@@ -1939,7 +1942,7 @@ mod tests {
             lease_until_ms: Some(31_000),
         };
 
-        let renewal = super::plan_job_renewal(&job_key, &checkpoint, 60_000)
+        let renewal = super::plan_job_renewal(job_id, &checkpoint, 60_000)
             .unwrap()
             .unwrap();
 
@@ -2662,7 +2665,7 @@ mod tests {
         let claim_at = |now_ms| {
             let job_key = job_key.as_str();
             repository.claim_job(job_key, move |read| {
-                plan_test_claim(job_key, read, now_ms, lease_ms, max_claims)
+                plan_test_claim(job_id, read, now_ms, lease_ms, max_claims)
             })
         };
         assert!(matches!(claim_at(run_at).await.unwrap(), Won(2)));
@@ -3081,7 +3084,7 @@ mod tests {
         );
         let Won(claim_sequence) = repository
             .claim_job(&job_key, |read| {
-                plan_test_claim(&job_key, read, run_at, lease_ms, 2)
+                plan_test_claim(job_id, read, run_at, lease_ms, 2)
             })
             .await
             .unwrap()

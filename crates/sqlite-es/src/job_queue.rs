@@ -72,8 +72,11 @@ pub async fn renew_job(
             return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
         }
 
-        let Some(PreparedJobRenewal { event, payload }) =
-            plan_job_renewal(job_id, &checkpoint, new_lease_until_ms)?
+        let Some(PreparedJobRenewal { event, payload }) = plan_job_renewal(
+            event_sorcery::JobId::from_stream_key(job_id)?,
+            &checkpoint,
+            new_lease_until_ms,
+        )?
         else {
             return Ok(TransactionOutcome::Rollback(LeaseRenewal::Held));
         };

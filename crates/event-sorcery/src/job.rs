@@ -97,6 +97,20 @@ pub trait StandaloneJob: Serialize + DeserializeOwned + Send + 'static {
 pub struct JobId(Ulid);
 
 impl JobId {
+    /// Reads an exact stream key without redirecting writes to a normalized spelling.
+    #[doc(hidden)]
+    pub fn from_stream_key(key: &str) -> Result<Self, JobSettlementFoldError> {
+        let id: Self = key
+            .parse()
+            .map_err(|_| JobSettlementFoldError::InvalidJobId)?;
+
+        if id.to_string() != key {
+            return Err(JobSettlementFoldError::InvalidJobId);
+        }
+
+        Ok(id)
+    }
+
     /// Mints a fresh job id. The framework mints one per dispatch/enqueue;
     /// public so tests and interop code can fabricate identities.
     #[must_use]
@@ -333,7 +347,7 @@ impl JobEvent {
     /// Serializes this event for the given job stream at `sequence`.
     pub(crate) fn serialized(
         &self,
-        job_id: &str,
+        job_id: JobId,
         sequence: usize,
     ) -> Result<SerializedEvent, serde_json::Error> {
         Ok(SerializedEvent {
@@ -675,7 +689,7 @@ pub struct PreparedJobRenewal {
 /// Returns no event when the deadline already covers the requested instant.
 #[doc(hidden)]
 pub fn plan_job_renewal(
-    job_id: &str,
+    job_id: JobId,
     checkpoint: &ClaimRead,
     deadline_ms: i64,
 ) -> Result<Option<PreparedJobRenewal>, JobSettlementFoldError> {
@@ -767,6 +781,9 @@ impl JobSettlement {
 #[non_exhaustive]
 #[doc(hidden)]
 pub enum JobSettlementFoldError {
+    /// The storage key is not a canonical job identifier.
+    #[error("invalid job stream identifier")]
+    InvalidJobId,
     /// The batch is not one canonical job outcome event.
     #[error("invalid job settlement event")]
     InvalidEvent,
@@ -797,7 +814,7 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
 ///
 /// The runnable check uses the event-derived deadline in the locked checkpoint.
 pub(crate) fn plan_claim(
-    job_id: &str,
+    job_id: JobId,
     read: Option<ClaimRead>,
     worker: &WorkerId,
     now_ms: i64,
@@ -811,7 +828,7 @@ pub(crate) fn plan_claim(
         Ok(lifecycle) => lifecycle,
         Err(error) => {
             error!(
-                job_id,
+                %job_id,
                 ?error,
                 "job_queue_projection payload undecodable; needs rebuild"
             );
@@ -852,7 +869,7 @@ pub(crate) fn plan_claim(
 
     let claim_seq = read.version + 1;
     let Ok(claim_seq_usize) = usize::try_from(claim_seq) else {
-        error!(job_id, claim_seq, "job claim sequence out of range");
+        error!(%job_id, claim_seq, "job claim sequence out of range");
         return ClaimDecision::Skip;
     };
 
@@ -861,11 +878,11 @@ pub(crate) fn plan_claim(
     }
 
     let Some(lease_until_ms) = now_ms.checked_add(lease_ms) else {
-        error!(job_id, now_ms, lease_ms, "job lease instant out of range");
+        error!(%job_id, now_ms, lease_ms, "job lease instant out of range");
         return ClaimDecision::Skip;
     };
     let Ok(lease_until) = instant_from_millis(lease_until_ms) else {
-        error!(job_id, lease_until_ms, "job lease instant out of range");
+        error!(%job_id, lease_until_ms, "job lease instant out of range");
         return ClaimDecision::Skip;
     };
     let claim_id = ClaimId::new();
@@ -888,7 +905,7 @@ pub(crate) fn plan_claim(
         claimed.serialized(job_id, claim_seq_usize),
         serde_json::to_string(&Lifecycle::Live(new_state)),
     ) else {
-        error!(job_id, "failed to encode Claimed");
+        error!(%job_id, "failed to encode Claimed");
         return ClaimDecision::Skip;
     };
 
@@ -906,7 +923,7 @@ pub(crate) fn plan_claim(
     }
 }
 
-fn plan_abandon(job_id: &str, kind: &JobKind, claim_seq_usize: usize) -> ClaimDecision<WonClaim> {
+fn plan_abandon(job_id: JobId, kind: &JobKind, claim_seq_usize: usize) -> ClaimDecision<WonClaim> {
     let dead = JobEvent::Dead {
         reason: DeadReason::Abandoned,
         error: "claim budget exhausted".to_string(),
@@ -918,7 +935,7 @@ fn plan_abandon(job_id: &str, kind: &JobKind, claim_seq_usize: usize) -> ClaimDe
             reason: DeadReason::Abandoned,
         })),
     ) else {
-        error!(job_id, "failed to encode Dead{{Abandoned}}");
+        error!(%job_id, "failed to encode Dead{{Abandoned}}");
         return ClaimDecision::Skip;
     };
     ClaimDecision::Abandon {
@@ -938,7 +955,7 @@ pub(crate) fn enqueued_event(request: &EnqueueRequest) -> Result<SerializedEvent
         payload: request.payload.clone(),
         run_at: instant_from_millis(request.run_at_ms)?,
     }
-    .serialized(&request.job_id.to_string(), 1)?)
+    .serialized(request.job_id, 1)?)
 }
 
 /// Builds the seed `job_queue_projection` projection payload (version 1) for an enqueue:
@@ -1137,7 +1154,7 @@ mod tests {
 
     #[test]
     fn settlement_rejects_job_batches_starting_with_enqueue_or_claim() {
-        let job_id = JobId::new().to_string();
+        let job_id = JobId::new();
         let instant = DateTime::UNIX_EPOCH;
         for first in [
             JobEvent::Enqueued {
@@ -1151,8 +1168,8 @@ mod tests {
                 lease_until: instant,
             },
         ] {
-            let first = first.serialized(&job_id, 1).unwrap();
-            let outcome = JobEvent::Succeeded.serialized(&job_id, 2).unwrap();
+            let first = first.serialized(job_id, 1).unwrap();
+            let outcome = JobEvent::Succeeded.serialized(job_id, 2).unwrap();
             assert!(matches!(
                 JobSettlement::from_events(&[first, outcome]),
                 Err(JobSettlementFoldError::InvalidEvent)
@@ -1369,6 +1386,21 @@ mod tests {
         };
         assert_eq!(claims, 1);
         assert_eq!(claim_id, ClaimId("c".to_string()));
+    }
+
+    #[test]
+    fn renewal_requires_the_exact_job_stream_key() {
+        let key = "01HF7YAT000000000000000001";
+        let job_id = JobId::from_stream_key(key).unwrap();
+
+        assert_eq!(job_id.to_string(), key);
+
+        for invalid in ["not-a-job", &key.to_ascii_lowercase()] {
+            assert!(matches!(
+                JobId::from_stream_key(invalid),
+                Err(JobSettlementFoldError::InvalidJobId)
+            ));
+        }
     }
 
     #[test]

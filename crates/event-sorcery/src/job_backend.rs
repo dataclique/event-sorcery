@@ -315,7 +315,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     clock_check = Err(JobRuntimeError::InvalidClaimPolicy);
                     return crate::ClaimDecision::Skip;
                 }
-                plan_claim(&job_id_text, read, worker, now_ms, lease_ms, max_claims)
+                plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims)
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
