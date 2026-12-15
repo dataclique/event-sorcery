@@ -408,13 +408,13 @@ impl Projection for OrderedCounters {
 
     fn apply(
         &self,
-        payload: &Self::Payload,
+        payload: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Never> {
         event
             .sync()
             .on(|id, Counted| {
-                let mut ordered = payload.clone();
+                let mut ordered = payload;
                 ordered.push(id);
                 Ok(ordered)
             })
@@ -497,7 +497,7 @@ impl Projection for Total {
 
     fn apply(
         &self,
-        payload: &u64,
+        payload: u64,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<u64, Never> {
         event
@@ -569,7 +569,7 @@ impl Projection for RejectingCounters<'_> {
 
     fn apply(
         &self,
-        payload: &Self::Payload,
+        payload: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error> {
         event
@@ -578,7 +578,7 @@ impl Projection for RejectingCounters<'_> {
                 if id == "rejected" {
                     return Err(RejectedCounter);
                 }
-                let mut updated = payload.clone();
+                let mut updated = payload;
                 updated.push(id);
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Ok(updated)
@@ -1562,7 +1562,7 @@ impl Projection for UnreloadableDefault {
     type Payload = Ratio;
     type Error = Never;
 
-    fn apply(&self, _payload: &Ratio, event: Never) -> Result<Ratio, Never> {
+    fn apply(&self, _payload: Ratio, event: Never) -> Result<Ratio, Never> {
         match event {}
     }
 }
@@ -1667,7 +1667,7 @@ impl Projection for OwnedStringDefault {
 
     fn apply(
         &self,
-        payload: &OwnedString,
+        payload: OwnedString,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<OwnedString, Never> {
         let OwnedString(saved) = payload;
@@ -1751,7 +1751,7 @@ impl<const START_PENDING: bool> Projection for PendingProjection<START_PENDING> 
 
     fn apply(
         &self,
-        _payload: &Self::Payload,
+        _payload: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Never> {
         event
@@ -1876,7 +1876,7 @@ impl Projection for NoDependencies {
     type Payload = ();
     type Error = Never;
 
-    fn apply(&self, (): &(), event: Never) -> Result<(), Never> {
+    fn apply(&self, (): (), event: Never) -> Result<(), Never> {
         match event {}
     }
 }

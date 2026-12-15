@@ -682,20 +682,14 @@ mod tests {
         assert!(matches!(
             undeclared,
             Err(
-                crate::DependencyDecodeError::UndeclaredUpcasterAggregateType {
+                crate::DependencyDecoderConfigError::UndeclaredUpcasterAggregateType {
                     aggregate_type: "Alphas",
                 }
             )
         ));
         let decoder = crate::DependencyDecoder::<TwoEntityList>::new(vec![
-            crate::ScopedUpcaster {
-                aggregate_type: Alpha::AGGREGATE_TYPE,
-                upcaster: Box::new(RenameBorn),
-            },
-            crate::ScopedUpcaster {
-                aggregate_type: Alpha::AGGREGATE_TYPE,
-                upcaster: Box::new(UpgradeBorn),
-            },
+            crate::ScopedUpcaster::for_entity::<Alpha>(RenameBorn),
+            crate::ScopedUpcaster::for_entity::<Alpha>(UpgradeBorn),
         ])
         .unwrap();
         let stored = SerializedEvent::new(
@@ -823,7 +817,7 @@ mod tests {
     fn stored_decoder_rejects_ambiguous_dependency_types() {
         assert!(matches!(
             crate::DependencyDecoder::<deps![Alpha, BetaFixture<true>]>::new(vec![]),
-            Err(crate::DependencyDecodeError::DuplicateAggregateType(
+            Err(crate::DependencyDecoderConfigError::DuplicateAggregateType(
                 "Alpha"
             ))
         ));

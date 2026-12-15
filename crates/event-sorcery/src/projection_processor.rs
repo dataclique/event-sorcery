@@ -412,7 +412,7 @@ where
             })?;
         if let Some(event) = event {
             payload = model
-                .apply(&payload, event)
+                .apply(payload, event)
                 .map_err(|source| ReplayError::Fold { position, source })?;
         }
     }

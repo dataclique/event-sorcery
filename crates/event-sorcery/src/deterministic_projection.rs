@@ -32,20 +32,20 @@ pub trait Projection: Dependent {
     ///     type Payload = Payload;
     ///     type Error = Never;
     ///
-    ///     fn apply(&self, _: &Payload, event: Never) -> Result<Payload, Never> {
+    ///     fn apply(&self, _: Payload, event: Never) -> Result<Payload, Never> {
     ///         match event {}
     ///     }
     /// }
     /// ```
     ///
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
     /// Domain failure when a dependency event cannot be folded.
-    type Error: Error + Send + Sync;
+    type Error: Error + Send + Sync + 'static;
 
     /// Return the next payload or a typed failure for this dependency event.
     fn apply(
         &self,
-        current: &Self::Payload,
+        current: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error>;
 }

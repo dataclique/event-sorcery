@@ -478,22 +478,24 @@ old aggregate-state `Projection` name does not remain as a compatibility alias.
 
 ```rust,ignore
 pub trait Projection: Dependent {
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
-    type Error: std::error::Error + Send + Sync;
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
+    type Error: std::error::Error + Send + Sync + 'static;
 
     fn apply(
         &self,
-        current: &Self::Payload,
+        current: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error>;
 }
 ```
 
-`Default` is the empty read model. The fold uses only its payload, the typed
-event, and the registered immutable configuration. It must not read clocks,
-query current aggregates, dispatch commands or perform I/O. Ordinary reactors
-are not invoked during catch-up or rebuild. Reactor notifications may wake the
-processor but never determine order.
+`Default` is the empty read model. `apply` takes ownership of the current
+payload so it can reuse allocations. A failed fold discards the candidate
+without publishing it. The fold uses only its payload, the typed event, and the
+registered immutable configuration. It must not read clocks, query current
+aggregates, dispatch commands or perform I/O. Ordinary reactors are not invoked
+during catch-up or rebuild. Reactor notifications may wake the processor but
+never determine order.
 
 The framework loads and validates every reference and envelope before filtering.
 An undeclared aggregate type is irrelevant. For a declared type, parse the
@@ -635,12 +637,12 @@ pub struct ProjectionDefinition<Model: Projection> {
 /// Store-scoped recovery read; does not require a typed projection handle.
 pub trait ProjectionRegistryReader {
     /// Registration, storage or persisted-state read failures.
-    type Error: std::error::Error + Send + Sync;
+    type Error: std::error::Error + Send + Sync + 'static;
 
-    async fn inspect_instance(
+    fn inspect_instance(
         &self,
         key: &ProjectionRoutingKey,
-    ) -> Result<PublishedProjection, Self::Error>;
+    ) -> impl Future<Output = Result<PublishedProjection, Self::Error>> + Send;
 }
 
 pub struct PublishedProjection {
@@ -651,17 +653,23 @@ pub struct PublishedProjection {
 }
 
 pub trait ProjectionAdapter<Model: Projection> {
-    type Error: std::error::Error + Send + Sync;
+    type Error: std::error::Error + Send + Sync + 'static;
 
-    async fn load(&self) -> Result<Option<ProjectionState<Model::Payload>>, Self::Error>;
-    async fn catch_up(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
-    async fn rebuild(&self) -> Result<ProjectionState<Model::Payload>, Self::Error>;
+    fn load(
+        &self,
+    ) -> impl Future<Output = Result<Option<ProjectionState<Model::Payload>>, Self::Error>> + Send;
+    fn catch_up(
+        &self,
+    ) -> impl Future<Output = Result<ProjectionState<Model::Payload>, Self::Error>> + Send;
+    fn rebuild(
+        &self,
+    ) -> impl Future<Output = Result<ProjectionState<Model::Payload>, Self::Error>> + Send;
 
     /// Rebuild from genesis and atomically publish the replacement registration and row.
-    async fn rebuild_with<Replacement: Projection>(
+    fn rebuild_with<Replacement: Projection>(
         &self,
         replacement: ProjectionDefinition<Replacement>,
-    ) -> Result<ProjectionState<Replacement::Payload>, Self::Error>;
+    ) -> impl Future<Output = Result<ProjectionState<Replacement::Payload>, Self::Error>> + Send;
 }
 
 pub struct ProjectionState<Payload> {
@@ -1336,3 +1344,4 @@ temporary parallel engine.
 - ABI version and deterministic codec conformance pass in both languages;
 - Rust and Haskell behavioral, integration, Nix, and benchmark suites pass; and
 - all open pull-request feedback is addressed.
+

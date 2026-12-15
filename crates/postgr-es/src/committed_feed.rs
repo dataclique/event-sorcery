@@ -2303,6 +2303,58 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn concurrent_independent_enqueues_share_one_feed_fence(pool: PgPool) {
+        provision_committed_job_feed(&pool).await;
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION slow_append() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_sleep(0.025);
+                RETURN NULL;
+            END;
+            $$;
+            CREATE TRIGGER slow_append AFTER INSERT ON committed_events
+                FOR EACH ROW EXECUTE FUNCTION slow_append();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut writes = tokio::task::JoinSet::new();
+        let mut expected = Vec::new();
+        for _ in 0..8 {
+            let (writer, _) = single_connection_writer(&pool).await;
+            let job = JobId::new();
+            expected.push(job.to_string());
+            writes.spawn(async move {
+                writer
+                    .enqueue(JobSeed::new(job, "burst", json!({}), 0))
+                    .await
+            });
+        }
+        while let Some(result) = writes.join_next().await {
+            result.unwrap().unwrap();
+        }
+
+        let reader = PostgresEventRepository { pool };
+        let CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
+            panic!("missing committed jobs");
+        };
+        assert_eq!(head.into_storage().unwrap().1, 8);
+        let mut actual: Vec<_> = reader
+            .read_committed(None, head, NonZeroUsize::new(8).unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|reference| reference.stream.aggregate_id)
+            .collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn reader_cannot_checkpoint_past_a_writer_paused_at_commit(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::raw_sql(
