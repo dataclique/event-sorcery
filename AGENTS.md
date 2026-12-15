@@ -16,7 +16,7 @@ specification, obtain approval for the spec change first. Use the glossary's
 names and check existing usage before introducing a new term.
 
 - [CQRS patterns](docs/cqrs.md) covers `EventSourced`, lifecycle, projections,
-  services and schema registration.
+  durable jobs and schema registration.
 - [SQLx](docs/sqlx.md) covers offline builds, query macros and the `.sqlx/`
   cache.
 
@@ -55,18 +55,16 @@ way without leaking private types or duplicating domain logic.
 
 ## Event sourcing and storage
 
-- Keep `cqrs-es` terminology behind the adapter. Use the library's domain names
-  in the public API rather than `Aggregate`, `Query`, `View` or `DomainEvent`.
-- Emit events through aggregate commands using `CqrsFramework::execute` or
+- Use `EventSourced`, `Store` and `MaterializedView` for the application API.
+  Entity events implement `DomainEvent`. Keep `Lifecycle` private.
+- Build one store per entity type at startup and share it. Send commands with
+  `Store::send`. At the `cqrs-es` boundary use `CqrsFramework::execute` or
   `execute_with_metadata`. Never insert events directly, assign sequences by
   hand or bypass the framework, including in fixtures.
-- In consuming applications, construct one framework per aggregate at startup,
-  not per request. Direct construction is appropriate in tests, CLIs and
-  migration tools.
-- Use `cqrs-es` services for command side effects in `handle()`. The
-  `{Action}er` trait describes the action, `{Domain}Service` implements it and
-  `{Domain}Manager` orchestrates it. Log command execution in the handler, where
-  the aggregate state is available, not at call sites.
+- Keep external calls out of `initialize` and `transition`. Pass observations on
+  the command. Return `Effect::Dispatch` when work must be enqueued in the same
+  transaction as the entity's dispatch event. The external call itself runs in
+  the worker. Log command execution in the handler, not at call sites.
 - Use checked arithmetic in event handlers and projections. Return an error if a
   calculation or conversion exceeds its range or loses precision. Never clamp,
   saturate or substitute a fallback value.
