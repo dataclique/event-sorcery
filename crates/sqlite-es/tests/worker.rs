@@ -193,25 +193,29 @@ mod tests {
             ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
         );
 
-        sqlx::query("DELETE FROM job_queue_projection WHERE view_id = ?1")
-            .bind(job_id.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
+        let job_key = job_id.to_string();
+
+        sqlx::query!(
+            "DELETE FROM job_queue_projection WHERE view_id = ?1",
+            job_key
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
 
-        let restored: (i64, Option<i64>) = sqlx::query_as(
+        let restored = sqlx::query!(
             "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+            job_key,
         )
-        .bind(job_id.to_string())
         .fetch_one(&pool)
         .await
         .unwrap();
 
-        assert_eq!(restored, (3, Some(60_000)));
+        assert_eq!((restored.version, restored.lease_until), (3, Some(60_000)));
 
         sqlx::raw_sql(
             "CREATE TRIGGER suppress_renewal BEFORE UPDATE ON job_queue_projection
@@ -232,15 +236,16 @@ mod tests {
             ["JobEnqueued", "JobClaimed", "JobLeaseRenewed"]
         );
 
-        let unchanged: (i64, Option<i64>) = sqlx::query_as(
+        let unchanged = sqlx::query!(
             "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+            job_key,
         )
-        .bind(job_id.to_string())
         .fetch_one(&pool)
         .await
         .unwrap();
 
-        assert_eq!(unchanged, restored);
+        assert_eq!(unchanged.version, restored.version);
+        assert_eq!(unchanged.lease_until, restored.lease_until);
 
         assert_eq!(
             runtime.acknowledge_job(claim.handle).await.unwrap(),
@@ -251,15 +256,15 @@ mod tests {
             Vec::<String>::new()
         );
 
-        let settled: (i64, Option<i64>) = sqlx::query_as(
+        let settled = sqlx::query!(
             "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
+            job_key,
         )
-        .bind(job_id.to_string())
         .fetch_one(&pool)
         .await
         .unwrap();
 
-        assert_eq!(settled, (4, None));
+        assert_eq!((settled.version, settled.lease_until), (4, None));
         assert_eq!(
             event_types(&pool, &job_id).await,
             [
@@ -798,12 +803,12 @@ mod tests {
             .await
             .unwrap();
 
-        sqlx::query(
+        sqlx::query!(
             "UPDATE job_queue_projection SET
                 payload = json_remove(payload, '$.Live.Claimed.lease_until'), lease_until = 60000
              WHERE view_id = ?1",
+            job_id.to_string(),
         )
-        .bind(job_id.to_string())
         .execute(&pool)
         .await
         .unwrap();

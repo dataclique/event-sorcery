@@ -10,23 +10,6 @@ use event_sorcery_core::{
 
 use crate::{SqliteAggregateError, insert_serialized_events_batch};
 
-const RENEWAL_FENCE: &str = "SELECT EXISTS (
-    SELECT 1 FROM events AS claim
-    CROSS JOIN (
-        SELECT sequence, event_type, payload FROM events
-        WHERE aggregate_type = 'job' AND aggregate_id = ?1
-        ORDER BY sequence DESC LIMIT 1
-    ) AS latest
-    WHERE claim.aggregate_type = 'job' AND claim.aggregate_id = ?1
-      AND claim.sequence = ?2 AND claim.event_type = 'JobClaimed'
-      AND latest.sequence = ?3
-      AND (latest.sequence = claim.sequence OR (
-          latest.event_type = 'JobLeaseRenewed'
-          AND json_extract(latest.payload, '$.LeaseRenewed.claim_id') =
-              json_extract(claim.payload, '$.Claimed.claim_id')
-      ))
-)";
-
 /// Reads the queue row under a write lock and applies the caller's claim decision.
 pub async fn claim_job<Decide, Won>(
     pool: &SqlitePool,
@@ -61,12 +44,14 @@ pub async fn renew_job(
             return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
         };
 
-        let held: bool = sqlx::query_scalar(RENEWAL_FENCE)
-            .bind(job_id)
-            .bind(claim_seq)
-            .bind(checkpoint.version)
-            .fetch_one(&mut *connection)
-            .await?;
+        let held = sqlx::query_file_scalar!(
+            "src/renewal_fence.sql",
+            job_id,
+            claim_seq,
+            checkpoint.version
+        )
+        .fetch_one(&mut *connection)
+        .await?;
 
         if !held {
             return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
@@ -404,10 +389,9 @@ mod tests {
                 true
             });
 
-        let held: bool = sqlx::query_scalar(super::RENEWAL_FENCE)
-            .bind(job_id.to_string())
-            .bind(2_i64)
-            .bind(version)
+        let key = job_id.to_string();
+
+        let held = sqlx::query_file_scalar!("src/renewal_fence.sql", key, 2_i64, version)
             .fetch_one(&mut *connection)
             .await
             .unwrap();

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM events AS claim\n    CROSS JOIN (\n        SELECT sequence, event_type, payload FROM events\n        WHERE aggregate_type = 'job' AND aggregate_id = ?1\n        ORDER BY sequence DESC LIMIT 1\n    ) AS latest\n    WHERE claim.aggregate_type = 'job' AND claim.aggregate_id = ?1\n      AND claim.sequence = ?2 AND claim.event_type = 'JobClaimed'\n      AND latest.sequence = ?3\n      AND (latest.sequence = claim.sequence OR (\n          latest.event_type = 'JobLeaseRenewed'\n          AND json_extract(latest.payload, '$.LeaseRenewed.claim_id') =\n              json_extract(claim.payload, '$.Claimed.claim_id')\n      ))\n) AS \"held!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "held!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "99cfb5a2e1eae6a777418a8450d90d67753c712d21e8b57bd9c6cdfc6be6eea2"
+}

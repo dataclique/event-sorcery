@@ -27,22 +27,6 @@ pub struct PostgresEventRepository {
 /// framework persistence. Existing SQLite migrations remain in `sqlite-es`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const RENEWAL_FENCE: &str = "SELECT EXISTS (
-    SELECT 1 FROM events AS claim
-    CROSS JOIN (
-        SELECT sequence, event_type, payload FROM events
-        WHERE aggregate_type = 'job' AND aggregate_id = $1
-        ORDER BY sequence DESC LIMIT 1
-    ) AS latest
-    WHERE claim.aggregate_type = 'job' AND claim.aggregate_id = $1
-      AND claim.sequence = $2 AND claim.event_type = 'JobClaimed'
-      AND latest.sequence = $3
-      AND (latest.sequence = claim.sequence OR (
-          latest.event_type = 'JobLeaseRenewed'
-          AND latest.payload #>> '{LeaseRenewed,claim_id}' = claim.payload #>> '{Claimed,claim_id}'
-      ))
-)";
-
 impl PersistedEventRepository for PostgresEventRepository {
     async fn get_events<A: Aggregate>(
         &self,
@@ -209,10 +193,7 @@ impl PostgresEventRepository {
             return Ok(LeaseRenewal::Lost);
         };
 
-        let held: bool = sqlx::query_scalar(RENEWAL_FENCE)
-            .bind(job_id)
-            .bind(claim_seq)
-            .bind(version)
+        let held = sqlx::query_file_scalar!("src/renewal_fence.sql", job_id, claim_seq, version)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -245,14 +226,15 @@ impl PostgresEventRepository {
             return Err(adapter_error(error.into()).into());
         }
 
-        let updated = sqlx::query(
-            "UPDATE job_queue_projection SET version = $2, payload = $3::jsonb, lease_until = $4
+        let updated = sqlx::query!(
+            "UPDATE job_queue_projection
+             SET version = $2, payload = $3::text::jsonb, lease_until = $4
              WHERE view_id = $1",
+            job_id,
+            i64::try_from(event.sequence)?,
+            payload,
+            new_lease_until_ms,
         )
-        .bind(job_id)
-        .bind(i64::try_from(event.sequence)?)
-        .bind(payload)
-        .bind(new_lease_until_ms)
         .execute(&mut *transaction)
         .await?;
 
@@ -425,16 +407,19 @@ async fn lock_settlement_checkpoint(
     job_id: &str,
 ) -> Result<Option<(i64, String)>, SettlementCheckpointError> {
     // Follow claim and recovery's table-before-row order before appending.
-    sqlx::query("LOCK TABLE job_queue_projection IN ROW EXCLUSIVE MODE")
+    sqlx::query!("LOCK TABLE job_queue_projection IN ROW EXCLUSIVE MODE")
         .execute(&mut *transaction)
         .await?;
-    let row = sqlx::query_as(
-        "SELECT version, payload::text FROM job_queue_projection WHERE view_id = $1 FOR UPDATE",
+
+    let row = sqlx::query!(
+        r#"SELECT version, payload::text AS "payload!"
+           FROM job_queue_projection WHERE view_id = $1 FOR UPDATE"#,
+        job_id,
     )
-    .bind(job_id)
     .fetch_optional(transaction)
     .await?;
-    Ok(row)
+
+    Ok(row.map(|row| (row.version, row.payload)))
 }
 
 fn prepare_settlement_checkpoint(
@@ -1802,41 +1787,48 @@ mod tests {
             event_sorcery::LeaseRenewal::Held
         ));
 
-        let recorded: (String, i64, i64) = sqlx::query_as(
+        let recorded = sqlx::query!(
             "SELECT e.event_type, q.version, q.lease_until
              FROM events e JOIN job_queue_projection q ON q.view_id = e.aggregate_id
              WHERE e.aggregate_type = 'job' AND e.aggregate_id = $1
              ORDER BY e.sequence DESC LIMIT 1",
+            job_key,
         )
-        .bind(&job_key)
         .fetch_one(&backend.pool)
         .await
         .unwrap();
 
-        assert_eq!(recorded, ("JobLeaseRenewed".to_owned(), 3, run_at + 2_000));
+        assert_eq!(recorded.event_type, "JobLeaseRenewed");
+        assert_eq!(recorded.version, 3);
+        assert_eq!(recorded.lease_until, Some(run_at + 2_000));
 
-        sqlx::query("DELETE FROM job_queue_projection WHERE view_id = $1")
-            .bind(&job_key)
-            .execute(&backend.pool)
-            .await
-            .unwrap();
+        sqlx::query!(
+            "DELETE FROM job_queue_projection WHERE view_id = $1",
+            job_key
+        )
+        .execute(&backend.pool)
+        .await
+        .unwrap();
 
         recover_job_queue_row(&backend, &job_id)
             .await
             .unwrap()
             .unwrap();
 
-        let restored: (i64, Option<i64>) = sqlx::query_as(
+        let restored = sqlx::query!(
             "SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1",
+            job_key,
         )
-        .bind(&job_key)
         .fetch_one(&backend.pool)
         .await
         .unwrap();
 
-        assert_eq!(restored, (3, Some(run_at + 2_000)));
+        assert_eq!(
+            (restored.version, restored.lease_until),
+            (3, Some(run_at + 2_000))
+        );
 
-        sqlx::query("ALTER TABLE job_queue_projection ADD CHECK (version < 4)")
+        sqlx::query!("ALTER TABLE job_queue_projection ADD CHECK (version < 4)")
             .execute(&backend.pool)
             .await
             .unwrap();
@@ -1852,17 +1844,21 @@ mod tests {
             Some("23514")
         );
 
-        let unchanged: (i64, i64, Option<i64>) = sqlx::query_as(
+        let unchanged = sqlx::query!(
             "SELECT (SELECT MAX(sequence) FROM events WHERE aggregate_type = 'job'
-                     AND aggregate_id = $1), version, lease_until
+                     AND aggregate_id = $1) AS tail, version, lease_until
              FROM job_queue_projection WHERE view_id = $1",
+            job_key,
         )
-        .bind(&job_key)
         .fetch_one(&backend.pool)
         .await
         .unwrap();
 
-        assert_eq!(unchanged, (3, 3, Some(run_at + 2_000)));
+        assert_eq!(unchanged.tail, Some(3));
+        assert_eq!(
+            (unchanged.version, unchanged.lease_until),
+            (3, Some(run_at + 2_000))
+        );
     }
 
     #[sqlx::test(migrations = false)]
@@ -1895,19 +1891,19 @@ mod tests {
             panic!("expected a live claim");
         };
 
-        let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        let writer_pid = sqlx::query_scalar!(r#"SELECT pg_backend_pid() AS "pid!""#)
             .fetch_one(&writer_pool)
             .await
             .unwrap();
 
         let mut blocker = pool.begin().await.unwrap();
 
-        let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        let blocker_pid = sqlx::query_scalar!(r#"SELECT pg_backend_pid() AS "pid!""#)
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
 
-        sqlx::query("LOCK TABLE job_queue_projection IN SHARE ROW EXCLUSIVE MODE")
+        sqlx::query!("LOCK TABLE job_queue_projection IN SHARE ROW EXCLUSIVE MODE")
             .execute(&mut *blocker)
             .await
             .unwrap();
@@ -1932,10 +1928,10 @@ mod tests {
 
         let checkpoint = super::ClaimRead {
             version: 2,
-            payload: sqlx::query_scalar(
-                "SELECT payload::text FROM job_queue_projection WHERE view_id = $1",
+            payload: sqlx::query_scalar!(
+                r#"SELECT payload::text AS "payload!" FROM job_queue_projection WHERE view_id = $1"#,
+                job_key,
             )
-            .bind(&job_key)
             .fetch_one(&mut *blocker)
             .await
             .unwrap(),
@@ -1952,12 +1948,11 @@ mod tests {
             .await
             .unwrap();
 
-        sqlx::query(
-            "UPDATE job_queue_projection SET version = 3, payload = $2::jsonb, lease_until = 60000
+        sqlx::query!(
+            "UPDATE job_queue_projection SET version = 3, payload = $2::text::jsonb, lease_until = 60000
              WHERE view_id = $1",
+            job_key, renewal.payload,
         )
-        .bind(&job_key)
-        .bind(renewal.payload)
         .execute(&mut *blocker)
         .await
         .unwrap();
@@ -1970,11 +1965,11 @@ mod tests {
             JobSettlementResult::Fenced
         );
 
-        let events: Vec<String> = sqlx::query_scalar(
+        let events: Vec<String> = sqlx::query_scalar!(
             "SELECT event_type FROM events
              WHERE aggregate_type = 'job' AND aggregate_id = $1 ORDER BY sequence",
+            job_key,
         )
-        .bind(&job_key)
         .fetch_all(&pool)
         .await
         .unwrap();
@@ -2154,17 +2149,20 @@ mod tests {
 
         let mut transaction = pool.begin().await.unwrap();
 
-        sqlx::query("SET LOCAL enable_seqscan = off")
+        sqlx::query!("SET LOCAL enable_seqscan = off")
             .execute(&mut *transaction)
             .await
             .unwrap();
 
-        sqlx::query("SET LOCAL enable_bitmapscan = off")
+        sqlx::query!("SET LOCAL enable_bitmapscan = off")
             .execute(&mut *transaction)
             .await
             .unwrap();
 
-        let explain = format!("EXPLAIN (ANALYZE, FORMAT JSON) {}", super::RENEWAL_FENCE);
+        let explain = format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            include_str!("renewal_fence.sql")
+        );
 
         let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
             .bind(job_id.to_string())
@@ -2772,11 +2770,11 @@ mod tests {
             .await
             .unwrap();
 
-        sqlx::query(
+        sqlx::query!(
             "UPDATE job_queue_projection SET payload = payload #- '{Live,Claimed,lease_until}',
                  lease_until = 60000 WHERE view_id = $1",
+            job_id.to_string(),
         )
-        .bind(job_id.to_string())
         .execute(&pool)
         .await
         .unwrap();
@@ -2792,15 +2790,15 @@ mod tests {
             JobLeaseResult::Held
         );
 
-        let row: (i64, Option<i64>) = sqlx::query_as(
+        let row = sqlx::query!(
             "SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1",
+            job_id.to_string(),
         )
-        .bind(job_id.to_string())
         .fetch_one(&pool)
         .await
         .unwrap();
 
-        assert_eq!(row, (3, Some(70_000)));
+        assert_eq!((row.version, row.lease_until), (3, Some(70_000)));
     }
 
     #[sqlx::test(migrations = false)]
