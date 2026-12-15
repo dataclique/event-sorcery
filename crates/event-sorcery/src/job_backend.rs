@@ -439,12 +439,15 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         command: JobCommand,
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
         let settled = settled_outcome(&command);
+
         let deadline = Instant::now()
             .checked_add(SETTLEMENT_TIMEOUT)
             .ok_or_else(|| JobRuntimeError::Aggregate(Box::new(SettlementTimeoutOutOfRange)))?;
+
         let verdict = settlement_attempt(&self.jobs, job_id, command, deadline)
             .await
             .map_err(|elapsed| JobRuntimeError::Aggregate(Box::new(elapsed)))?;
+
         match verdict {
             SettlementVerdict::Applied => Ok(JobSettlementResult::Applied),
             SettlementVerdict::Fenced => {
@@ -1333,6 +1336,7 @@ where
         if Instant::now() >= deadline {
             return Err(SettlementDeadlineElapsed);
         }
+
         match timeout_at(deadline, send())
             .await
             .map_err(|_| SettlementDeadlineElapsed)?
@@ -1555,17 +1559,23 @@ mod tests {
     async fn settlement_conflict_does_not_retry_after_deadline() {
         let deadline = Instant::now() + Duration::from_millis(100);
         let mut attempts = 0;
+
         let settlement = retry_settlement_conflicts(deadline, || {
             attempts += 1;
+
             ready(if attempts == 1 {
                 Err(AggregateError::AggregateConflict)
             } else {
                 Ok(())
             })
         });
+
         tokio::pin!(settlement);
+
         assert!(futures_util::poll!(&mut settlement).is_pending());
+
         advance(Duration::from_millis(101)).await;
+
         assert!(matches!(
             futures_util::poll!(&mut settlement),
             Poll::Ready(Err(SettlementDeadlineElapsed))

@@ -949,7 +949,9 @@ mod tests {
             engine.renew_job(&job_id, claim_seq + 1, 90_000).await,
             Ok(LeaseRenewal::Lost)
         ));
+
         let renewed = engine.load_events(&job_stream, None).await.unwrap();
+
         assert_eq!(renewed.len(), 3);
         assert_eq!(&renewed[..2], events);
         assert_eq!(renewed[2].sequence, 3);

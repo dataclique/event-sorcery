@@ -3795,8 +3795,10 @@ mod tests {
             ES_OK
         );
         assert_eq!(renewal, 0);
+
         let mut shorter_encoded = encode_request(&(1_u8, OpaqueBytes(token.clone()), i64::MIN));
         let shorter = caller_buffer(&mut shorter_encoded);
+
         assert_eq!(
             unsafe {
                 es_job_renew(
@@ -3809,14 +3811,18 @@ mod tests {
             ES_OK
         );
         assert_eq!(renewal, 0);
+
         let Ok(lease) = EsStore::acquire(&raw mut store) else {
             panic!("open store must be acquirable");
         };
+
         let retained_token = ClaimToken::try_from(token.clone()).unwrap();
+
         assert_eq!(
             lease.inner.claims.lock().unwrap().retained[&retained_token].lease_until_ms,
             60_000,
         );
+
         drop(lease);
 
         let mut tampered = token.clone();

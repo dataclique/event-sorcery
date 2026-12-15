@@ -154,8 +154,10 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
     ) -> Result<(), sqlx::Error> {
         let job_queue = table == "job_queue_projection";
         let table = quote_identifier(table);
+
         let sequence = i64::try_from(sequence.get())
             .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
+
         let upsert = if job_queue {
             format!(
                 "INSERT INTO {table} (view_id, version, payload, lease_until)
@@ -169,12 +171,14 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
                  ON CONFLICT(view_id) DO UPDATE SET version = $2, payload = $3::jsonb"
             )
         };
+
         sqlx::query(AssertSqlSafe(upsert))
             .bind(aggregate_id)
             .bind(sequence)
             .bind(payload)
             .execute(&mut *self.connection)
             .await?;
+
         Ok(())
     }
 }

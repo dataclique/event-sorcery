@@ -60,23 +60,28 @@ pub async fn renew_job(
         let Some(checkpoint) = read_job_projection_for_claim(connection, job_id).await? else {
             return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
         };
+
         let held: bool = sqlx::query_scalar(RENEWAL_FENCE)
             .bind(job_id)
             .bind(claim_seq)
             .bind(checkpoint.version)
             .fetch_one(&mut *connection)
             .await?;
+
         if !held {
             return Ok(TransactionOutcome::Rollback(LeaseRenewal::Lost));
         }
+
         let Some(PreparedJobRenewal { event, payload }) =
             plan_job_renewal(job_id, &checkpoint, new_lease_until_ms)?
         else {
             return Ok(TransactionOutcome::Rollback(LeaseRenewal::Held));
         };
+
         let Some(version) = append_job_event(connection, &event).await? else {
             return Err(SqliteJobError::InvalidClaimEvent);
         };
+
         write_job_projection(
             connection,
             job_id,
@@ -85,6 +90,7 @@ pub async fn renew_job(
             Some(new_lease_until_ms),
         )
         .await?;
+
         Ok(TransactionOutcome::Commit(LeaseRenewal::Held))
     })
     .await
@@ -312,9 +318,11 @@ async fn write_job_projection(
     )
     .execute(connection)
     .await?;
+
     if updated.rows_affected() != 1 {
         return Err(SqliteJobError::ProjectionCount);
     }
+
     Ok(())
 }
 
@@ -337,14 +345,18 @@ mod tests {
     #[tokio::test]
     async fn renewal_fence_work_does_not_grow_with_heartbeat_count() {
         let pool = create_test_pool().await.unwrap();
+
         let runtime = JobRuntime::build(crate::SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
+
         let job_id = JobId::new();
+
         runtime
             .enqueue_job_payload(job_id, "fixture".to_owned(), serde_json::json!({}), 1_000)
             .await
             .unwrap();
+
         let JobClaimResult::Claimed(claim) = runtime
             .claim_job(job_id, "worker", 1_000, 30_000, 10)
             .await
@@ -352,18 +364,23 @@ mod tests {
         else {
             panic!("expected a live claim");
         };
+
         assert_eq!(
             runtime.renew_job(&claim.handle, 40_000).await.unwrap(),
             JobLeaseResult::Held
         );
+
         let baseline = fence_vm_steps(&pool, job_id, 3).await;
+
         for deadline in 40_001..40_129 {
             assert_eq!(
                 runtime.renew_job(&claim.handle, deadline).await.unwrap(),
                 JobLeaseResult::Held
             );
         }
+
         let after = fence_vm_steps(&pool, job_id, 131).await;
+
         assert!(
             after <= baseline + 16,
             "renewal fencing grew from {baseline} to {after} VM steps"
@@ -374,6 +391,7 @@ mod tests {
         let mut connection = pool.acquire().await.unwrap();
         let steps = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&steps);
+
         connection
             .lock_handle()
             .await
@@ -382,6 +400,7 @@ mod tests {
                 count.fetch_add(1, Ordering::Relaxed);
                 true
             });
+
         let held: bool = sqlx::query_scalar(super::RENEWAL_FENCE)
             .bind(job_id.to_string())
             .bind(2_i64)
@@ -389,12 +408,15 @@ mod tests {
             .fetch_one(&mut *connection)
             .await
             .unwrap();
+
         connection
             .lock_handle()
             .await
             .unwrap()
             .remove_progress_handler();
+
         assert!(held);
+
         steps.load(Ordering::Relaxed)
     }
 

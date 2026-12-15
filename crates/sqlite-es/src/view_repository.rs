@@ -208,6 +208,7 @@ where
             } else {
                 SqlQueryFactory::update_view(&self.view_table)
             };
+
             if observed_payload.is_some() {
                 if self.view_table == "job_queue_projection" {
                     update.push_str(" AND CAST(payload AS BLOB) = CAST(?5 AS BLOB)");
@@ -215,6 +216,7 @@ where
                     update.push_str(" AND CAST(payload AS BLOB) = CAST(? AS BLOB)");
                 }
             }
+
             let query = sqlx::query(AssertSqlSafe(update))
                 .bind(new_version)
                 .bind(&payload)

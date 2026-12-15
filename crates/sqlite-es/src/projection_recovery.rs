@@ -150,6 +150,7 @@ impl MaterializedViewRecoveryStorage for SqliteMaterializedViewRecovery<'_> {
     ) -> Result<(), sqlx::Error> {
         let sequence = i64::try_from(sequence.get())
             .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
+
         let upsert = if table == "job_queue_projection" {
             format!(
                 "INSERT INTO {table} (view_id, version, payload, lease_until)
@@ -163,12 +164,14 @@ impl MaterializedViewRecoveryStorage for SqliteMaterializedViewRecovery<'_> {
                  ON CONFLICT(view_id) DO UPDATE SET version = ?2, payload = ?3"
             )
         };
+
         sqlx::query(AssertSqlSafe(upsert))
             .bind(aggregate_id)
             .bind(sequence)
             .bind(payload)
             .execute(&mut *self.connection)
             .await?;
+
         Ok(())
     }
 }

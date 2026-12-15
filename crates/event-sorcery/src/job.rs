@@ -680,6 +680,7 @@ pub fn plan_job_renewal(
     deadline_ms: i64,
 ) -> Result<Option<PreparedJobRenewal>, JobSettlementFoldError> {
     let state: Lifecycle<JobState> = serde_json::from_str(&checkpoint.payload)?;
+
     let Lifecycle::Live(
         ref claimed @ JobState::Claimed {
             ref claim_id,
@@ -690,22 +691,28 @@ pub fn plan_job_renewal(
     else {
         return Err(JobSettlementFoldError::NotClaimed);
     };
+
     if deadline_ms <= lease_until.timestamp_millis() {
         return Ok(None);
     }
+
     let deadline =
         DateTime::from_timestamp_millis(deadline_ms).ok_or(JobSettlementFoldError::InvalidEvent)?;
+
     let sequence = checkpoint
         .version
         .checked_add(1)
         .and_then(|version| usize::try_from(version).ok())
         .filter(|sequence| *sequence > 0)
         .ok_or(JobSettlementFoldError::InvalidEvent)?;
+
     let renewal = JobEvent::LeaseRenewed {
         claim_id: claim_id.clone(),
         lease_until: deadline,
     };
+
     let next = JobState::evolve(claimed, &renewal)?.ok_or(JobSettlementFoldError::InvalidEvent)?;
+
     Ok(Some(PreparedJobRenewal {
         event: renewal.serialized(job_id, sequence)?,
         payload: serde_json::to_string(&Lifecycle::Live(next))?,
@@ -1348,10 +1355,12 @@ mod tests {
 
         let next = JobState::evolve(&pending, &event).unwrap().unwrap();
         let encoded = serde_json::to_value(&next).unwrap();
+
         assert_eq!(
             encoded["Claimed"]["lease_until"],
             serde_json::json!(100_000)
         );
+
         let JobState::Claimed {
             claims, claim_id, ..
         } = next
@@ -1365,26 +1374,33 @@ mod tests {
     #[test]
     fn lease_renewal_advances_only_the_deadline_of_the_current_claim() {
         let state = claimed("current", 3);
+
         let renewal = JobEvent::LeaseRenewed {
             claim_id: ClaimId("current".to_owned()),
             lease_until: at(200),
         };
+
         let mut expected = state.clone();
+
         let JobState::Claimed { lease_until, .. } = &mut expected else {
             panic!("expected claimed state");
         };
         *lease_until = at(200);
+
         assert_eq!(JobState::evolve(&state, &renewal).unwrap(), Some(expected));
 
         let foreign_renewal = JobEvent::LeaseRenewed {
             claim_id: ClaimId("previous".to_owned()),
             lease_until: at(200),
         };
+
         assert_eq!(JobState::evolve(&state, &foreign_renewal).unwrap(), None);
+
         let shortened = JobEvent::LeaseRenewed {
             claim_id: ClaimId("current".to_owned()),
             lease_until: at(99),
         };
+
         assert_eq!(JobState::evolve(&state, &shortened).unwrap(), None);
     }
 
