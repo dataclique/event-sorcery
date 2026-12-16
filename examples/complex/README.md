@@ -32,15 +32,13 @@ worker verdict to move `PendingConfirmation` to `Placed` before filling it.
 
 ## Run
 
-```bash
-DATABASE_URL="postgresql://event_sorcery_test@localhost/event_sorcery_complex?host=$PWD/.tmp/devenv/runtime/postgres" \
-  cargo run --manifest-path examples/complex/Cargo.toml
-```
-
-Run the test suite (requires `DATABASE_URL` with a role that can create
-isolated test databases, as provided by `devenv up postgres`):
+Export `DATABASE_URL` once for both the demo and the PostgreSQL test suite (the
+role must be able to create isolated test databases, as provided by
+`devenv up postgres`):
 
 ```bash
+export DATABASE_URL="postgresql://event_sorcery_test@localhost/event_sorcery_complex?host=$PWD/.tmp/devenv/runtime/postgres"
+cargo run --manifest-path examples/complex/Cargo.toml
 cargo nextest run --manifest-path examples/complex/Cargo.toml
 ```
 
@@ -54,9 +52,9 @@ nu scripts/check-examples.nu
 
 Two separate migration sets are applied on startup:
 
-1. **Library storage migrations** (`events`, `snapshots`, `job_queue_projection`,
-   `schema_versions`) are applied by `PostgresBackend::bootstrap_persistence()`
-   using `postgr_es::MIGRATOR` and recorded in `_sqlx_migrations`.
+1. **Library storage migrations** (`events`, `snapshots`, `job_queue_projection`)
+   are applied by `PostgresBackend::bootstrap_persistence()` using
+   `postgr_es::MIGRATOR` and recorded in `_sqlx_migrations`.
 2. **Application view migrations** (`migrations/*_inventory_view.sql`) create
    the PostgreSQL `inventory_view` table (`view_id TEXT PRIMARY KEY`,
    `version BIGINT NOT NULL CHECK (version > 0)`, `payload JSONB NOT NULL`) and

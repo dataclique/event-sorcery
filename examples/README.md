@@ -32,8 +32,8 @@ with `devenv up postgres` (see [`examples/complex/README.md`](complex/README.md)
 for full setup and migration details):
 
 ```bash
-DATABASE_URL="postgresql://event_sorcery_test@localhost/event_sorcery_complex?host=$PWD/.tmp/devenv/runtime/postgres" \
-  cargo run --manifest-path examples/complex/Cargo.toml
+export DATABASE_URL="postgresql://event_sorcery_test@localhost/event_sorcery_complex?host=$PWD/.tmp/devenv/runtime/postgres"
+cargo run --manifest-path examples/complex/Cargo.toml
 cargo nextest run --manifest-path examples/complex/Cargo.toml
 ```
 
