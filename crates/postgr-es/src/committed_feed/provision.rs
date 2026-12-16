@@ -87,11 +87,19 @@ pub async fn provision_committed_feed(
     let owner = sqlx::PgPool::connect_with(options).await?;
     crate::MIGRATOR.run(&owner).await?;
 
-    let mut transaction = owner.begin().await?;
+    publish_runtime_access(owner.begin().await?, &database_identifier, runtime_role).await?;
+    Ok(owner)
+}
+
+async fn publish_runtime_access(
+    mut transaction: Transaction<'_, Postgres>,
+    database_identifier: &str,
+    runtime_role: &str,
+) -> Result<(), ProvisionFeedError> {
     let role_identifier = indexed_query::quote_identifier(runtime_role);
     let grants = format!(
         "REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-         GRANT TEMPORARY ON DATABASE {database_identifier} TO {role_identifier};
+         GRANT CONNECT, TEMPORARY ON DATABASE {database_identifier} TO {role_identifier};
          GRANT USAGE ON SCHEMA public TO {role_identifier};
          GRANT SELECT ON public.events, public.snapshots, public.committed_events,
              public.committed_feed_anchor, public.committed_feed_lifecycle,
@@ -105,25 +113,16 @@ pub async fn provision_committed_feed(
     sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
         .execute(&mut *transaction)
         .await?;
+
+    // Other logins may inherit CONNECT through the runtime role. Check the
+    // resulting privileges while the grant and marker can still roll back together.
     if !has_restricted_feed_access(&mut transaction, runtime_role).await? {
         return Err(ProvisionFeedError::IncompatibleWriter);
     }
-    publish_runtime_access(transaction, &database_identifier, &role_identifier).await?;
-    Ok(owner)
-}
-
-async fn publish_runtime_access(
-    mut transaction: Transaction<'_, Postgres>,
-    database_identifier: &str,
-    role_identifier: &str,
-) -> Result<(), ProvisionFeedError> {
     sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
         .execute(&mut *transaction)
         .await?;
-    let connect = format!("GRANT CONNECT ON DATABASE {database_identifier} TO {role_identifier}");
-    sqlx::query(sqlx::AssertSqlSafe(connect))
-        .execute(&mut *transaction)
-        .await?;
+
     if let Err(error) = transaction.commit().await {
         return Err(crate::UnknownCommitOutcome::classify(error)?.into());
     }
@@ -222,11 +221,44 @@ mod tests {
     use crate::MIGRATOR;
     use crate::committed_feed::tests::without_commit_response;
 
-    #[sqlx::test(migrations = false)]
-    async fn lost_provisioning_acknowledgement_preserves_uncertainty(pool: PgPool) {
-        MIGRATOR.run(&pool).await.unwrap();
+    async fn isolated_database(pool: &PgPool) -> String {
+        MIGRATOR.run(pool).await.unwrap();
         let database =
             indexed_query::quote_identifier(pool.connect_options().get_database().unwrap());
+        let revoke = format!("REVOKE CONNECT, TEMPORARY ON DATABASE {database} FROM PUBLIC");
+        sqlx::query(sqlx::AssertSqlSafe(revoke))
+            .execute(pool)
+            .await
+            .unwrap();
+        database
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn final_grants_must_pass_validation_before_publishing_the_marker(pool: PgPool) {
+        let database = isolated_database(&pool).await;
+        let mut transaction = pool.begin().await.unwrap();
+        let grant = format!("GRANT CONNECT ON DATABASE {database} TO pg_write_all_data");
+        sqlx::query(sqlx::AssertSqlSafe(grant))
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+
+        let result =
+            publish_runtime_access(transaction, &database, "event_sorcery_feed_test").await;
+        assert!(
+            matches!(result, Err(ProvisionFeedError::IncompatibleWriter)),
+            "{result:?}"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.committed_feed_lifecycle")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn lost_provisioning_acknowledgement_preserves_uncertainty(pool: PgPool) {
+        let database = isolated_database(&pool).await;
         let result = without_commit_response(&pool, 0, async |relay| {
             publish_runtime_access(
                 relay.begin().await.unwrap(),
@@ -251,9 +283,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn rejected_provisioning_commit_preserves_the_database_error(pool: PgPool) {
-        MIGRATOR.run(&pool).await.unwrap();
-        let database =
-            indexed_query::quote_identifier(pool.connect_options().get_database().unwrap());
+        let database = isolated_database(&pool).await;
         sqlx::raw_sql(
             "CREATE FUNCTION reject_marker() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN RAISE SQLSTATE '23514'; END $$;
