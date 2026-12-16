@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM events AS claim\n    CROSS JOIN (\n        SELECT sequence, event_type, payload FROM events\n        WHERE aggregate_type = 'job' AND aggregate_id = $1\n        ORDER BY sequence DESC LIMIT 1\n    ) AS latest\n    WHERE claim.aggregate_type = 'job' AND claim.aggregate_id = $1\n      AND claim.sequence = $2 AND claim.event_type = 'JobClaimed'\n      AND latest.sequence = $3\n      AND (latest.sequence = claim.sequence OR (\n          latest.event_type = 'JobLeaseRenewed'\n          AND latest.payload #>> '{LeaseRenewed,claim_id}' = claim.payload #>> '{Claimed,claim_id}'\n      ))\n) AS \"held!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3a86db7722ab383cda424a1f5a039f991d40a4be6408dc204028384d6e9cf073"
+}

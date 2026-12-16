@@ -2581,9 +2581,7 @@ mod tests {
 
         let result = without_commit_response(&pool, 0, async |writer_pool| {
             PostgresBackend { pool: writer_pool }
-                .claim(&job_key, |read| {
-                    plan_test_claim(&job_key, read, 0, 1_000, 2)
-                })
+                .claim(&job_key, |read| plan_test_claim(job, read, 0, 1_000, 2))
                 .await
         })
         .await;

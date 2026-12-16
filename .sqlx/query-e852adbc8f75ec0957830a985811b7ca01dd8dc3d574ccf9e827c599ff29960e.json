@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.event_type, q.version, q.lease_until\n             FROM events e JOIN job_queue_projection q ON q.view_id = e.aggregate_id\n             WHERE e.aggregate_type = 'job' AND e.aggregate_id = $1\n             ORDER BY e.sequence DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "events",
+            "name": "event_type"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "job_queue_projection",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_until",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "job_queue_projection",
+            "name": "lease_until"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "e852adbc8f75ec0957830a985811b7ca01dd8dc3d574ccf9e827c599ff29960e"
+}
