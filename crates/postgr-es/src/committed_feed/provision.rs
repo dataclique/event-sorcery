@@ -21,6 +21,9 @@ pub enum ProvisionFeedError {
     /// The framework schema could not be installed.
     #[error(transparent)]
     Migration(#[from] sqlx::migrate::MigrateError),
+    /// The marker and runtime CONNECT grant may have committed together.
+    #[error(transparent)]
+    UnknownCommit(#[from] crate::UnknownCommitOutcome),
 }
 
 /// Failure to activate a provisioned fresh feed.
@@ -49,7 +52,8 @@ pub enum ActivateFeedError {
 /// The supplied runtime login must already exist. Do not give legacy writers the owner role.
 /// The returned pool is the owner pool; runtime code connects separately under its own login.
 /// PostgreSQL cannot transact `CREATE DATABASE` with schema setup: a failure after creation
-/// may leave an unmarked database that this operation will not reuse.
+/// may leave an unmarked database that this operation will not reuse. If the final
+/// commit is uncertain, the runtime login may already have access.
 ///
 /// # Errors
 ///
@@ -104,6 +108,15 @@ pub async fn provision_committed_feed(
     if !has_restricted_feed_access(&mut transaction, runtime_role).await? {
         return Err(ProvisionFeedError::IncompatibleWriter);
     }
+    publish_runtime_access(transaction, &database_identifier, &role_identifier).await?;
+    Ok(owner)
+}
+
+async fn publish_runtime_access(
+    mut transaction: Transaction<'_, Postgres>,
+    database_identifier: &str,
+    role_identifier: &str,
+) -> Result<(), ProvisionFeedError> {
     sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
         .execute(&mut *transaction)
         .await?;
@@ -111,8 +124,10 @@ pub async fn provision_committed_feed(
     sqlx::query(sqlx::AssertSqlSafe(connect))
         .execute(&mut *transaction)
         .await?;
-    transaction.commit().await?;
-    Ok(owner)
+    if let Err(error) = transaction.commit().await {
+        return Err(crate::UnknownCommitOutcome::classify(error)?.into());
+    }
+    Ok(())
 }
 
 /// Activate a store marked fresh by trusted provisioning, using its owner pool.
@@ -197,4 +212,71 @@ pub(crate) async fn activate_fresh_feed(
         .await?;
     let generation = generation.parse().map_err(sqlx::Error::decode)?;
     Ok(FeedGeneration::from_storage(generation))
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+
+    use super::{ProvisionFeedError, publish_runtime_access};
+    use crate::MIGRATOR;
+    use crate::committed_feed::tests::without_commit_response;
+
+    #[sqlx::test(migrations = false)]
+    async fn lost_provisioning_acknowledgement_preserves_uncertainty(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let database =
+            indexed_query::quote_identifier(pool.connect_options().get_database().unwrap());
+        let result = without_commit_response(&pool, 0, async |relay| {
+            publish_runtime_access(
+                relay.begin().await.unwrap(),
+                &database,
+                "event_sorcery_feed_test",
+            )
+            .await
+        })
+        .await;
+
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, ProvisionFeedError::UnknownCommit(_)),
+            "{error:?}"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.committed_feed_lifecycle")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn rejected_provisioning_commit_preserves_the_database_error(pool: PgPool) {
+        MIGRATOR.run(&pool).await.unwrap();
+        let database =
+            indexed_query::quote_identifier(pool.connect_options().get_database().unwrap());
+        sqlx::raw_sql(
+            "CREATE FUNCTION reject_marker() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE SQLSTATE '23514'; END $$;
+             CREATE CONSTRAINT TRIGGER reject_marker AFTER INSERT ON committed_feed_lifecycle
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_marker();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let error = publish_runtime_access(
+            pool.begin().await.unwrap(),
+            &database,
+            "event_sorcery_feed_test",
+        )
+        .await
+        .unwrap_err();
+        let ProvisionFeedError::Storage(source) = error else {
+            panic!("expected a definite rejection: {error:?}");
+        };
+        assert_eq!(
+            source.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+    }
 }
