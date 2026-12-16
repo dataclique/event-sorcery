@@ -1,26 +1,29 @@
-//! Multi-entity `event-sorcery` example: an order/inventory domain with
-//! one reactor watching both event streams (alerts) and one reactor
-//! watching `Order` only (audit log). Placing an order KICKS OFF a durable
-//! `SendOrderConfirmation` job (ADR-0009): the order is `PendingConfirmation`
-//! until the worker's verdict is delivered back, and only then can it fill.
+//! Multi-entity `event-sorcery` example backed by PostgreSQL: an
+//! order/inventory domain with one reactor watching both event streams
+//! (alerts) and one reactor watching `Order` only (audit log). Placing an
+//! order kicks off a durable `SendOrderConfirmation` job: the order stays
+//! `PendingConfirmation` until the worker's verdict is delivered back, and
+//! only then can it fill.
 //!
-//! Run with: `cargo run --manifest-path examples/complex/Cargo.toml`
+//! Run against a fresh PostgreSQL database with:
+//! `DATABASE_URL=... cargo run --manifest-path examples/complex/Cargo.toml`
 //!
-//! See `README.md` next to this file for design notes; see each module
-//! for the entity/reactor definitions and tests.
+//! See `README.md` next to this file for PostgreSQL setup, migrations, and
+//! design notes; see each module for the entity/reactor definitions and tests.
 
+use std::env;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use event_sorcery::{
-    Clock, EventSourced, JobInput, JobRuntime, JobWorkerConfig, StoreBuilder,
+    Clock, JobInput, JobRuntime, JobWorkerConfig, PersistenceBackend, StoreBuilder,
     build_supervised_worker, load_entity,
 };
-use sqlite_es::count_aggregates;
+use postgr_es::PostgresBackend;
 
 mod audit_log;
 mod inventory;
@@ -36,8 +39,19 @@ const LOW_WATER: u32 = 2;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let pool = SqlitePool::connect(":memory:").await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    let database_url = env::var("DATABASE_URL").map_err(
+        |_| "DATABASE_URL must point to a PostgreSQL database (see examples/complex/README.md)",
+    )?;
+    let pool = PgPool::connect(&database_url).await?;
+    let backend = PostgresBackend { pool: pool.clone() };
+
+    // Apply canonical library migrations (`_sqlx_migrations`), then apply this
+    // application's view-table migrations in a separate history table so the
+    // two migrators never reject each other's version records.
+    backend.bootstrap_persistence().await?;
+    let mut app_migrator = sqlx::migrate!("./migrations");
+    app_migrator.dangerous_set_table_name("_app_sqlx_migrations");
+    app_migrator.run(&pool).await?;
 
     // One reactor instance, shared across both stores. cqrs-es dispatches
     // every event to every registered reactor for that aggregate type;
@@ -47,17 +61,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let audit = Arc::new(AuditLog::new());
 
     // Order is Materialized = Nil -- no projection tuple in the return type.
-    let orders =
-        StoreBuilder::<Order, _>::with_backend(sqlite_es::SqliteBackend { pool: pool.clone() })
-            .with(stock_alert.clone())
-            .with(audit.clone())
-            .build()
-            .await?;
+    let orders = StoreBuilder::<Order, _>::with_backend(backend.clone())
+        .with(stock_alert.clone())
+        .with(audit.clone())
+        .build()
+        .await?;
 
     // Inventory is Materialized = Table -- the auto-wired projection is
     // returned alongside the store, and our custom reactor runs next to it.
     let (inventory, inventory_projection) =
-        StoreBuilder::<Inventory, _>::with_backend(sqlite_es::SqliteBackend { pool: pool.clone() })
+        StoreBuilder::<Inventory, _>::with_backend(backend.clone())
             .with(stock_alert.clone())
             .build()
             .await?;
@@ -94,7 +107,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .await?;
     }
 
-    let runtime = JobRuntime::build(sqlite_es::SqliteBackend { pool: pool.clone() }).await?;
+    let runtime = JobRuntime::build(backend.clone()).await?;
     let config = JobWorkerConfig {
         poll_interval: Duration::from_millis(25),
         ..JobWorkerConfig::default()
@@ -150,29 +163,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         inventory_state.item, inventory_state.on_hand
     );
 
-    // Standalone helpers -- useful for CLI / migration code that does not
+    // Standalone helper -- useful for CLI / migration code that does not
     // hold a long-lived Store. `load_entity` replays from events; for
     // Materialized = Table entities a MaterializedView::load would be cheaper.
-    let order_via_helper =
-        load_entity::<Order>(&sqlite_es::SqliteBackend { pool: pool.clone() }, &order_one)
-            .await?
-            .ok_or("order missing")?;
+    let order_via_helper = load_entity::<Order>(&backend, &order_one)
+        .await?
+        .ok_or("order missing")?;
     println!(
         "load_entity(order_one)       = {{ item: {}, quantity: {}, status: {:?} }}",
         order_via_helper.item, order_via_helper.quantity, order_via_helper.status
     );
 
-    let total_orders = count_aggregates(&pool, Order::AGGREGATE_TYPE).await?;
-    println!("order aggregate count        = {total_orders}");
-
-    // Order opts into CompactionPolicy::CompactAfterSnapshot so events
-    // covered by a snapshot can be reclaimed. SNAPSHOT_SIZE = 1 means every
-    // command wrote a snapshot, so most order events are eligible.
-    // Inventory keeps the default Retain because its projection rebuild path
-    // reads from the events table.
-    let deleted =
-        sqlite_es::compact_events(&pool, Order::AGGREGATE_TYPE, Order::COMPACTION_POLICY).await?;
-    println!("compact_events(Order)        = {deleted} events reclaimed");
+    // Inventory keeps CompactionPolicy::Retain so PostgreSQL projection
+    // rebuilds can replay every entity from the retained event history.
+    inventory_projection.rebuild_all().await?;
+    let all_inventory = inventory_projection.load_all().await?;
+    println!(
+        "rebuild_all(Inventory)       = {} projected SKU(s)",
+        all_inventory.len()
+    );
 
     Ok(())
 }
