@@ -1,7 +1,6 @@
 # 0020. Fence PostgreSQL committed-feed writes at the database boundary
 
 - Status: Accepted
-- Issue: [#142](https://github.com/dataclique/event-sorcery/issues/142)
 - Builds on [ADR 0019](0019-committed-feed-history-safety.md)
 
 ## Context
