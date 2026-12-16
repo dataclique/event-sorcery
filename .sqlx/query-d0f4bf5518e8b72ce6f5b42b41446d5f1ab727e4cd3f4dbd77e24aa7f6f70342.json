@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "LOCK TABLE job_queue_projection IN SHARE ROW EXCLUSIVE MODE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "d0f4bf5518e8b72ce6f5b42b41446d5f1ab727e4cd3f4dbd77e24aa7f6f70342"
+}

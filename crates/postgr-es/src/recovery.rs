@@ -293,12 +293,22 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {target}")))
                 .execute(&mut *recovery.transaction)
                 .await?;
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {target} (view_id, version, payload)
-                 SELECT view_id, version, payload FROM pg_temp.es_staged_projection"
-            )))
-            .execute(&mut *recovery.transaction)
-            .await?;
+            let publish = if table == "job_queue_projection" {
+                format!(
+                    "INSERT INTO {target} (view_id, version, payload, lease_until)
+                     SELECT view_id, version, payload,
+                            (payload #>> '{{Live,Claimed,lease_until}}')::bigint
+                     FROM pg_temp.es_staged_projection"
+                )
+            } else {
+                format!(
+                    "INSERT INTO {target} (view_id, version, payload)
+                     SELECT view_id, version, payload FROM pg_temp.es_staged_projection"
+                )
+            };
+            sqlx::query(AssertSqlSafe(publish))
+                .execute(&mut *recovery.transaction)
+                .await?;
             return recovery.finish().await;
         }
         Err(staged_projection_changed())

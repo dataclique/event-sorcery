@@ -84,12 +84,8 @@ dependency. Run the test with
   conventions.
 - [`docs/cqrs.md`](docs/cqrs.md) — event-sourcing patterns, the `EventSourced`
   trait, projections, typed jobs, schema registry.
-- [`docs/event-sourced-job-backend-spec.md`](docs/event-sourced-job-backend-spec.md)
-  — the durable-jobs backend: claim/ack/fence/lease, the worker, the concurrency
-  rationale.
-- [`docs/migrating-to-durable-jobs.md`](docs/migrating-to-durable-jobs.md) —
-  moving an existing manual / apalis job system onto event-sorcery durable jobs:
-  what's covered, the prerequisites, and the safe per-kind cutover.
+- [Durable jobs](SPEC.md#durable-jobs-and-apalis) - enqueue, worker leases,
+  retries and recovery.
 - [`docs/sqlx.md`](docs/sqlx.md) — `SQLX_OFFLINE`, `query!` vs runtime queries,
   regenerating the query cache.
 - [`docs/ttdd.md`](docs/ttdd.md) — type-driven TDD methodology used in this

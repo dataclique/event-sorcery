@@ -1,6 +1,6 @@
 # 0020. Fence PostgreSQL committed-feed writes at the database boundary
 
-- Status: Proposed
+- Status: Accepted
 - Issue: [#142](https://github.com/dataclique/event-sorcery/issues/142)
 - Builds on [ADR 0019](0019-committed-feed-history-safety.md)
 
@@ -13,7 +13,7 @@ the feed would be invisible to replay; updating a retained envelope would also
 change replay without moving its cursor. An empty schema at migration time does
 not prove the database has never held events.
 
-## Proposed decision
+## Decision
 
 Separate trusted provisioning from runtime use. Provisioning creates a new
 store, installs the schema and writer restrictions, and records the inactive

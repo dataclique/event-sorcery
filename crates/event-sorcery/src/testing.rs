@@ -27,7 +27,7 @@ use crate::reactor::Reactor;
 /// Times are Unix milliseconds for `now_ms` and a duration for `lease_ms`.
 /// A winning decision carries its event sequence, not the private job state.
 pub fn plan_test_claim(
-    job_id: &str,
+    job_id: crate::JobId,
     read: Option<crate::ClaimRead>,
     now_ms: i64,
     lease_ms: i64,

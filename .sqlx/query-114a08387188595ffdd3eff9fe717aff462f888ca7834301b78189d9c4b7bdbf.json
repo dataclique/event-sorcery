@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "ALTER TABLE job_queue_projection ADD CHECK (version < 4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "114a08387188595ffdd3eff9fe717aff462f888ca7834301b78189d9c4b7bdbf"
+}

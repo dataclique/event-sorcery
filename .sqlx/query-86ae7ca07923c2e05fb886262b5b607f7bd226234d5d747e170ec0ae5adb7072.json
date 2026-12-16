@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE job_queue_projection SET version = 3, payload = $2::text::jsonb, lease_until = 60000\n             WHERE view_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "86ae7ca07923c2e05fb886262b5b607f7bd226234d5d747e170ec0ae5adb7072"
+}
