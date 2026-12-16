@@ -29,9 +29,11 @@ def with-ephemeral-postgres [action: closure] {
 
     try {
         ^initdb --no-locale --encoding=UTF8 --username=postgres --auth-local=trust --auth-host=reject -D $pgdata | ignore
-        ^pg_ctl -D $pgdata -l $log -o $"-k ($sock) -h ''" -w start | ignore
+        let escaped_sock = ($sock | str replace -a "'" "'\\''")
+        ^pg_ctl -D $pgdata -l $log -o $"-k '($escaped_sock)' -h ''" -w start | ignore
         ^createdb --host $sock --username postgres event_sorcery_complex
-        let url = $"postgresql://postgres@localhost/event_sorcery_complex?host=($sock)"
+        let query = ({ host: $sock } | url build-query)
+        let url = $"postgresql://postgres@localhost/event_sorcery_complex?($query)"
         do $action $url
     } catch { |err|
         do -i { ^pg_ctl -D $pgdata -m immediate stop } | complete | ignore
