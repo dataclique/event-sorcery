@@ -1,3 +1,5 @@
+-- Ordinary writers need to detect the fence without reading feed tables.
+-- Any surviving metadata counts: a partial restore must not bypass the lock.
 CREATE FUNCTION public.has_committed_feed_metadata() RETURNS boolean
 LANGUAGE sql
 STABLE
