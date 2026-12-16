@@ -86,6 +86,84 @@ async fn committed_claim_without_acknowledgement_reports_unknown(pool: PgPool) {
     .await;
 }
 
+async fn claimed_job(pool: &PgPool) -> JobId {
+    provision_committed_job_feed(pool).await;
+    let job = JobId::new();
+    let repository = PostgresEventRepository { pool: pool.clone() };
+    repository
+        .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+        .await
+        .unwrap();
+    PostgresBackend { pool: pool.clone() }
+        .claim(&job.to_string(), |read| {
+            plan_test_claim(job, read, 0, 1_000, 2)
+        })
+        .await
+        .unwrap();
+    job
+}
+
+#[sqlx::test(migrations = false)]
+async fn committed_renewal_without_acknowledgement_reports_unknown(pool: PgPool) {
+    let job = claimed_job(&pool).await;
+    let result = without_commit_response(&pool, 0, async |writer_pool| {
+        PostgresEventRepository { pool: writer_pool }
+            .renew_job(&job.to_string(), 2, 7_000)
+            .await
+    })
+    .await;
+
+    let Err(PostgresBackendError::Persistence(error)) = result else {
+        panic!("expected an uncertain renewal, got {:?}", result.err());
+    };
+    assert_unknown_job_commit(error);
+    assert_durable_job_write(
+        pool,
+        job,
+        &[
+            (1, "JobEnqueued"),
+            (2, "JobClaimed"),
+            (3, "JobLeaseRenewed"),
+        ],
+        (3, "claimed", Some(7_000)),
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn rejected_renewal_preserves_claim_and_head(pool: PgPool) {
+    let job = claimed_job(&pool).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE SQLSTATE '23514'; END $$;
+         CREATE CONSTRAINT TRIGGER reject_renewal AFTER UPDATE ON job_queue_projection
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_renewal();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = PostgresEventRepository { pool: pool.clone() }
+        .renew_job(&job.to_string(), 2, 7_000)
+        .await
+        .err()
+        .expect("the constraint must reject commit");
+    let PostgresBackendError::Sql(source) = error else {
+        panic!("expected a definite rejection: {error:?}");
+    };
+    assert_eq!(
+        source.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    assert_durable_job_write(
+        pool,
+        job,
+        &[(1, "JobEnqueued"), (2, "JobClaimed")],
+        (2, "claimed", Some(1_000)),
+    )
+    .await;
+}
+
 #[sqlx::test(migrations = false)]
 async fn lost_settlement_acknowledgement_is_not_a_refusal(pool: PgPool) {
     provision_committed_job_feed(&pool).await;

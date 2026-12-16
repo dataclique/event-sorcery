@@ -318,8 +318,10 @@ impl PostgresEventRepository {
             return Err(PostgresBackendError::ProjectionCount);
         }
 
-        transaction.commit().await?;
-
+        if let Err(error) = transaction.commit().await {
+            let rejected = UnknownCommitOutcome::classify(error).map_err(PersistenceError::from)?;
+            return Err(rejected.into());
+        }
         Ok(LeaseRenewal::Held)
     }
 
