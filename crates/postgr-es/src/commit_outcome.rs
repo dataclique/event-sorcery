@@ -37,3 +37,71 @@ impl From<UnknownCommitOutcome> for cqrs_es::persist::PersistenceError {
         Self::UnknownError(Box::new(source))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cqrs_es::persist::PersistenceError;
+    use sqlx::PgPool;
+    use std::error::Error;
+    use std::io::ErrorKind;
+
+    use super::UnknownCommitOutcome;
+
+    #[sqlx::test(migrations = false)]
+    async fn deferred_constraint_violation_is_a_definitive_rejection(pool: PgPool) {
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE reservations (slot int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+             INSERT INTO reservations VALUES (1), (1);",
+        )
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+
+        let failure = transaction.commit().await.unwrap_err();
+        let rejected = UnknownCommitOutcome::classify(failure).unwrap();
+        assert_eq!(
+            rejected.as_database_error().unwrap().code().as_deref(),
+            Some("23505")
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn ambiguous_server_errors_preserve_the_sqlstate(pool: PgPool) {
+        for (statement, code) in [
+            ("DO $$ BEGIN RAISE SQLSTATE '40003'; END $$", "40003"),
+            ("DO $$ BEGIN RAISE SQLSTATE '08006'; END $$", "08006"),
+        ] {
+            let error = sqlx::query(statement).execute(&pool).await.unwrap_err();
+            let unknown = UnknownCommitOutcome::classify(error).unwrap_err();
+            let driver = unknown
+                .source()
+                .unwrap()
+                .downcast_ref::<sqlx::Error>()
+                .unwrap();
+            assert_eq!(
+                driver.as_database_error().unwrap().code().as_deref(),
+                Some(code)
+            );
+        }
+    }
+
+    #[test]
+    fn lost_connection_keeps_the_typed_cause_across_the_persistence_boundary() {
+        let failure = sqlx::Error::Io(ErrorKind::ConnectionReset.into());
+        let unknown = UnknownCommitOutcome::classify(failure).unwrap_err();
+        let PersistenceError::UnknownError(source) = PersistenceError::from(unknown) else {
+            panic!("lost acknowledgement must not be retryable");
+        };
+
+        let unknown = source.downcast_ref::<UnknownCommitOutcome>().unwrap();
+        let driver = unknown
+            .source()
+            .unwrap()
+            .downcast_ref::<sqlx::Error>()
+            .unwrap();
+        assert!(
+            matches!(driver, sqlx::Error::Io(error) if error.kind() == ErrorKind::ConnectionReset)
+        );
+    }
+}
