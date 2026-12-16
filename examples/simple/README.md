@@ -24,7 +24,7 @@ without changing the example's domain code.
 | `impl EventSourced` (all four methods)                      | `support_ticket.rs`                          |
 | Typed `Id` with `Display` + `FromStr`                       | `TicketId`                                   |
 | Domain error with `thiserror`                               | `SupportTicketError`                         |
-| `type Materialized = Table` + `MATERIALIZED_VIEW = Table`          | trait consts                                 |
+| `type Materialized = Table` + `MATERIALIZED_VIEW = Table`   | trait consts                                 |
 | Typed durable jobs: `type Jobs = jobs![…]`                  | `NotifyClosed`, the `Close` handler          |
 | `impl Job` + a supervised worker via the macro              | `NotifyClosed`, `build_supervised_worker!`   |
 | View-table SQL with a generated column                      | `migrations/*_support_ticket_view.sql`       |
@@ -77,13 +77,3 @@ pollers, and startup recovery use, since they have no command commit to ride.
 `main` enqueues one `NotifyClosed` this way, and the worker drains it alongside
 the command-born one. (Unlike the handler push, a standalone enqueue is its own
 transaction, not atomic with whatever event or poll prompted it.)
-
-## Migrating from an existing job system
-
-This example enqueues jobs both from a command handler (the atomic-with-events
-path) and standalone on the runtime. If you are moving an existing manual or
-apalis-backed job system onto event-sorcery durable jobs — where jobs are
-enqueued from reactors, polling loops, or other jobs, not command handlers — see
-[`docs/migrating-to-durable-jobs.md`](../../docs/migrating-to-durable-jobs.md):
-what event-sorcery covers, the enqueue-side prerequisites still landing, and the
-safe per-kind cutover.

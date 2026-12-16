@@ -47,59 +47,30 @@ without depending on an already-running developer service.
 
 ## Regenerating the query cache
 
-The checked-in metadata describes SQLite queries. The development shell's
-`DATABASE_URL` points to PostgreSQL for fixture tests, so override it explicitly
-when preparing the SQLite query cache. Create a disposable database and apply
-the library's SQLite migrations first:
+Prepare each adapter separately. A single `DATABASE_URL` cannot describe both
+SQLite and PostgreSQL. Use disposable databases, apply the corresponding
+migrations, and point `SQLX_OFFLINE_DIR` at the shared cache. For PostgreSQL,
+set `PREPARE_PG_URL` to an empty test database, not an application database.
 
 ```bash
 mkdir -p .tmp/sqlx
-sqlx --no-dotenv database create --database-url sqlite://.tmp/sqlx/prepare.sqlite
-sqlx --no-dotenv migrate run --database-url sqlite://.tmp/sqlx/prepare.sqlite \
-  --source crates/sqlite-es/migrations
-cargo sqlx prepare --no-dotenv --workspace \
-  --database-url sqlite://.tmp/sqlx/prepare.sqlite -- --all-targets --all-features
+sqlite_url="sqlite://$PWD/.tmp/sqlx/prepare.sqlite"
+sqlx --no-dotenv database create --database-url "$sqlite_url"
+sqlx --no-dotenv migrate run --database-url "$sqlite_url" --source crates/sqlite-es/migrations
+sqlx --no-dotenv migrate run --database-url "$PREPARE_PG_URL" --source crates/postgr-es/migrations
+
+export SQLX_OFFLINE_DIR="$PWD/.sqlx"
+SQLX_OFFLINE=false DATABASE_URL="$sqlite_url" cargo check -p sqlite-es --all-targets --all-features
+SQLX_OFFLINE=false DATABASE_URL="$PREPARE_PG_URL" cargo check -p postgr-es --all-targets --all-features
+SQLX_OFFLINE=true cargo check --workspace --all-targets --all-features
 ```
 
-`prepare` performs online query analysis against that database; ordinary builds
-continue using `SQLX_OFFLINE=true`. PostgreSQL repository queries use runtime
-query functions and are verified by their real-database tests, not this SQLite
-metadata cache.
-
-Inspect the updated `.sqlx/` files and check the relevant metadata into version
-control. Keep the disposable database in the ignored `.tmp/` directory; do not
-commit it.
-
-### Pitfall: missing offline metadata for test-only queries
-
-Test-only query macros need cache entries for the targets and features used by
-the test run. If preparation omits one, `cargo nextest run` can enable a query
-whose metadata is absent and fail with:
-
-```text
-`SQLX_OFFLINE=true` but there is no cached data for this query
-```
-
-**The fix: use runtime query functions in test code.** Instead of the
-compile-time macro `sqlx::query_scalar!("...")`, use the runtime function
-`sqlx::query_scalar("...")`. The non-macro version doesn't need offline cache
-entries. Runtime queries avoid compile-time cache requirements; tests still
-execute against their actual storage backend.
-
-```rust
-// Requires an offline cache entry when SQLX_OFFLINE=true.
-#[cfg(test)]
-let count = sqlx::query_scalar!("SELECT COUNT(*) FROM my_table")
-    .fetch_one(pool).await?;
-
-// WORKS -- runtime query, no cache needed
-#[cfg(test)]
-let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM my_table")
-    .fetch_one(pool).await?;
-```
-
-Note the type annotation on the `let` binding -- the runtime function doesn't
-infer return types like the macro does.
+Review the generated metadata and remove entries for retired queries only after
+checking both adapters. Include test targets: a library-only check misses
+queries used only by integration tests. Keep static SQL in checked macros. For
+example, each adapter uses `query_file_scalar!` for the renewal fence so its
+query-plan test can read the same SQL. Use runtime queries for SQL assembled
+from identifiers or clauses selected at runtime.
 
 ## Dynamic PostgreSQL queries
 

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE job_queue_projection SET payload = payload #- '{Live,Claimed,lease_until}',\n                 lease_until = 60000 WHERE view_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8a8ff983d6812117ebbaececacadba1b88a9d766b360b430af6719d27ccf0b0f"
+}

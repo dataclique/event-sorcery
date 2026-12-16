@@ -9,6 +9,8 @@ let
       craneLib.filterCargoSources path type
       || pkgs.lib.hasPrefix (toString ./crates/sqlite-es/migrations) path
       || pkgs.lib.hasPrefix (toString ./crates/postgr-es/migrations) path
+      || path == toString ./crates/sqlite-es/src/renewal_fence.sql
+      || path == toString ./crates/postgr-es/src/renewal_fence.sql
       || pkgs.lib.hasPrefix (toString ./.sqlx) path
       || pkgs.lib.hasPrefix (toString ./bindings/haskell/conformance) path;
   };
