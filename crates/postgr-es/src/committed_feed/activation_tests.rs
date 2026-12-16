@@ -13,6 +13,65 @@ use super::tests::{provision_committed_job_feed, wait_for_blocker};
 use crate::{MIGRATOR, PostgresBackend, PostgresEventRepository};
 
 #[sqlx::test(migrations = false)]
+async fn activation_rejects_database_access_for_unfenced_writers(pool: PgPool) {
+    let db = format!("feed_{}", JobId::new());
+    let role = "event_sorcery_feed_test";
+    let owner = crate::provision_committed_feed(&pool, &db, role)
+        .await
+        .unwrap();
+    let database = indexed_query::quote_identifier(&db);
+    let grant = format!("GRANT CONNECT ON DATABASE {database} TO pg_write_all_data");
+    sqlx::query(sqlx::AssertSqlSafe(grant))
+        .execute(&owner)
+        .await
+        .unwrap();
+
+    let result = crate::activate_committed_feed(&owner, role).await;
+    owner.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(crate::ActivateFeedError::IncompatibleWriter)),
+        "{result:?}"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn reopen_rejects_public_execution_of_writer_routines(pool: PgPool) {
+    let db = format!("feed_{}", JobId::new());
+    let role = "event_sorcery_feed_test";
+    let owner = crate::provision_committed_feed(&pool, &db, role)
+        .await
+        .unwrap();
+    crate::activate_committed_feed(&owner, role).await.unwrap();
+    let runtime = PgPool::connect_with(owner.connect_options().as_ref().clone().username(role))
+        .await
+        .unwrap();
+    PostgresBackend::open_committed_feed(runtime.clone())
+        .await
+        .unwrap();
+
+    sqlx::query("GRANT EXECUTE ON FUNCTION public.clear_committed_snapshots(text) TO PUBLIC")
+        .execute(&owner)
+        .await
+        .unwrap();
+    let result = PostgresBackend::open_committed_feed(runtime.clone()).await;
+    runtime.close().await;
+    owner.close().await;
+    let database = indexed_query::quote_identifier(&db);
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(crate::OpenFeedError::IncompatibleWriter)
+    ));
+}
+
+#[sqlx::test(migrations = false)]
 async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
     let role = "event_sorcery_feed_test";
     let db = format!("feed_{}", JobId::new());

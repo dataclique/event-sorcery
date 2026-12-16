@@ -64,15 +64,25 @@ pub(super) async fn has_restricted_feed_access(
             WHERE grant_entry.grantee <> stored.relowner
               AND grant_entry.privilege_type IN ('INSERT', 'UPDATE')
         ),
+        -- Predefined role privileges do not appear in relation ACLs. Check
+        -- CONNECT on the group itself and on roles that can assume it.
+        unrestricted_writers AS (
+            SELECT FROM pg_catalog.pg_roles role
+            WHERE NOT role.rolsuper
+              AND pg_catalog.pg_has_role(role.oid, 'pg_write_all_data', 'MEMBER')
+              AND pg_catalog.has_database_privilege(
+                  role.oid, pg_catalog.current_database(), 'CONNECT'
+              )
+        ),
         routines AS (
-            SELECT pg_catalog.to_regprocedure(signature) AS oid
-            FROM unnest(ARRAY[
-                'public.has_committed_feed_metadata()',
-                'public.lock_committed_feed()',
-                'public.append_committed_event(text,text,bigint,text,text,jsonb,jsonb)',
-                'public.write_committed_snapshot(text,text,bigint,bigint,jsonb)',
-                'public.clear_committed_snapshots(text)'
-            ]) AS signatures(signature)
+            SELECT pg_catalog.to_regprocedure(signature) AS oid, is_private
+            FROM (VALUES
+                ('public.has_committed_feed_metadata()', false),
+                ('public.lock_committed_feed()', true),
+                ('public.append_committed_event(text,text,bigint,text,text,jsonb,jsonb)', true),
+                ('public.write_committed_snapshot(text,text,bigint,bigint,jsonb)', true),
+                ('public.clear_committed_snapshots(text)', true)
+            ) AS signatures(signature, is_private)
         ),
         -- Queue writes and temporary replay staging are allowed; history writes are not.
         usable_runtime AS (
@@ -118,6 +128,13 @@ pub(super) async fn has_restricted_feed_access(
                OR NOT coalesce('search_path=pg_catalog, pg_temp' = ANY(routine.proconfig), false)
                OR NOT pg_catalog.has_function_privilege((SELECT oid FROM runtime), routine.oid, 'EXECUTE')
                OR routine.proowner IN (SELECT oid FROM reachable)
+               -- A NULL function ACL defaults to PUBLIC EXECUTE (grantee zero).
+               OR (required.is_private AND EXISTS (
+                   SELECT FROM pg_catalog.aclexplode(COALESCE(
+                       routine.proacl, pg_catalog.acldefault('f', routine.proowner)
+                   )) AS permission
+                   WHERE permission.grantee = 0 AND permission.privilege_type = 'EXECUTE'
+               ))
         )
         -- Resolve public objects only after establishing schema USAGE.
         SELECT CASE WHEN NOT EXISTS (SELECT FROM usable_runtime) THEN FALSE
@@ -125,6 +142,7 @@ pub(super) async fn has_restricted_feed_access(
            AND NOT EXISTS (SELECT FROM missing_queue_privileges)
            AND NOT EXISTS (SELECT FROM privileged_roles)
            AND NOT EXISTS (SELECT FROM unexpected_writers)
+           AND NOT EXISTS (SELECT FROM unrestricted_writers)
            AND NOT EXISTS (SELECT FROM unsafe_tables)
            AND NOT EXISTS (SELECT FROM unsafe_routines)
         END
