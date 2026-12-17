@@ -10,11 +10,12 @@ use sqlx::migrate::MigrateError;
 
 use event_sorcery::{
     ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, EventSourced,
-    LeaseRenewal, MaterializedStoreBackend, MaterializedView, MaterializedViewError,
-    MaterializedViewRecoveryMode, Nil, ReconcileError, SchemaReconciliation, Table,
+    LeaseRenewal, MaterializedStoreBackend, MaterializedView, Nil, ReconcileError, Table,
     UnmaterializedStoreBackend, guard_snapshot,
 };
 
+use crate::committed_feed::{MissingStorageSchema, application_schema};
+use crate::event_repository::LEGACY_BOOTSTRAP_VERSION;
 use crate::recovery::PostgresRecovery;
 use crate::{MIGRATOR, PostgresBackendError, PostgresEventRepository, PostgresViewBackend};
 
@@ -23,6 +24,46 @@ use crate::{MIGRATOR, PostgresBackendError, PostgresEventRepository, PostgresVie
 pub struct PostgresBackend {
     /// Application-provisioned PostgreSQL connection pool.
     pub pool: PgPool,
+}
+
+impl PostgresBackend {
+    /// Open an active feed using a pool configured with one restricted runtime login.
+    ///
+    /// This verifies the feed before constructing stores. It never runs migrations.
+    /// The caller must dedicate the pool to the same database and login on every connection.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an incompatible role, missing migrations or invalid feed metadata.
+    pub async fn open_committed_feed(pool: PgPool) -> Result<Self, crate::OpenFeedError> {
+        crate::committed_feed::verify_runtime_feed(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Read the active feed head after verifying installed migration checksums.
+    ///
+    /// This does not migrate storage, grant permissions, or activate a feed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for incompatible migrations or invalid feed metadata.
+    pub async fn verify_committed_feed(
+        &self,
+    ) -> Result<event_sorcery::CommittedHead, crate::OpenFeedError> {
+        crate::committed_feed::verify_open_feed(&self.pool).await
+    }
+}
+
+impl PostgresBackend {
+    /// Verify that the connection role has restricted access to feed storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the connection role can mutate protected relations
+    /// directly or lacks access to the protected writer routines.
+    pub async fn verify_committed_feed_writer(&self) -> Result<(), crate::OpenFeedError> {
+        crate::committed_feed::verify_runtime_feed_access(&self.pool).await
+    }
 }
 
 /// Policy-aware repository constructed by [`PostgresBackend`].
@@ -34,6 +75,10 @@ pub struct PostgresStoreRepository {
 impl EventBackend for PostgresBackend {
     type EventRepo = PostgresStoreRepository;
     type Error = PostgresBackendError;
+
+    fn settlement_outcome_unknown(source: &(dyn std::error::Error + 'static)) -> bool {
+        source.is::<crate::UnknownCommitOutcome>()
+    }
 
     fn event_repo(&self, policy: CompactionPolicy) -> Self::EventRepo {
         PostgresStoreRepository {
@@ -50,7 +95,26 @@ impl EventBackend for PostgresBackend {
             Err(error) => return Err(MigrateError::from(error).into()),
         };
         connection.close_on_drop();
-        MIGRATOR.run_direct(None, &mut *connection, false).await?;
+        let schema = application_schema(&mut connection)
+            .await
+            .map_err(MigrateError::from)?
+            .ok_or_else(|| {
+                MigrateError::from(sqlx::Error::Configuration(Box::new(MissingStorageSchema)))
+            })?;
+        let path = indexed_query::quote_identifier(&schema);
+        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
+            .bind(path)
+            .execute(&mut *connection)
+            .await
+            .map_err(MigrateError::from)?;
+        // Only public stores install committed-feed routines. Keep the original
+        // bootstrap migration and its checksum for ordinary tenant schemas.
+        let target = if schema == "public" {
+            None
+        } else {
+            Some(LEGACY_BOOTSTRAP_VERSION)
+        };
+        MIGRATOR.run_direct(target, &mut *connection, false).await?;
         Ok(())
     }
 
@@ -110,8 +174,6 @@ impl MaterializedStoreBackend for PostgresBackend {
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
-        use SchemaReconciliation::{Changed, Unchanged};
-
         match Entity::COMPACTION_POLICY {
             CompactionPolicy::Retain => {}
             CompactionPolicy::CompactAfterSnapshot | CompactionPolicy::RetainLast { .. } => {
@@ -121,22 +183,7 @@ impl MaterializedStoreBackend for PostgresBackend {
             }
         }
 
-        let (mut recovery, decision) = PostgresRecovery::<Entity>::begin(&self.pool).await?;
-        let mode = match decision {
-            Changed => MaterializedViewRecoveryMode::RebuildAll,
-            Unchanged => MaterializedViewRecoveryMode::CatchUp,
-        };
-        recovery
-            .recover_materialized_view(&mode)
-            .await
-            .map_err(|error| match error {
-                MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
-                MaterializedViewError::Persistence(source) => ReconcileError::Persistence(source),
-                other => {
-                    ReconcileError::Persistence(PersistenceError::UnknownError(Box::new(other)))
-                }
-            })?;
-        recovery.finish().await?;
+        Box::pin(PostgresRecovery::<Entity>::start_materialized(&self.pool)).await?;
         Ok(MaterializedView::with_backend(self.pool.clone()))
     }
 }
@@ -228,8 +275,8 @@ pub(crate) mod tests {
     use sqlx::postgres::{PgArgumentBuffer, PgConnectOptions, PgPoolOptions, PgTypeInfo};
     use sqlx::{ConnectOptions, Encode, PgPool, Postgres, Type};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
     use tokio::sync::Notify;
     use tokio::time::timeout;
@@ -348,6 +395,13 @@ pub(crate) mod tests {
         history: Vec<String>,
     }
 
+    struct ReplayGate {
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    static REPLAY_GATE: Mutex<Option<ReplayGate>> = Mutex::new(None);
+
     #[async_trait]
     impl<const VERSION: u64, const COMPACT: bool> EventSourced for ProjectedNote<VERSION, COMPACT> {
         type Id = String;
@@ -365,10 +419,21 @@ pub(crate) mod tests {
         } else {
             CompactionPolicy::Retain
         };
-        const MATERIALIZED_VIEW: Table = Table("note_projection");
+        const MATERIALIZED_VIEW: Table = if VERSION == 3 {
+            Table("es_staged_projection")
+        } else {
+            Table("note_projection")
+        };
 
         fn originate(event: &Self::Event) -> Option<Self> {
             let NoteEvent::Written { text } = event;
+            if VERSION == 2 && text == "paused-rebuild-first" {
+                let gate = REPLAY_GATE.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(()).unwrap();
+                    gate.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            }
             Some(Self {
                 text: text.clone(),
                 history: vec![text.clone()],
@@ -422,6 +487,60 @@ pub(crate) mod tests {
         .await
         .unwrap();
         pool
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn tenant_projection_rebuild_replays_the_tenant_stream(pool: PgPool) {
+        sqlx::query("CREATE SCHEMA tenant_projection")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tenant = PgPoolOptions::new()
+            .connect_with(
+                pool.connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("search_path", "tenant_projection")]),
+            )
+            .await
+            .unwrap();
+        let backend = PostgresBackend {
+            pool: tenant.clone(),
+        };
+        backend.bootstrap_persistence().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE note_projection (
+                view_id TEXT PRIMARY KEY, version BIGINT NOT NULL, payload JSONB NOT NULL
+            )",
+        )
+        .execute(&tenant)
+        .await
+        .unwrap();
+        let (store, projection) =
+            StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend.clone())
+                .build()
+                .await
+                .unwrap();
+        let id = "tenant-note".to_owned();
+        store.send(&id, "first".to_owned()).await.unwrap();
+        sqlx::query("DELETE FROM note_projection")
+            .execute(&tenant)
+            .await
+            .unwrap();
+        let (_, restarted) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted.load(&id).await.unwrap().unwrap().history,
+            ["first"]
+        );
+        projection.rebuild(&id).await.unwrap();
+        assert_eq!(
+            projection.load(&id).await.unwrap().unwrap().history,
+            ["first"]
+        );
+        tenant.close().await;
     }
 
     #[sqlx::test(migrations = false)]
@@ -990,6 +1109,320 @@ pub(crate) mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn unchanged_projected_startup_does_not_block_unrelated_feed_writes(pool: PgPool) {
+        let control = projected_pool(pool.clone()).await;
+        sqlx::raw_sql(
+            "INSERT INTO public.committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+             INSERT INTO public.committed_feed_anchor (generation)
+                 SELECT generation FROM public.committed_feed_lifecycle;",
+        )
+        .execute(&control)
+        .await
+        .unwrap();
+        seed_projected(&control).await;
+
+        let mut blocker = control.begin().await.unwrap();
+        sqlx::query("LOCK TABLE note_projection IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let backend = PostgresBackend { pool: pool.clone() };
+        let startup =
+            tokio::spawn(async move { backend.reconcile_materialized::<ProjectedNote<1>>().await });
+        wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
+
+        let repository = crate::PostgresEventRepository { pool };
+        let seed =
+            event_sorcery::JobSeed::new(event_sorcery::JobId::new(), "fixture", json!({}), 0);
+        let published = timeout(Duration::from_secs(5), repository.enqueue(seed)).await;
+        blocker.rollback().await.unwrap();
+        timeout(Duration::from_secs(10), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        published
+            .expect("an unrelated feed writer must finish while unchanged startup waits")
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn unmarked_projection_startup_needs_no_feed_table_grants(pool: PgPool) {
+        let control = projected_pool(pool).await;
+        sqlx::raw_sql(
+            "GRANT USAGE ON SCHEMA public TO event_sorcery_feed_test;
+             GRANT SELECT, INSERT, UPDATE, DELETE ON public.events, public.snapshots,
+                 public.note_projection TO event_sorcery_feed_test;",
+        )
+        .execute(&control)
+        .await
+        .unwrap();
+        let writer = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                control
+                    .connect_options()
+                    .as_ref()
+                    .clone()
+                    .username("event_sorcery_feed_test"),
+            )
+            .await
+            .unwrap();
+        seed_projected(&writer).await;
+        let rebuilt = PostgresBackend { pool: writer }
+            .reconcile_materialized::<ProjectedNote<2>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            rebuilt
+                .load(&"projected".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .history,
+            ["first", "second"]
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn projected_startup_preserves_snapshot_history_error(pool: PgPool) {
+        let control = projected_pool(pool).await;
+        seed_projected(&control).await;
+        sqlx::query(
+            "DELETE FROM public.events WHERE aggregate_type = 'ProjectedNote' AND sequence = 1",
+        )
+        .execute(&control)
+        .await
+        .unwrap();
+        let backend = PostgresBackend {
+            pool: control.clone(),
+        };
+        for active in [false, true] {
+            if active {
+                sqlx::raw_sql("INSERT INTO public.committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
+                    INSERT INTO public.committed_feed_anchor (generation) SELECT generation FROM public.committed_feed_lifecycle;")
+                    .execute(&control).await.unwrap();
+            }
+            let error = backend
+                .reconcile_materialized::<ProjectedNote<2>>()
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(
+                    error,
+                    ReconcileError::UnprovenSnapshotHistory {
+                        covered_sequence: 2,
+                        retained_events: 1,
+                        ..
+                    }
+                ),
+                "active={active}: {error:?}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn changed_projection_startup_does_not_block_unrelated_job_settlement(pool: PgPool) {
+        let control = projected_pool(pool.clone()).await;
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut activation = control.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        seed_projected(&control).await;
+        let backend = PostgresBackend { pool: pool.clone() };
+        let jobs = event_sorcery::JobRuntime::build(backend.clone())
+            .await
+            .unwrap();
+        let job = event_sorcery::JobId::new();
+        let seed = event_sorcery::JobSeed::new(job, "fixture", json!({}), 0);
+        crate::PostgresEventRepository { pool: pool.clone() }
+            .enqueue(seed)
+            .await
+            .unwrap();
+        let event_sorcery::JobClaimResult::Claimed(claim) =
+            jobs.claim_job(job, "fixture", 0, 1000, 3).await.unwrap()
+        else {
+            panic!("fixture job must be claimed");
+        };
+
+        let mut blocker = control.begin().await.unwrap();
+        sqlx::query("LOCK TABLE note_projection IN SHARE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let startup =
+            tokio::spawn(async move { backend.reconcile_materialized::<ProjectedNote<2>>().await });
+        wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
+        let settlement = timeout(
+            Duration::from_secs(5),
+            Box::pin(jobs.acknowledge_job(claim.handle)),
+        )
+        .await;
+        blocker.rollback().await.unwrap();
+        timeout(Duration::from_secs(10), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settlement
+                .expect("projection startup must not stall unrelated settlement")
+                .unwrap(),
+            event_sorcery::JobSettlementResult::Applied
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn staged_rebuild_publishes_to_a_table_named_like_the_spool(pool: PgPool) {
+        let control = projected_pool(pool).await;
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut activation = control.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        seed_projected(&control).await;
+        sqlx::raw_sql(
+            "ALTER TABLE note_projection RENAME TO es_staged_projection;
+                       DELETE FROM public.es_staged_projection;",
+        )
+        .execute(&control)
+        .await
+        .unwrap();
+        let rebuilt = PostgresBackend {
+            pool: control.clone(),
+        }
+        .reconcile_materialized::<ProjectedNote<3>>()
+        .await
+        .unwrap();
+        assert_eq!(
+            rebuilt
+                .load(&"projected".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .history,
+            ["first", "second"]
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn staged_rows_are_spooled_before_replacing_the_live_projection(pool: PgPool) {
+        let control = projected_pool(pool).await;
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut activation = control.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        seed_projected(&control).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION check_spool() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NOT EXISTS (SELECT FROM pg_temp.es_staged_projection
+                               WHERE view_id = OLD.view_id AND version = OLD.version
+                                 AND payload = OLD.payload) THEN
+                    RAISE EXCEPTION 'replacement was not staged';
+                END IF;
+                RETURN OLD;
+            END; $$;
+            CREATE TRIGGER check_spool BEFORE DELETE ON note_projection
+                FOR EACH ROW EXECUTE FUNCTION check_spool();",
+        )
+        .execute(&control)
+        .await
+        .unwrap();
+        let rebuilt = PostgresBackend {
+            pool: control.clone(),
+        }
+        .reconcile_materialized::<ProjectedNote<2>>()
+        .await
+        .unwrap();
+        assert_eq!(
+            rebuilt
+                .load(&"projected".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .history,
+            ["first", "second"]
+        );
+        let leaked: bool =
+            sqlx::query_scalar("SELECT to_regclass('pg_temp.es_staged_projection') IS NOT NULL")
+                .fetch_one(&control)
+                .await
+                .unwrap();
+        assert!(!leaked);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn changed_projection_replay_allows_append_and_restages_from_the_new_head(pool: PgPool) {
+        let control = projected_pool(pool.clone()).await;
+        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut activation = control.begin().await.unwrap();
+        crate::committed_feed::activate_fresh_feed(&mut activation)
+            .await
+            .unwrap();
+        activation.commit().await.unwrap();
+        let backend = PostgresBackend { pool: pool.clone() };
+        let (store, _) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend.clone())
+            .build()
+            .await
+            .unwrap();
+        let id = "paused-rebuild".to_owned();
+        store
+            .send(&id, "paused-rebuild-first".to_owned())
+            .await
+            .unwrap();
+        let (entered, wait_for_replay) = tokio::sync::oneshot::channel();
+        let (resume, wait_for_append) = mpsc::channel();
+        *REPLAY_GATE.lock().unwrap() = Some(ReplayGate {
+            entered,
+            resume: wait_for_append,
+        });
+        let startup = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(backend.reconcile_materialized::<ProjectedNote<2>>())
+        });
+        timeout(Duration::from_secs(10), wait_for_replay)
+            .await
+            .unwrap()
+            .unwrap();
+        let append = timeout(Duration::from_secs(5), store.send(&id, "second".to_owned())).await;
+        resume.send(()).unwrap();
+        let rebuilt = timeout(Duration::from_secs(10), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        append
+            .expect("an append must commit while the replacement is folding")
+            .unwrap();
+        assert_eq!(
+            rebuilt.load(&id).await.unwrap().unwrap().history,
+            ["paused-rebuild-first", "second"]
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn overlapping_duplicate_deliveries_apply_the_persisted_event_once(pool: PgPool) {
         let control = projected_pool(pool).await;
         let pool = PgPoolOptions::new()
@@ -1134,6 +1567,7 @@ pub(crate) mod tests {
         event_sorcery::recover_materialized_view::<ProjectedNote<1>>(
             &mut crate::projection_recovery::PostgresMaterializedViewRecovery {
                 connection: &mut recovery,
+                schema: "public",
             },
             &event_sorcery::MaterializedViewRecoveryMode::RebuildAll,
         )

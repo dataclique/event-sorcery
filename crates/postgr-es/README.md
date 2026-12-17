@@ -20,6 +20,28 @@ startup nor a public job-queue recovery entry point.
 | `PostgresViewBackend`     | Native view queries and retained-history projection recovery.            |
 | `MIGRATOR`                | Canonical PostgreSQL library-storage migrations.                         |
 
+## Committed feed
+
+Use the feed only on a freshly provisioned database. A trusted database owner
+calls `provision_committed_feed` with a maintenance pool, a new database name,
+and an existing non-owner runtime login. The maintenance pool must connect as a
+trusted role with `CREATEDB` or as a superuser. The runtime login needs neither
+privilege. The function installs the framework schema and grants the runtime
+login read access, access to the protected writer routines, and `TEMPORARY` for
+transaction-local projection staging. Running `MIGRATOR` alone does not mark a
+store as fresh. If provisioning returns `ProvisionFeedError::UnknownCommit`, the
+marker and runtime `CONNECT` grant may already be in place. Inspect the store as
+its owner before proceeding.
+
+The owner calls `activate_committed_feed` on the provisioned database before
+starting the application. This creates the feed generation and its empty anchor
+in one transaction. On startup and reopen, construct the backend with
+`PostgresBackend::open_committed_feed` before building stores. Use a dedicated
+runtime pool that connects to the same database under the same restricted login
+on every connection. Do not run migrations from that pool. A failed reopen does
+not create another generation. Applications grant additional privileges for
+their own projection tables separately.
+
 ## Native stores
 
 Bootstrap library storage before building stores. The application owns the
@@ -76,6 +98,14 @@ Projected stores require retained event history. Startup uses the same borrowed
 transaction connection for schema reconciliation, projection recovery, and
 registry registration, including with a one-connection pool. A changed schema
 rebuilds the projection; an unchanged schema catches up missing or lagging rows.
+On an active feed, a schema rebuild writes each replacement row to a temporary
+table before taking the feed fence. Under the fence, startup checks the feed
+generation and any new entity or schema registry events. Relevant changes
+require a fresh fold; unrelated appends do not. Publication replaces the live
+rows and records the schema in one transaction. Commit or rollback removes the
+temporary table. The stream list and each stream's replay still use application
+memory, but rebuilt payloads do not accumulate there.
+
 Recovered checkpoints record the captured event maximum, not an update count. A
 replay or registry-write failure rolls back the projection and snapshot changes
 and does not register the new schema version.
@@ -232,12 +262,28 @@ match backend.bootstrap_persistence().await {
 }
 ```
 
-Apply the complete migration set from this crate's `migrations/` directory, as
-well as your application's migrations. If one application migrator includes both
-sets, run it instead of library bootstrap. If the library and application run
-separate migrators on the same database, give them distinct migration history
-tables from the first run. For example, leave the library on `_sqlx_migrations`
-and configure the application migrator with
+Use one storage schema consistently across all connections in a pool. Bootstrap
+and runtime use the first schema on the application search path containing
+`events`, or the first usable application schema for a new store. To initialize
+an independent tenant, omit existing stores from its initial search path.
+Ordinary non-feed stores can use a nonpublic schema: `bootstrap_persistence`
+installs the original framework bootstrap migration there and keeps its
+migration ledger separate from `public`, even if the database also contains a
+public feed. Run tenant application migrations separately. Do not copy the feed
+migrations into a tenant migrator: they install routines in `public`.
+
+Provision committed feeds with `provision_committed_feed`. A feed runtime uses
+`public` and must not select another usable application schema first.
+
+Public storage requires PostgreSQL 15 or later. `bootstrap_persistence` applies
+all feed migrations in `public`, including a `NULLS NOT DISTINCT` constraint,
+even when the feed is inactive. For ordinary `public` storage, an application
+migrator that includes the complete set from this crate's `migrations/`
+directory can replace library bootstrap.
+
+If the library and application run separate migrators in the same schema, give
+them distinct migration history tables from the first run. For example, leave
+the library on `_sqlx_migrations` and configure the application migrator with
 `dangerous_set_table_name("_app_sqlx_migrations")`. Sharing the default table
 makes either migrator reject versions present only in the other set
 (`VersionMissing`), regardless of execution order. Do not rename an existing
@@ -248,8 +294,10 @@ the embedded migrator.
 
 ## Testing
 
-Real PostgreSQL tests run in the normal crate suite. Start PostgreSQL and
-configure `DATABASE_URL` for a role that can create isolated test databases:
+Real PostgreSQL tests run in the normal crate suite. Start PostgreSQL, set
+`DATABASE_URL` to a login with `CREATEDB`, and ensure the same cluster has the
+separate `event_sorcery_feed_test` login. See the
+[local PostgreSQL setup](../../README.md#local-postgresql) for role setup.
 
 ```sh
 cargo nextest run -p postgr-es

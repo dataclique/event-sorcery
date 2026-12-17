@@ -35,7 +35,11 @@ impl ViewBackend for PostgresViewBackend {
         AggregateType: Aggregate + 'static,
         Skip: Send,
     {
-        let table = indexed_query::quote_identifier(&repository.table);
+        let table = resolved_view_table(&repository.pool, &repository.table)
+            .await
+            .map_err(|source| {
+                ViewUpdateError::Load(PersistenceError::ConnectionError(Box::new(source)))
+            })?;
         let stored: Option<(i64, String)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT version, payload::text FROM {table} WHERE view_id = $1"
         )))
@@ -192,7 +196,7 @@ impl NativeMaterializedViewBackend for PostgresViewBackend {
         source: &PgPool,
         Table(table): Table,
     ) -> Result<Vec<(String, String)>, sqlx::Error> {
-        let table = indexed_query::quote_identifier(table);
+        let table = resolved_view_table(source, table).await?;
         sqlx::query_as(AssertSqlSafe(format!(
             "SELECT view_id, payload::text
              FROM {table}
@@ -213,11 +217,16 @@ impl NativeMaterializedViewBackend for PostgresViewBackend {
         for<'query> &'query Value: sqlx::Encode<'query, Postgres>,
         Value: sqlx::Type<Postgres> + Send + Sync,
     {
-        let quoted_table = indexed_query::quote_identifier(table);
         let Column(column_name) = &column;
         let mut transaction = source
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
+        let quoted_table = if table == "job_queue_projection" {
+            let schema = crate::committed_feed::storage_schema(&mut transaction).await?;
+            crate::projection_recovery::view_table(&schema, table)
+        } else {
+            indexed_query::quote_identifier(table)
+        };
 
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pg_attribute
@@ -272,9 +281,11 @@ impl NativeMaterializedViewBackend for PostgresViewBackend {
         Entity: EventSourced<Materialized = Table>,
     {
         let mut transaction = source.begin().await?;
+        let schema = crate::committed_feed::storage_schema(&mut transaction).await?;
         {
             let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
                 connection: &mut transaction,
+                schema: &schema,
             };
             recover_materialized_view::<Entity>(&mut storage, mode).await?;
         }
@@ -311,8 +322,18 @@ where
         &self,
         view_id: &str,
     ) -> Result<Option<(ViewState, ViewContext)>, PersistenceError> {
-        let stored = self
-            .repository
+        let routed;
+        let repository = if self.table == "job_queue_projection" {
+            let table = resolved_view_table(&self.pool, &self.table)
+                .await
+                .map_err(EngineError::from)?;
+            routed =
+                postgres_es::PostgresViewRepository::new(AssertSqlSafe(table), self.pool.clone());
+            &routed
+        } else {
+            &self.repository
+        };
+        let stored = repository
             .load_with_context(view_id)
             .await
             .map_err(adapter_error)?;
@@ -328,11 +349,31 @@ where
         context: ViewContext,
     ) -> Result<(), PersistenceError> {
         next_version(context.version)?;
-        self.repository
+        let routed;
+        let repository = if self.table == "job_queue_projection" {
+            let table = resolved_view_table(&self.pool, &self.table)
+                .await
+                .map_err(EngineError::from)?;
+            routed =
+                postgres_es::PostgresViewRepository::new(AssertSqlSafe(table), self.pool.clone());
+            &routed
+        } else {
+            &self.repository
+        };
+        repository
             .update_view(view, context)
             .await
             .map_err(adapter_error)
     }
+}
+
+async fn resolved_view_table(pool: &PgPool, table: &str) -> Result<String, sqlx::Error> {
+    if table != "job_queue_projection" {
+        return Ok(indexed_query::quote_identifier(table));
+    }
+    let mut connection = pool.acquire().await?;
+    let schema = crate::committed_feed::storage_schema(&mut connection).await?;
+    Ok(crate::projection_recovery::view_table(&schema, table))
 }
 
 fn validate_stored_version(version: i64) -> Result<(), PersistenceError> {
@@ -380,6 +421,15 @@ where
         let Some(sql) = sql else {
             return Ok(vec![]);
         };
+        let sql = if self.table == "job_queue_projection" {
+            let qualified = resolved_view_table(&self.pool, &self.table)
+                .await
+                .map_err(EngineError::from)?;
+            qualify_queue_query(&qualified, &sql)
+                .map_err(|source| PersistenceError::UnknownError(Box::new(source)))?
+        } else {
+            sql
+        };
         let mut query = QueryBuilder::<Postgres>::with_arguments(sql, arguments);
         Ok(query
             .build_query_scalar::<String>()
@@ -387,6 +437,23 @@ where
             .await
             .map_err(EngineError::from)?)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("expected an indexed SELECT without a leading clause")]
+struct UnexpectedQueueQuery;
+
+fn qualify_queue_query(qualified: &str, sql: &str) -> Result<String, UnexpectedQueueQuery> {
+    if !sql
+        .split_whitespace()
+        .next()
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("SELECT"))
+    {
+        return Err(UnexpectedQueueQuery);
+    }
+    Ok(format!(
+        "WITH job_queue_projection AS (SELECT * FROM {qualified}) {sql}"
+    ))
 }
 
 fn encode_argument(
@@ -499,6 +566,13 @@ pub(crate) mod tests {
                 other => panic!("unexpected version failure: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn queue_qualification_rejects_a_second_with_clause() {
+        let query = "  with jobs as (select * from job_queue_projection) select view_id from jobs";
+        let UnexpectedQueueQuery = qualify_queue_query("public.job_queue_projection", query)
+            .expect_err("a second WITH would make the query invalid");
     }
 
     fn query_error(result: Result<Vec<String>, PersistenceError>) -> ProjectionQueryError {

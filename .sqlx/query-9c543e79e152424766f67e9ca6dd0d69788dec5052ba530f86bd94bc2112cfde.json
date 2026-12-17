@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Activation holds the lifecycle lock and has drained ordinary writers.\n-- Even a queue seed or a surviving anchor rules out a fresh generation.\nSELECT EXISTS (SELECT FROM public.events)\n    OR EXISTS (SELECT FROM public.snapshots)\n    OR EXISTS (SELECT FROM public.job_queue_projection)\n    OR EXISTS (SELECT FROM public.committed_events)\n    OR EXISTS (SELECT FROM public.committed_feed_anchor) AS \"existing!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "existing!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9c543e79e152424766f67e9ca6dd0d69788dec5052ba530f86bd94bc2112cfde"
+}

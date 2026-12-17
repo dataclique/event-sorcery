@@ -10,7 +10,7 @@ let
       || pkgs.lib.hasPrefix (toString ./crates/sqlite-es/migrations) path
       || pkgs.lib.hasPrefix (toString ./crates/postgr-es/migrations) path
       || path == toString ./crates/sqlite-es/src/renewal_fence.sql
-      || path == toString ./crates/postgr-es/src/renewal_fence.sql
+      || (pkgs.lib.hasPrefix "${toString ./crates/postgr-es/src}/" path && pkgs.lib.hasSuffix ".sql" path)
       || pkgs.lib.hasPrefix (toString ./.sqlx) path
       || pkgs.lib.hasPrefix (toString ./bindings/haskell/conformance) path;
   };
@@ -54,6 +54,10 @@ let
     ];
     postgresqlTestUserOptions = "LOGIN CREATEDB";
     postgresqlTestSetupPost = ''
+      PGUSER=postgres psql postgres --set ON_ERROR_STOP=1 \
+        --command 'CREATE ROLE event_sorcery_feed_test LOGIN' \
+        --command 'CREATE ROLE event_sorcery_feed_test_reader NOLOGIN' \
+        --command 'GRANT event_sorcery_feed_test_reader TO event_sorcery_feed_test'
       export DATABASE_URL="postgresql://test_user@localhost/test_db?host=$PGHOST"
       export PGPASSWORD=""
       export PGPASSFILE=/dev/null

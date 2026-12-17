@@ -34,7 +34,7 @@ use event_sorcery::{
 use sqlite_es::{Engine, SnapshotWrite, SqliteBackend, SqliteJobError};
 
 const ABI_MAJOR: u32 = 0;
-const ABI_MINOR: u32 = 5;
+const ABI_MINOR: u32 = 6;
 const ES_OK: i32 = 0;
 const ES_ERR_DECODE: i32 = 1;
 const ES_ERR_CONFLICT: i32 = 2;
@@ -42,6 +42,7 @@ const ES_ERR_JOB_REFUSAL: i32 = 3;
 const ES_ERR_STORAGE: i32 = 4;
 const ES_ERR_STATE: i32 = 5;
 const ES_ERR_RESOURCE_LIMIT: i32 = 6;
+const ES_ERR_SETTLEMENT_UNKNOWN: i32 = 8;
 const ES_ERR_PANIC: i32 = 100;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -1468,6 +1469,8 @@ enum AbiError {
     JobIdentifier(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("job {job_id} refused the request: {refusal}")]
     JobRefusal { job_id: JobId, refusal: JobRefusal },
+    #[error("job {0} settlement outcome is unknown")]
+    SettlementUnknown(JobId),
     #[error("job runtime failure")]
     JobRuntime(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("job payload encoding failure")]
@@ -1789,6 +1792,7 @@ impl AbiError {
             | Self::JobIdentifier(_) => ES_ERR_DECODE,
             Self::Conflict { .. } => ES_ERR_CONFLICT,
             Self::JobRefusal { .. } => ES_ERR_JOB_REFUSAL,
+            Self::SettlementUnknown(_) => ES_ERR_SETTLEMENT_UNKNOWN,
             Self::Engine(_)
             | Self::Sql(_)
             | Self::Migration(_)
@@ -2018,7 +2022,7 @@ fn dead_letter_unusable_claim(
     }
 }
 
-/// Separates the three retry answers a job-runtime fault can carry.
+/// Separate unknown commits from definite refusals and retryable storage failures.
 ///
 /// Only the infrastructure variants become `STORAGE_FAILURE`, the one class a
 /// binding is expected to retry. An out-of-range instant is a caller-supplied
@@ -2040,6 +2044,7 @@ where
             job_id,
             refusal: JobRefusal::InvalidClaimPolicy,
         },
+        JobRuntimeError::SettlementUnknown { job_id, .. } => AbiError::SettlementUnknown(job_id),
         JobRuntimeError::SettlementRefused {
             job_id: refused,
             source: _,
@@ -2426,6 +2431,7 @@ fn write_error(out_error: *mut EsBuf, error: AbiError) -> i32 {
         | AbiError::InputInteger(_)
         | AbiError::CanonicalCbor(_)
         | AbiError::JobIdentifier(_) => ciborium::Value::Text("malformed input".to_string()),
+        AbiError::SettlementUnknown(job_id) => ciborium::Value::Text(job_id.to_string()),
         AbiError::JobRefusal { job_id, refusal } => ciborium::Value::Array(vec![
             ciborium::Value::Text(job_id.to_string()),
             ciborium::Value::Text(refusal.to_string()),
@@ -4651,6 +4657,25 @@ mod tests {
         let token = claim_test_job(&mut store, &job_id, 1_000, 0, 0);
         assert_eq!(token.len(), 16);
         assert_eq!(unsafe { es_close(&raw mut store) }, ES_OK);
+    }
+
+    #[test]
+    fn unknown_settlement_preserves_job_identity_without_exposing_the_driver_error() {
+        let job_id = JobId::new();
+        let failure = JobRuntimeError::<std::io::Error>::SettlementUnknown {
+            job_id,
+            source: Box::new(std::io::Error::other("private driver detail")),
+        };
+        let mut error = empty_buffer();
+        assert_eq!(
+            write_error(&raw mut error, job_runtime_error(job_id, failure)),
+            8
+        );
+        assert_eq!(
+            decode_error(&error),
+            (1, 8, Value::Text(job_id.to_string()))
+        );
+        unsafe { es_buf_free(&raw mut error) };
     }
 
     #[test]

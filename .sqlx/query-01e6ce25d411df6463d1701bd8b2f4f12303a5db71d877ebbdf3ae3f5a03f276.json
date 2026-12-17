@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- A partial, deferred or invalid index cannot guarantee a single successor.\n-- NULLS NOT DISTINCT also protects the first reference in each generation.\nSELECT EXISTS (\n    SELECT FROM pg_catalog.pg_index idx\n    JOIN pg_catalog.pg_attribute generation\n      ON generation.attrelid = idx.indrelid AND generation.attname = 'generation'\n    JOIN pg_catalog.pg_attribute predecessor\n      ON predecessor.attrelid = idx.indrelid AND predecessor.attname = 'predecessor'\n    WHERE idx.indrelid = pg_catalog.to_regclass('public.committed_events')\n      AND idx.indisunique AND idx.indisvalid AND idx.indisready AND idx.indimmediate\n      AND idx.indnullsnotdistinct AND idx.indpred IS NULL\n      AND idx.indnkeyatts = 2\n      AND idx.indkey[0] = generation.attnum\n      AND idx.indkey[1] = predecessor.attnum\n) AS \"enforced!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "enforced!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "01e6ce25d411df6463d1701bd8b2f4f12303a5db71d877ebbdf3ae3f5a03f276"
+}

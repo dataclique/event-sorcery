@@ -21,6 +21,12 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
     /// Backend-native error.
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// Whether an unexpected settlement failure carries a lost commit acknowledgement.
+    /// Backends with an explicit indeterminate commit error must recognize it here.
+    fn settlement_outcome_unknown(_source: &(dyn std::error::Error + 'static)) -> bool {
+        false
+    }
+
     /// Builds the flush-aware event repository for `compaction_policy`.
     fn event_repo(&self, compaction_policy: CompactionPolicy) -> Self::EventRepo;
 

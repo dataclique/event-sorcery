@@ -171,6 +171,15 @@ pub enum JobRuntimeError<BackendError> {
     /// cqrs-es could not load or persist the job aggregate.
     #[error("job aggregate operation failed: {0}")]
     Aggregate(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The settlement may have committed. Do not retry it automatically.
+    #[error("job {job_id} settlement outcome is unknown: {source}")]
+    SettlementUnknown {
+        /// Job whose outcome could not be confirmed.
+        job_id: JobId,
+        /// Backend failure while awaiting commit acknowledgement.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The job aggregate refused the settlement, so resending it cannot help.
     ///
     /// Distinct from [`Self::Aggregate`], which carries the infrastructure
@@ -445,7 +454,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         job_id: &JobId,
         command: JobCommand,
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
-        use SettlementVerdict::{Applied, Fenced, Rejected, Transient};
+        use SettlementVerdict::{Applied, Fenced, Rejected, Transient, Unconfirmed};
 
         let settled = settled_outcome(&command);
 
@@ -464,6 +473,16 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 Ok(JobSettlementResult::Fenced)
             }
             Transient(error) => Err(JobRuntimeError::Aggregate(error)),
+            Unconfirmed(source) if Backend::settlement_outcome_unknown(source.as_ref()) => {
+                Err(JobRuntimeError::SettlementUnknown {
+                    job_id: *job_id,
+                    source,
+                })
+            }
+            Unconfirmed(error) => Err(JobRuntimeError::SettlementRefused {
+                job_id: *job_id,
+                source: Box::new(SendError::<JobState>::UnexpectedError(error)),
+            }),
             Rejected(error) => Err(JobRuntimeError::SettlementRefused {
                 job_id: *job_id,
                 source: Box::new(error),
@@ -1276,7 +1295,7 @@ where
     Attempt: Future<Output = Result<SettlementVerdict, SettlementDeadlineElapsed>> + Send,
 {
     loop {
-        use SettlementVerdict::{Applied, Fenced, Rejected, Transient};
+        use SettlementVerdict::{Applied, Fenced, Rejected, Transient, Unconfirmed};
 
         match send().await? {
             Applied => return Ok(()),
@@ -1295,6 +1314,7 @@ where
 
                 warn!(?error, %job_id, "ack transient error; retrying settlement");
             }
+            Unconfirmed(error) => return Err(error),
             Rejected(error) => {
                 error!(?error, %job_id, "ack rejected by the job aggregate; giving up");
                 return Ok(());
@@ -1316,6 +1336,8 @@ enum SettlementVerdict {
     Fenced,
     /// The transaction failed for a reason that resending can still resolve.
     Transient(Box<dyn std::error::Error + Send + Sync>),
+    /// Persistence returned an unexpected error; the result cannot be confirmed.
+    Unconfirmed(BoxDynError),
     /// The aggregate refused the command; resending cannot help.
     Rejected(SendError<JobState>),
 }
@@ -1346,7 +1368,9 @@ where
     Attempt: Future<Output = Result<(), SendError<JobState>>> + Send,
 {
     loop {
-        use AggregateError::{AggregateConflict, DatabaseConnectionError, UserError};
+        use AggregateError::{
+            AggregateConflict, DatabaseConnectionError, UnexpectedError, UserError,
+        };
 
         if Instant::now() >= deadline {
             return Err(SettlementDeadlineElapsed);
@@ -1368,6 +1392,7 @@ where
             Err(DatabaseConnectionError(error)) => {
                 return Ok(SettlementVerdict::Transient(error));
             }
+            Err(UnexpectedError(error)) => return Ok(SettlementVerdict::Unconfirmed(error)),
             Err(error) => return Ok(SettlementVerdict::Rejected(error)),
         }
     }
@@ -1550,6 +1575,27 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().to_string(),
             "first attempt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unexpected_settlement_error_is_returned_without_retry() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut attempts = 0;
+        let error = retry_settlement(deadline, JobId::new(), SettledOutcome::Succeeded, || {
+            attempts += 1;
+            retry_settlement_conflicts(deadline, || {
+                ready(Err(AggregateError::UnexpectedError(
+                    std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+                )))
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::ConnectionReset
         );
     }
 

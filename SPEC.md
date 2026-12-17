@@ -216,6 +216,7 @@ pub trait CommittedEventReader {
     ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Self::Error>>> + Send;
 }
 
+#[non_exhaustive]
 pub enum CommittedHead {
     /// The active generation has no committed events.
     Empty { generation: FeedGeneration },
@@ -242,6 +243,7 @@ pub struct CommittedEventRef {
     pub sequence: NonZeroUsize,
 }
 
+#[non_exhaustive]
 pub enum CommittedReadError<StorageError> {
     Inactive,
     ForeignGeneration,
@@ -251,6 +253,7 @@ pub enum CommittedReadError<StorageError> {
     Storage(StorageError),
 }
 
+#[non_exhaustive]
 pub enum HistoryFault {
     MissingAnchor,
     InvalidMetadata,
@@ -1154,7 +1157,11 @@ stable for ABI major version 0:
 |    5 | `INVALID_STATE`       | redacted UTF-8 text                                |
 |    6 | `RESOURCE_LIMIT`      | `[resource, observed, limit]`                      |
 |    7 | `ABI_MISMATCH`        | `abi-version-detail`                               |
+|    8 | `SETTLEMENT_UNKNOWN`  | job ID as UTF-8 text                               |
 |  100 | `PANIC`               | `null`                                             |
+
+`SETTLEMENT_UNKNOWN` means a job settlement might have committed. Callers MUST
+NOT automatically retry it or treat it as a definite `JOB_REFUSAL`.
 
 ```cddl
 abi-version-detail = [expected_major: uint, minimum_minor: uint,

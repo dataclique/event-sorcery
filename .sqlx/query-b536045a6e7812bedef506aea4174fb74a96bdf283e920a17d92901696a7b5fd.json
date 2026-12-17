@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The upper bound is the caller's captured head, not the latest position.\n-- Return the predecessor so the reader can verify continuity across pages.\nSELECT position, predecessor, aggregate_type, aggregate_id, sequence\nFROM public.committed_events\nWHERE generation = $1::text::uuid\n  AND position > $2\n  AND position <= $3\nORDER BY position\nLIMIT $4\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "position",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "committed_events",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "predecessor",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "committed_events",
+            "name": "predecessor"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "aggregate_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "committed_events",
+            "name": "aggregate_type"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "aggregate_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "committed_events",
+            "name": "aggregate_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "committed_events",
+            "name": "sequence"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b536045a6e7812bedef506aea4174fb74a96bdf283e920a17d92901696a7b5fd"
+}
