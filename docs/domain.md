@@ -87,7 +87,7 @@ Split into:
 
 State derived from events, potentially from several aggregate types. A
 projection may summarize, join or reorganize those facts rather than mirror an
-aggregate. The planned native `Projection` trait is a synchronous deterministic
+aggregate. The native `Projection` trait defines a synchronous deterministic
 fold, separate from asynchronous effectful `Reactor` handling; see
 [ADR 0014](../adrs/0014-replayable-multi-aggregate-projections.md).
 
@@ -230,9 +230,10 @@ not part of the library's public API and must not appear in any public bound.
 ### Store / StoreBuilder
 
 `Store<Entity, Backend>` sends commands to typed entity IDs.
-`StoreBuilder<Entity, Backend>` wires the store, its projection when declared,
-and any registered reactors at startup. Backend type parameters have no database
-default; SQLite convenience constructors can still infer their backend.
+`StoreBuilder<Entity, Backend>` wires the store, its declared
+`MaterializedView`, if any, and any registered reactors at startup. Backend type
+parameters have no database default; SQLite convenience constructors can still
+infer their backend.
 
 ## Naming Conventions
 
