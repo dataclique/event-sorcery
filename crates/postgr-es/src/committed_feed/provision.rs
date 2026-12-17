@@ -98,17 +98,9 @@ async fn publish_runtime_access(
 ) -> Result<(), ProvisionFeedError> {
     let role_identifier = indexed_query::quote_identifier(runtime_role);
     let grants = format!(
-        "REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-         GRANT CONNECT, TEMPORARY ON DATABASE {database_identifier} TO {role_identifier};
-         GRANT USAGE ON SCHEMA public TO {role_identifier};
-         GRANT SELECT ON public.events, public.snapshots, public.committed_events,
-             public.committed_feed_anchor, public.committed_feed_lifecycle,
-             public._sqlx_migrations TO {role_identifier};
-         GRANT SELECT, INSERT, UPDATE, DELETE ON public.job_queue_projection TO {role_identifier};
-         GRANT EXECUTE ON FUNCTION public.lock_committed_feed(),
-             public.append_committed_event(text,text,bigint,text,text,jsonb,jsonb),
-             public.write_committed_snapshot(text,text,bigint,bigint,jsonb),
-             public.clear_committed_snapshots(text) TO {role_identifier};"
+        include_str!("runtime_grants.sql"),
+        database_identifier = database_identifier,
+        role_identifier = role_identifier
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
         .execute(&mut *transaction)
@@ -186,15 +178,9 @@ pub(crate) async fn activate_fresh_feed(
     )
     .execute(&mut **transaction)
     .await?;
-    let existing: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM public.events)
-             OR EXISTS (SELECT FROM public.snapshots)
-             OR EXISTS (SELECT FROM public.job_queue_projection)
-             OR EXISTS (SELECT FROM public.committed_events)
-             OR EXISTS (SELECT FROM public.committed_feed_anchor)",
-    )
-    .fetch_one(&mut **transaction)
-    .await?;
+    let existing = sqlx::query_file_scalar!("src/committed_feed/existing_history.sql")
+        .fetch_one(&mut **transaction)
+        .await?;
     if existing {
         return Err(ActivateFeedError::ExistingHistory);
     }

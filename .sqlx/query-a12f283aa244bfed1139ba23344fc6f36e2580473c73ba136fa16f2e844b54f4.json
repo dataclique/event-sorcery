@@ -1,0 +1,61 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The generation index bounds expose foreign history without a full scan.\nWITH extremes AS (\n    (SELECT generation FROM public.committed_events ORDER BY generation LIMIT 1)\n    UNION ALL\n    (SELECT generation FROM public.committed_events ORDER BY generation DESC LIMIT 1)\n)\nSELECT lifecycle.generation::text AS \"generation?\",\n       anchor.generation::text AS \"anchor_generation?\",\n       anchor.position AS \"position?\",\n       EXISTS (\n           SELECT FROM public.committed_events\n           WHERE generation = anchor.generation AND position = anchor.position\n       ) AS \"target_exists!\",\n       EXISTS (\n           SELECT FROM public.committed_events\n           WHERE generation = anchor.generation\n             AND position > COALESCE(anchor.position, 0)\n       ) AS \"beyond_head!\",\n       EXISTS (\n           SELECT FROM extremes\n           WHERE generation IS DISTINCT FROM anchor.generation\n       ) AS \"foreign_history!\"\n-- Preserve absent rows so we can distinguish inactivity from a lost anchor.\nFROM (VALUES (TRUE)) AS singleton(present)\nLEFT JOIN public.committed_feed_lifecycle lifecycle ON lifecycle.singleton = singleton.present\nLEFT JOIN public.committed_feed_anchor anchor ON anchor.singleton = singleton.present\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "generation?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "anchor_generation?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "position?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "committed_feed_anchor",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "target_exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "beyond_head!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "foreign_history!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "a12f283aa244bfed1139ba23344fc6f36e2580473c73ba136fa16f2e844b54f4"
+}

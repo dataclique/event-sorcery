@@ -46,18 +46,9 @@ pub(crate) async fn verify_runtime_feed(pool: &sqlx::PgPool) -> Result<(), OpenF
     validate_runtime_feed_access(&mut transaction).await?;
     verify_active_feed(&mut transaction).await?;
 
-    let alternate: bool = sqlx::query_scalar(
-        "SELECT COALESCE((
-             SELECT name <> 'public'
-             FROM pg_catalog.unnest(pg_catalog.current_schemas(false))
-                  WITH ORDINALITY AS path(name, ordinal)
-             WHERE name <> 'pg_catalog'
-             ORDER BY ordinal
-             LIMIT 1
-         ), false)",
-    )
-    .fetch_one(&mut *transaction)
-    .await?;
+    let alternate = sqlx::query_file_scalar!("src/committed_feed/alternate_schema.sql")
+        .fetch_one(&mut *transaction)
+        .await?;
     if alternate || storage_schema(&mut transaction).await? != "public" {
         return Err(OpenFeedError::IncompatibleWriter);
     }
@@ -102,22 +93,9 @@ async fn verify_migrations(connection: &mut PgConnection) -> Result<(), OpenFeed
 
 // Checksums attest to installation, not to an index surviving a later restore.
 async fn verify_predecessor_index(connection: &mut PgConnection) -> Result<(), OpenFeedError> {
-    let unique_predecessor: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT FROM pg_catalog.pg_index idx
-            JOIN pg_catalog.pg_attribute generation
-              ON generation.attrelid = idx.indrelid AND generation.attname = 'generation'
-            JOIN pg_catalog.pg_attribute predecessor
-              ON predecessor.attrelid = idx.indrelid AND predecessor.attname = 'predecessor'
-            WHERE idx.indrelid = pg_catalog.to_regclass('public.committed_events')
-              AND idx.indisunique AND idx.indisvalid AND idx.indisready AND idx.indimmediate
-              AND idx.indnullsnotdistinct AND idx.indpred IS NULL
-              AND idx.indnkeyatts = 2 AND idx.indkey[0] = generation.attnum
-              AND idx.indkey[1] = predecessor.attnum
-        )",
-    )
-    .fetch_one(&mut *connection)
-    .await?;
+    let unique_predecessor = sqlx::query_file_scalar!("src/committed_feed/predecessor_index.sql")
+        .fetch_one(&mut *connection)
+        .await?;
     if !unique_predecessor {
         return Err(OpenFeedError::PredecessorUniqueness);
     }

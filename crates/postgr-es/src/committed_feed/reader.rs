@@ -110,16 +110,14 @@ impl PostgresEventRepository {
         let generation_text = generation.to_string();
         validate_endpoints(&mut transaction, &generation_text, after, through).await?;
 
-        let rows: Vec<StoredReference> = sqlx::query_as(
-            "SELECT position, predecessor, aggregate_type, aggregate_id, sequence
-             FROM public.committed_events
-             WHERE generation = $1::text::uuid AND position > $2 AND position <= $3
-             ORDER BY position LIMIT $4",
+        let rows = sqlx::query_file_as!(
+            StoredReference,
+            "src/committed_feed/read_page.sql",
+            generation_text,
+            start.unwrap_or(0),
+            end,
+            bound
         )
-        .bind(generation_text)
-        .bind(start.unwrap_or(0))
-        .bind(end)
-        .bind(bound)
         .fetch_all(&mut *transaction)
         .await
         .map_err(CommittedReadError::Storage)?;
@@ -212,7 +210,6 @@ impl CommittedEventReader for PostgresEventRepository {
     }
 }
 
-#[derive(sqlx::FromRow)]
 struct StoredReference {
     position: i64,
     predecessor: Option<i64>,

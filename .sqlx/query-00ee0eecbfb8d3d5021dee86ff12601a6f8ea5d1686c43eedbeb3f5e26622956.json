@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- A restricted pool can omit application schemas, but another usable schema\n-- ahead of public could redirect unqualified application writes.\nSELECT COALESCE((\n    SELECT name <> 'public'\n    FROM pg_catalog.unnest(pg_catalog.current_schemas(false))\n         WITH ORDINALITY AS path(name, ordinal)\n    WHERE name <> 'pg_catalog'\n    ORDER BY ordinal\n    LIMIT 1\n), false) AS \"alternate!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "alternate!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "00ee0eecbfb8d3d5021dee86ff12601a6f8ea5d1686c43eedbeb3f5e26622956"
+}

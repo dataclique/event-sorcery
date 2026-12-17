@@ -121,13 +121,9 @@ pub(crate) async fn snapshot_histories(
     let events = storage_table(schema, "events");
     let snapshots = storage_table(schema, "snapshots");
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT s.aggregate_id, s.last_sequence,
-                (SELECT COUNT(*) FROM {events} e
-                 WHERE e.aggregate_type = s.aggregate_type
-                   AND e.aggregate_id = s.aggregate_id
-                   AND e.sequence BETWEEN 1 AND s.last_sequence)
-         FROM {snapshots} s
-         WHERE s.aggregate_type = $1 AND ($2::text IS NULL OR s.aggregate_id = $2)",
+        include_str!("projection_recovery/snapshot_histories.sql"),
+        events = events,
+        snapshots = snapshots,
     )))
     .bind(aggregate_type)
     .bind(aggregate_id)
@@ -197,18 +193,11 @@ impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
         let events = storage_table(self.schema, "events");
         let snapshots = storage_table(self.schema, "snapshots");
         let sql = format!(
-            "SELECT e.aggregate_id, v.version, v.payload::text, e.max_seq, e.snapshot_seq
-             FROM (
-                SELECT aggregate_id, MAX(sequence) AS max_seq, MAX(snapshot_seq) AS snapshot_seq
-                FROM (
-                    SELECT aggregate_id, sequence, NULL AS snapshot_seq FROM {events}
-                    WHERE aggregate_type = $1
-                    UNION ALL
-                    SELECT aggregate_id, last_sequence, last_sequence FROM {snapshots}
-                    WHERE aggregate_type = $1 AND last_sequence > 0
-                ) history GROUP BY aggregate_id
-             ) e LEFT JOIN {table} v ON v.view_id = e.aggregate_id
-             WHERE {selection} ORDER BY e.aggregate_id"
+            include_str!("projection_recovery/replay_candidates.sql"),
+            events = events,
+            snapshots = snapshots,
+            table = table,
+            selection = selection,
         );
         let mut query =
             sqlx::query_as::<_, (String, Option<i64>, Option<String>, i64, Option<i64>)>(

@@ -232,14 +232,10 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             };
             // Resolve custom search-path tables before the temporary spool can shadow them.
             let Table(table) = Entity::MATERIALIZED_VIEW;
-            let target: String = sqlx::query_scalar(
-                "SELECT pg_catalog.format('%I.%I', namespace.nspname, relation.relname)
-                 FROM pg_catalog.pg_class relation
-                 JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
-                 WHERE relation.oid = pg_catalog.to_regclass($1)
-                   AND relation.relpersistence <> 't'",
+            let target = sqlx::query_file_scalar!(
+                "src/projection_recovery/durable_target.sql",
+                view_table(&schema, table),
             )
-            .bind(view_table(&schema, table))
             .fetch_one(&mut *snapshot)
             .await?;
             let mut staged = StagedProjection {
