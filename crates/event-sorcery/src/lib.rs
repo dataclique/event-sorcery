@@ -134,7 +134,7 @@ pub use dependency::Nil;
 pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
 pub use dependency_decoder::{
     DecodeDependencies, DependencyDecodeError, DependencyDecoder, DependencyDecoderConfigError,
-    ScopedUpcaster,
+    ReplayUpcaster, ScopedUpcaster,
 };
 pub use deterministic_projection::Projection;
 #[doc(hidden)]

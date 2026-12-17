@@ -29,7 +29,9 @@ trusted role with `CREATEDB` or as a superuser. The runtime login needs neither
 privilege. The function installs the framework schema and grants the runtime
 login read access, access to the protected writer routines, and `TEMPORARY` for
 transaction-local projection staging. Running `MIGRATOR` alone does not mark a
-store as fresh.
+store as fresh. If provisioning returns `ProvisionFeedError::UnknownCommit`, the
+marker and runtime `CONNECT` grant may already be in place. Inspect the store as
+its owner before proceeding.
 
 The owner calls `activate_committed_feed` on the provisioned database before
 starting the application. This creates the feed generation and its empty anchor
@@ -267,21 +269,24 @@ an independent tenant, omit existing stores from its initial search path.
 Ordinary non-feed stores can use a nonpublic schema: `bootstrap_persistence`
 installs the original framework bootstrap migration there and keeps its
 migration ledger separate from `public`, even if the database also contains a
-public feed. Provision committed feeds with `provision_committed_feed`. A feed
-runtime uses `public` and must not select another usable application schema
-first.
+public feed. Run tenant application migrations separately. Do not copy the feed
+migrations into a tenant migrator: they install routines in `public`.
+
+Provision committed feeds with `provision_committed_feed`. A feed runtime uses
+`public` and must not select another usable application schema first.
 
 Public storage requires PostgreSQL 15 or later. `bootstrap_persistence` applies
 all feed migrations in `public`, including a `NULLS NOT DISTINCT` constraint,
-even when the feed is inactive. Apply the complete migration set from this
-crate's `migrations/` directory, as well as your application's migrations. If
-one application migrator includes both sets, run it instead of library
-bootstrap. If the library and application run separate migrators on the same
-database, give them distinct migration history tables from the first run. For
-example, leave the library on `_sqlx_migrations` and configure the application
-migrator with `dangerous_set_table_name("_app_sqlx_migrations")`. Sharing the
-default table makes either migrator reject versions present only in the other
-set (`VersionMissing`), regardless of execution order. Do not rename an existing
+even when the feed is inactive. For ordinary `public` storage, an application
+migrator that includes the complete set from this crate's `migrations/`
+directory can replace library bootstrap.
+
+If the library and application run separate migrators in the same schema, give
+them distinct migration history tables from the first run. For example, leave
+the library on `_sqlx_migrations` and configure the application migrator with
+`dangerous_set_table_name("_app_sqlx_migrations")`. Sharing the default table
+makes either migrator reject versions present only in the other set
+(`VersionMissing`), regardless of execution order. Do not rename an existing
 history table without preserving its migration records.
 
 The backend crates watch their migration directories so SQL-only changes rebuild
