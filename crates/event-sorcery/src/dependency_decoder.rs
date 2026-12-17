@@ -1,13 +1,13 @@
 //! Decode stored events into a projection's typed dependency union.
 
-use cqrs_es::DomainEvent;
+mod dispatch;
+
 use cqrs_es::persist::{EventUpcaster, SerializedEvent};
 use std::collections::HashSet;
 use std::error::Error;
 use std::marker::PhantomData;
-use std::str::FromStr;
 
-use crate::{Cons, EventSourced, Nil, OneOf, StreamIdentity};
+use crate::{EventSourced, StreamIdentity};
 
 /// One upcaster and the stored aggregate type to which it applies.
 pub struct ScopedUpcaster {
@@ -48,15 +48,18 @@ impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
     pub fn new(upcasters: Vec<ScopedUpcaster>) -> Result<Self, DependencyDecoderConfigError> {
         let mut types = HashSet::new();
         Dependencies::validate(&mut types)?;
-        for upcaster in &upcasters {
-            if !types.contains(upcaster.aggregate_type) {
+
+        for rule in &upcasters {
+            let aggregate_type = rule.aggregate_type;
+            if !types.contains(aggregate_type) {
                 return Err(
                     DependencyDecoderConfigError::UndeclaredUpcasterAggregateType {
-                        aggregate_type: upcaster.aggregate_type,
+                        aggregate_type,
                     },
                 );
             }
         }
+
         Ok(Self {
             upcasters,
             dependencies: PhantomData,
@@ -173,120 +176,3 @@ pub enum DependencyDecodeError {
 pub trait DecodeDependencies: dispatch::StoredDispatch {}
 
 impl<List: dispatch::StoredDispatch> DecodeDependencies for List {}
-
-mod dispatch {
-    use cqrs_es::persist::SerializedEvent;
-    use std::collections::HashSet;
-
-    use super::{DependencyDecodeError, DependencyDecoderConfigError, ScopedUpcaster};
-    use crate::EntityList;
-
-    pub struct Validated(());
-
-    pub(super) const VALIDATED: Validated = Validated(());
-
-    pub trait StoredDispatch: EntityList {
-        fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecoderConfigError>;
-
-        fn decode(
-            stored: SerializedEvent,
-            upcasters: &[ScopedUpcaster],
-            validated: Validated,
-        ) -> Result<Option<Self::Event>, DependencyDecodeError>;
-    }
-}
-
-impl dispatch::StoredDispatch for Nil {
-    fn validate(_types: &mut HashSet<&'static str>) -> Result<(), DependencyDecoderConfigError> {
-        Ok(())
-    }
-
-    fn decode(
-        _stored: SerializedEvent,
-        _upcasters: &[ScopedUpcaster],
-        _validated: dispatch::Validated,
-    ) -> Result<Option<Self::Event>, DependencyDecodeError> {
-        Ok(None)
-    }
-}
-
-impl<Head, Tail> dispatch::StoredDispatch for Cons<Head, Tail>
-where
-    Head: EventSourced,
-    Tail: DecodeDependencies,
-    <Head::Id as FromStr>::Err: Error + Send + Sync + 'static,
-{
-    fn validate(types: &mut HashSet<&'static str>) -> Result<(), DependencyDecoderConfigError> {
-        if !types.insert(Head::AGGREGATE_TYPE) {
-            return Err(DependencyDecoderConfigError::DuplicateAggregateType(
-                Head::AGGREGATE_TYPE,
-            ));
-        }
-        Tail::validate(types)
-    }
-
-    fn decode(
-        mut stored: SerializedEvent,
-        upcasters: &[ScopedUpcaster],
-        validated: dispatch::Validated,
-    ) -> Result<Option<Self::Event>, DependencyDecodeError> {
-        if stored.aggregate_type != Head::AGGREGATE_TYPE {
-            return Ok(Tail::decode(stored, upcasters, validated)?.map(OneOf::There));
-        }
-
-        let stream = StreamIdentity::new(&stored.aggregate_type, &stored.aggregate_id);
-        let sequence = stored.sequence;
-        let id = stored.aggregate_id.parse::<Head::Id>().map_err(|source| {
-            DependencyDecodeError::InvalidId {
-                stream: stream.clone(),
-                sequence,
-                source: Box::new(source),
-            }
-        })?;
-
-        for ScopedUpcaster {
-            aggregate_type,
-            upcaster,
-        } in upcasters
-        {
-            if *aggregate_type == Head::AGGREGATE_TYPE
-                && upcaster.can_upcast(&stored.event_type, &stored.event_version)
-            {
-                stored = upcaster.upcast(stored);
-                if stored.aggregate_type != stream.aggregate_type
-                    || stored.aggregate_id != stream.aggregate_id
-                    || stored.sequence != sequence
-                {
-                    return Err(DependencyDecodeError::UpcastIdentity { stream, sequence });
-                }
-            }
-        }
-
-        let event: Head::Event = match serde_json::from_value(stored.payload) {
-            Ok(event) => event,
-            Err(source) => {
-                return Err(DependencyDecodeError::Payload {
-                    stream,
-                    sequence,
-                    source,
-                });
-            }
-        };
-        if event.event_type() != stored.event_type {
-            return Err(DependencyDecodeError::UnsupportedType {
-                stream,
-                sequence,
-                event_type: stored.event_type,
-            });
-        }
-        if event.event_version() != stored.event_version {
-            return Err(DependencyDecodeError::UnsupportedVersion {
-                stream,
-                sequence,
-                event_type: stored.event_type,
-                version: stored.event_version,
-            });
-        }
-        Ok(Some(OneOf::Here((id, event))))
-    }
-}
