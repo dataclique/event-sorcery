@@ -1,7 +1,6 @@
 # 0020. Fence PostgreSQL committed-feed writes at the database boundary
 
 - Status: Accepted
-- Issue: [#142](https://github.com/dataclique/event-sorcery/issues/142)
 - Builds on [ADR 0019](0019-committed-feed-history-safety.md)
 
 ## Context
@@ -15,13 +14,13 @@ not prove the database has never held events.
 
 ## Decision
 
-Separate trusted provisioning from runtime use. Provisioning creates a new
-store, installs the schema and writer restrictions, and records the inactive
-marker before granting runtime access. Ordinary migrations do not attest
-freshness. Activation checks durable history and the writer fence, then creates
-the independent anchor and activates the marker in one transaction. Opening an
-active store validates and reuses the generation; it never creates a replacement
-for missing metadata.
+Separate trusted provisioning from runtime use. Provisioning creates a new store
+and installs the schema. It stages the runtime grants, checks the resulting
+writer restrictions, and publishes the grants and inactive marker in one
+transaction. Ordinary migrations do not attest freshness. Activation checks
+durable history and the writer fence, then creates the independent anchor and
+activates the marker in one transaction. Opening an active store validates and
+reuses the generation; it never creates a replacement for missing metadata.
 
 For an activated store, use a non-owner runtime role with no direct mutation or
 truncate privileges on event, snapshot, or feed relations. Expose only the

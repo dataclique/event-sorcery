@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Resolve the target before creating the temporary replay spool. A temporary\n-- relation with the same name must never receive the published rows.\nSELECT pg_catalog.format('%I.%I', namespace.nspname, relation.relname) AS \"target!\"\nFROM pg_catalog.pg_class relation\nJOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace\nWHERE relation.oid = pg_catalog.to_regclass($1)\n  AND relation.relpersistence <> 't'\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "target!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "96a620f30505be4a642d1791eef930e15dee4d5b1ee0ae84f95857e4a0f601bf"
+}

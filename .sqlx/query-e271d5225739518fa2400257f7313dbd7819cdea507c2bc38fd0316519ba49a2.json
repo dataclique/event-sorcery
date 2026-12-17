@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Prefer an existing store over an empty schema earlier in the search path.\n-- For a fresh store, keep the first usable schema as the bootstrap target.\nSELECT path.schema::text AS \"schema!\"\nFROM pg_catalog.unnest(pg_catalog.current_schemas(false))\n     WITH ORDINALITY AS path(schema, position)\nWHERE path.schema <> 'pg_catalog'\nORDER BY EXISTS (\n    SELECT FROM pg_catalog.pg_class relation\n    JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace\n    WHERE namespace.nspname = path.schema\n      AND relation.relname = 'events'\n      AND relation.relkind IN ('r', 'p')\n) DESC, path.position\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "schema!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e271d5225739518fa2400257f7313dbd7819cdea507c2bc38fd0316519ba49a2"
+}
