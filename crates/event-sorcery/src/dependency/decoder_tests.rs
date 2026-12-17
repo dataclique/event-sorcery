@@ -7,8 +7,8 @@ use std::num::{IntErrorKind, ParseIntError};
 
 use super::fixtures::{Alpha, AlphaEvent, Beta, BetaEvent, BetaFixture};
 use crate::{
-    DependencyDecodeError, DependencyDecoder, DependencyDecoderConfigError, OneOf, ScopedUpcaster,
-    StreamIdentity,
+    DependencyDecodeError, DependencyDecoder, DependencyDecoderConfigError, OneOf, ReplayUpcaster,
+    ScopedUpcaster, StreamIdentity,
 };
 
 type TwoEntityList = deps![Alpha, Beta];
@@ -162,7 +162,7 @@ fn upcasters_must_target_a_declared_aggregate() {
 fn each_upcaster_sees_the_output_of_the_previous_rule() {
     let decoder = DependencyDecoder::<TwoEntityList>::new(vec![
         ScopedUpcaster::for_entity::<Alpha>(RenameBorn),
-        ScopedUpcaster::for_entity::<Alpha>(UpgradeBorn),
+        ScopedUpcaster::for_entity::<Alpha>(RequireBirthMarker),
     ])
     .unwrap();
 
@@ -253,6 +253,54 @@ fn a_later_upcaster_cannot_hide_an_identity_change() {
             ),
             "expected an identity error after changing {field}"
         );
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("legacy birth marker is missing")]
+struct MissingBirthMarker;
+
+#[test]
+fn rejected_legacy_payload_stops_before_a_later_rule_can_accept_it() {
+    let decoder = DependencyDecoder::<TwoEntityList>::new(vec![
+        ScopedUpcaster::for_entity::<Alpha>(RequireBirthMarker),
+        ScopedUpcaster::for_entity::<Alpha>(UpgradeBorn),
+    ])
+    .unwrap();
+    let [alpha, _] = envelopes();
+    let malformed = SerializedEvent {
+        event_version: "0".into(),
+        payload: json!({}),
+        ..alpha
+    };
+
+    let Err(DependencyDecodeError::Upcast {
+        stream,
+        sequence,
+        source,
+    }) = decoder.decode(malformed)
+    else {
+        panic!("expected the first transformation to reject the missing birth marker");
+    };
+
+    assert_eq!(stream, StreamIdentity::new("Alpha", "a1"));
+    assert_eq!(sequence, 17);
+    assert!(source.is::<MissingBirthMarker>());
+}
+
+struct RequireBirthMarker;
+
+impl ReplayUpcaster for RequireBirthMarker {
+    fn try_upcast(
+        &self,
+        event: SerializedEvent,
+    ) -> Result<SerializedEvent, Box<dyn Error + Send + Sync>> {
+        if !UpgradeBorn.can_upcast(&event.event_type, &event.event_version) {
+            return Ok(event);
+        }
+
+        event.payload.get("legacy").ok_or(MissingBirthMarker)?;
+        Ok(UpgradeBorn.upcast(event))
     }
 }
 

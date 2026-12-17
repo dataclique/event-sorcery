@@ -7,7 +7,6 @@ use cqrs_es::persist::SerializedEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::vec::IntoIter;
 
 use event_sorcery::{
     DependencyDecodeError, DependencyDecoder, Dependent, EntityList, HasEntity, Projection,
@@ -190,11 +189,27 @@ enum StoredReplayError {
     Fold(#[from] UnregisteredMember),
 }
 
+fn replay(
+    projection: &DirectoryConfig,
+    decoder: &DependencyDecoder<deps![Member, Badge]>,
+    stored: &mut impl Iterator<Item = SerializedEvent>,
+) -> Result<BadgeDirectory, StoredReplayError> {
+    stored.try_fold(
+        BadgeDirectory::default(),
+        |current, envelope| match decoder.decode(envelope)? {
+            Some(event) => Ok(projection.apply(current, event)?),
+            None => Ok(current),
+        },
+    )
+}
+
 #[test]
 fn stored_replay_applies_both_dependencies_and_preserves_failures() {
     let projection: DirectoryConfig =
         serde_json::from_str(r#"{"version":"1","badge_label":"mentor"}"#).unwrap();
-    let decoder = DependencyDecoder::<deps![Member, Badge]>::new(vec![]).unwrap();
+    let decoder = DependencyDecoder::new(vec![]).unwrap();
+
+    // The iterator supplies cross-stream order; both streams start at sequence 1.
     let member = SerializedEvent::new(
         "riley".into(),
         1,
@@ -213,17 +228,10 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
         json!({"member_id":"riley"}),
         json!({}),
     );
-    // The iterator supplies cross-stream order; both streams start at sequence 1.
-    let replay = |stored: &mut IntoIter<SerializedEvent>| {
-        stored.try_fold(BadgeDirectory::default(), |mut current, envelope| {
-            if let Some(event) = decoder.decode(envelope)? {
-                current = projection.apply(current, event)?;
-            }
-            Ok::<_, StoredReplayError>(current)
-        })
-    };
+
+    let mut ordered = [member.clone(), badge.clone()].into_iter();
     assert_eq!(
-        replay(&mut vec![member.clone(), badge.clone()].into_iter()).unwrap(),
+        replay(&projection, &decoder, &mut ordered).unwrap(),
         BadgeDirectory {
             members: BTreeMap::from([(
                 MemberId("riley".into()),
@@ -232,19 +240,26 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
         },
     );
 
-    let mut reversed = vec![badge.clone(), member].into_iter();
-    assert!(matches!(replay(&mut reversed),
-        Err(StoredReplayError::Fold(UnregisteredMember { badge_id: BadgeId(7), member_id }))
-            if member_id == MemberId("riley".into())));
+    let mut reversed = [badge.clone(), member].into_iter();
+    let StoredReplayError::Fold(error) = replay(&projection, &decoder, &mut reversed).unwrap_err()
+    else {
+        panic!("expected the award to fail before registration");
+    };
+    assert_eq!(error.badge_id, BadgeId(7));
+    assert_eq!(error.member_id, MemberId("riley".into()));
     assert_eq!(reversed.len(), 1);
 
     let mut unsupported = badge.clone();
     unsupported.event_version = "9".into();
     // Without the registration, the trailing badge would fail the fold.
-    let mut stored = vec![unsupported, badge].into_iter();
+    let mut stored = [unsupported, badge].into_iter();
+    let StoredReplayError::Decode(error) = replay(&projection, &decoder, &mut stored).unwrap_err()
+    else {
+        panic!("expected decoding to fail before folding the award");
+    };
     assert!(matches!(
-        replay(&mut stored),
-        Err(StoredReplayError::Decode(DependencyDecodeError::UnsupportedVersion { stream, sequence: 1, .. }))
+        error,
+        DependencyDecodeError::UnsupportedVersion { stream, sequence: 1, .. }
             if stream == StreamIdentity::new("Badge", "7")
     ));
     assert_eq!(stored.len(), 1);

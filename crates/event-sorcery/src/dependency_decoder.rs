@@ -14,12 +14,12 @@ pub struct ScopedUpcaster {
     /// Stored aggregate type, not the event type inspected by the upcaster.
     pub aggregate_type: &'static str,
     /// Transformation applied in registration order within this aggregate.
-    pub upcaster: Box<dyn EventUpcaster>,
+    pub upcaster: Box<dyn ReplayUpcaster>,
 }
 
 impl ScopedUpcaster {
     /// Scope a transformation to the stored aggregate type declared by the entity.
-    pub fn for_entity<Entity: EventSourced>(upcaster: impl EventUpcaster + 'static) -> Self {
+    pub fn for_entity<Entity: EventSourced>(upcaster: impl ReplayUpcaster + 'static) -> Self {
         Self {
             aggregate_type: Entity::AGGREGATE_TYPE,
             upcaster: Box::new(upcaster),
@@ -27,14 +27,40 @@ impl ScopedUpcaster {
     }
 }
 
-/// Decodes events for a declared dependency list using ordered CQRS upcasters.
+/// One deterministic step in a stored event's upgrade chain.
+///
+/// Existing [`EventUpcaster`] implementations work directly. Implement this trait
+/// instead when a transformation can reject malformed input.
+pub trait ReplayUpcaster: Send + Sync {
+    /// Return unrelated types and versions unchanged. An error stops the chain
+    /// before any later rule or projection can consume the event.
+    fn try_upcast(
+        &self,
+        event: SerializedEvent,
+    ) -> Result<SerializedEvent, Box<dyn Error + Send + Sync>>;
+}
+
+impl<Rule: EventUpcaster> ReplayUpcaster for Rule {
+    fn try_upcast(
+        &self,
+        event: SerializedEvent,
+    ) -> Result<SerializedEvent, Box<dyn Error + Send + Sync>> {
+        if self.can_upcast(&event.event_type, &event.event_version) {
+            Ok(self.upcast(event))
+        } else {
+            Ok(event)
+        }
+    }
+}
+
+/// Decodes events for a declared dependency list using ordered upcasters.
 pub struct DependencyDecoder<Dependencies> {
     upcasters: Vec<ScopedUpcaster>,
     dependencies: PhantomData<fn() -> Dependencies>,
 }
 
 impl<Dependencies: DecodeDependencies> DependencyDecoder<Dependencies> {
-    /// Prepare a decoder with CQRS upcasters in application order.
+    /// Prepare a decoder with replay upcasters in application order.
     /// Each upcaster runs only for its specified stored aggregate type.
     ///
     /// For deterministic replay, reconstruct an equivalent ordered upcaster chain
@@ -103,6 +129,17 @@ pub enum DependencyDecodeError {
         /// Original sequence within the stream.
         sequence: usize,
         /// Parser failure from the declared dependency's ID type.
+        #[source]
+        source: Box<dyn Error + Send + Sync>,
+    },
+    /// A registered transformation rejected the stored event.
+    #[error("cannot upcast dependency event for {stream:?} at sequence {sequence}")]
+    Upcast {
+        /// Original stream, before applying upcasters.
+        stream: StreamIdentity,
+        /// Original sequence within the stream.
+        sequence: usize,
+        /// Failure reported by the first unsuccessful transformation.
         #[source]
         source: Box<dyn Error + Send + Sync>,
     },

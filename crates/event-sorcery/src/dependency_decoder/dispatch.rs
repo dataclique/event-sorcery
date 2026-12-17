@@ -92,16 +92,20 @@ fn upcast(
     let sequence = stored.sequence;
 
     for rule in upcasters {
-        if rule.aggregate_type != stream.aggregate_type
-            || !rule
-                .upcaster
-                .can_upcast(&stored.event_type, &stored.event_version)
-        {
+        if rule.aggregate_type != stream.aggregate_type {
             continue;
         }
 
         // Check each step: a later rule could otherwise hide an identity change.
-        stored = rule.upcaster.upcast(stored);
+        stored =
+            rule.upcaster
+                .try_upcast(stored)
+                .map_err(|source| DependencyDecodeError::Upcast {
+                    stream: stream.clone(),
+                    sequence,
+                    source,
+                })?;
+
         if stored.aggregate_type != stream.aggregate_type
             || stored.aggregate_id != stream.aggregate_id
             || stored.sequence != sequence
