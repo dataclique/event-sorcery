@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 use ulid::Ulid;
 
 use super::{
-    Candidate, CatchUpError, CatchUpStorage, PublishedRow, RegistrationToken, ReplayError,
-    RowFence, WriteVersion, catch_up, fold_page, rebuild, replay_page,
+    Candidate, CatchUpError, CatchUpStorage, ProjectionId, PublishedRow, RegistrationToken,
+    ReplayError, RowFence, WriteVersion, catch_up, fold_page, rebuild, replay_page,
 };
 use crate::{
     CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
