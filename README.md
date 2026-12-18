@@ -88,10 +88,12 @@ dependency. Run the test with
   retries and recovery.
 - [`docs/sqlx.md`](docs/sqlx.md) — `SQLX_OFFLINE`, `query!` vs runtime queries,
   regenerating the query cache.
-- [`docs/ttdd.md`](docs/ttdd.md) — type-driven TDD methodology used in this
-  project.
 
 ## Development
+
+Before running the workspace tests, start [local PostgreSQL](#local-postgresql)
+in a separate terminal. Nextest runs unit and integration tests; Cargo runs the
+separate doctest suite.
 
 ```bash
 nix develop --impure # devenv shell: Rust, GHC, Stack and development tools
