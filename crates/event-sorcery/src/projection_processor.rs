@@ -137,6 +137,27 @@ pub struct PublishedRow {
     pub state: Candidate,
 }
 
+/// Durable checkpoint metadata needed to fence rebuild without reading its payload.
+#[derive(Clone, Copy, Debug)]
+pub struct PublishedCheckpoint {
+    /// Version of the row observed before replay.
+    pub version: WriteVersion,
+    /// Feed generation to which the durable row belongs.
+    pub generation: FeedGeneration,
+    /// Last position covered by the durable row; `None` means genesis.
+    pub checkpoint: Option<CommittedPosition>,
+}
+
+impl From<&PublishedRow> for PublishedCheckpoint {
+    fn from(row: &PublishedRow) -> Self {
+        Self {
+            version: row.version,
+            generation: row.state.generation,
+            checkpoint: row.state.checkpoint,
+        }
+    }
+}
+
 /// Storage bound to one registered instance.
 ///
 /// Reads validate the registration before the row. The adapter must bind the
@@ -153,6 +174,22 @@ pub trait CatchUpStorage: Sync {
         &self,
         token: RegistrationToken,
     ) -> impl Future<Output = Result<Option<PublishedRow>, Self::Error>> + Send;
+
+    /// Read the same registration and row metadata as `load`, without requiring
+    /// rebuild to use the old payload. `None` means no row. Implementations may
+    /// override this default to skip decoding the payload.
+    fn load_checkpoint(
+        &self,
+        token: RegistrationToken,
+    ) -> impl Future<Output = Result<Option<PublishedCheckpoint>, Self::Error>> + Send {
+        async move {
+            Ok(self
+                .load(token)
+                .await?
+                .as_ref()
+                .map(PublishedCheckpoint::from))
+        }
+    }
 
     /// Publish one complete catch-up page or rebuild candidate atomically.
     ///
@@ -176,7 +213,7 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     #[error("cannot load projection state")]
     Load(#[source] StorageError),
     #[error("cannot capture committed head")]
-    Head(#[source] CommittedReadError<ReaderError>),
+    Head(#[from] CommittedReadError<ReaderError>),
     #[error("published checkpoint is incompatible with the captured feed")]
     IncompatibleCheckpoint,
     #[error("cannot decode projection payload")]
@@ -218,11 +255,12 @@ where
     Model::Payload: PartialEq,
 {
     let mut row = storage.load(token).await.map_err(CatchUpError::Load)?;
-    let head = reader.committed_head().await.map_err(CatchUpError::Head)?;
+    let head = reader.committed_head().await?;
     let ReplayBoundary {
         generation,
         through,
-    } = ReplayBoundary::new(head, row.as_ref()).ok_or(CatchUpError::IncompatibleCheckpoint)?;
+    } = ReplayBoundary::new(head, row.as_ref().map(PublishedCheckpoint::from))
+        .ok_or(CatchUpError::IncompatibleCheckpoint)?;
     let mut checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
     let mut payload = row
         .as_ref()
@@ -304,12 +342,15 @@ where
     Model::Dependencies: DecodeDependencies,
     Model::Payload: PartialEq,
 {
-    let original = storage.load(token).await.map_err(CatchUpError::Load)?;
-    let head = reader.committed_head().await.map_err(CatchUpError::Head)?;
+    let original = storage
+        .load_checkpoint(token)
+        .await
+        .map_err(CatchUpError::Load)?;
+    let head = reader.committed_head().await?;
     let ReplayBoundary {
         generation,
         through,
-    } = ReplayBoundary::new(head, original.as_ref()).ok_or(CatchUpError::IncompatibleCheckpoint)?;
+    } = ReplayBoundary::new(head, original).ok_or(CatchUpError::IncompatibleCheckpoint)?;
     let fence = original.map_or(RowFence::Absent, |row| RowFence::At(row.version));
 
     let mut payload = Model::Payload::default();
@@ -357,7 +398,7 @@ struct ReplayBoundary {
 }
 
 impl ReplayBoundary {
-    fn new(head: CommittedHead, row: Option<&PublishedRow>) -> Option<Self> {
+    fn new(head: CommittedHead, row: Option<PublishedCheckpoint>) -> Option<Self> {
         use CommittedHead::{At, Empty};
 
         let generation = head.generation();
@@ -366,10 +407,10 @@ impl ReplayBoundary {
             At(position) => Some(position),
         };
         if let Some(row) = row {
-            if row.state.generation != generation {
+            if row.generation != generation {
                 return None;
             }
-            if let Some(saved) = row.state.checkpoint
+            if let Some(saved) = row.checkpoint
                 && !saved.is_at_or_before(through?)
             {
                 return None;
