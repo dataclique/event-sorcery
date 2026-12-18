@@ -83,17 +83,25 @@ pub struct VersionedDefinition<Model: Projection> {
     pub recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
 }
 
+struct MatchedDefinition<Model: Projection> {
+    configuration: ProjectionConfiguration,
+    recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
+}
+
 impl<Model: Projection> VersionedDefinition<Model> {
-    fn check_configuration(
-        &self,
-        configuration: &ProjectionConfiguration,
-    ) -> Result<(), PublishError> {
+    fn match_configuration(
+        self,
+        configuration: ProjectionConfiguration,
+    ) -> Result<MatchedDefinition<Model>, PublishError> {
         if configuration.schema_version != self.schema_version
             || configuration.revision != self.revision
         {
             return Err(PublishError::IncompatibleConfiguration);
         }
-        Ok(())
+        Ok(MatchedDefinition {
+            configuration,
+            recover: self.recover,
+        })
     }
 }
 
@@ -130,7 +138,10 @@ where
         configuration: ProjectionConfiguration,
         definition: VersionedDefinition<Model>,
     ) -> Result<Self, PublishError> {
-        definition.check_configuration(&configuration)?;
+        let MatchedDefinition {
+            configuration,
+            recover,
+        } = definition.match_configuration(configuration)?;
         let reader = crate::PostgresEventRepository { pool: pool.clone() };
         Self::bind(
             pool,
@@ -139,7 +150,7 @@ where
             reader,
             limit,
             configuration,
-            definition.recover,
+            recover,
         )
         .await
     }
@@ -167,15 +178,19 @@ where
         Model::Payload: PartialEq,
     {
         let reader = crate::PostgresEventRepository { pool: pool.clone() };
-        let store = CheckpointStore {
-            pool,
-            projection_id,
-            configuration,
-        };
-        let RecoveredDefinition { model, decoder } = async {
-            definition.check_configuration(&store.configuration)?;
+        let (store, RecoveredDefinition { model, decoder }) = async {
+            let MatchedDefinition {
+                configuration,
+                recover,
+            } = definition.match_configuration(configuration)?;
+            let store = CheckpointStore {
+                pool,
+                projection_id,
+                configuration,
+            };
             let inputs = store.load_inputs(token).await?;
-            (definition.recover)(inputs)
+            let recovered = recover(inputs)?;
+            Ok((store, recovered))
         }
         .await
         .map_err(CatchUpError::Load)?;
@@ -219,10 +234,7 @@ where
             projection_id,
             configuration,
         };
-        let (inputs, row) = store
-            .load_verified(token, ConfigurationRead::Recover)
-            .await?;
-        let inputs = inputs.ok_or(PublishError::MissingConfiguration)?;
+        let (inputs, row) = store.load_with_inputs(token).await?;
         if let Some(row) = row {
             serde_json::from_value::<Model::Payload>(row.state.payload)
                 .map_err(PublishError::SavedPayload)?;
@@ -325,52 +337,31 @@ struct CheckpointStore {
     configuration: ProjectionConfiguration,
 }
 
-enum ConfigurationRead {
-    Recover,
-    Verify,
-}
-
 impl CheckpointStore {
     async fn load_inputs(&self, token: RegistrationToken) -> Result<Value, PublishError> {
         let mut transaction = self.pool.begin().await?;
-        let binding = lock_registration(&mut transaction, self.projection_id).await?;
-        binding.qualified_table(token)?;
-        let inputs = binding
-            .check_configuration(
-                &mut transaction,
-                &self.configuration,
-                ConfigurationRead::Recover,
-            )
+        let (_, inputs) = lock_registration(&mut transaction, self.projection_id)
+            .await?
+            .authorize(token)?
+            .recover_configuration(&mut transaction, &self.configuration)
             .await?;
         transaction.commit().await?;
-        inputs.ok_or(PublishError::MissingConfiguration)
+        Ok(inputs)
     }
 
-    async fn load_verified(
+    async fn load_with_inputs(
         &self,
         token: RegistrationToken,
-        read: ConfigurationRead,
-    ) -> Result<(Option<Value>, Option<PublishedRow>), PublishError> {
+    ) -> Result<(Value, Option<PublishedRow>), PublishError> {
         let mut transaction = self.pool.begin().await?;
-        let binding = lock_registration(&mut transaction, self.projection_id).await?;
-        let table = binding.qualified_table(token)?;
-        let inputs = binding
-            .check_configuration(&mut transaction, &self.configuration, read)
+        let (binding, inputs) = lock_registration(&mut transaction, self.projection_id)
+            .await?
+            .authorize(token)?
+            .recover_configuration(&mut transaction, &self.configuration)
             .await?;
-        let row = read_row(&mut transaction, self.projection_id, &table, &binding).await?;
+        let row = read_row(&mut transaction, self.projection_id, binding.active()).await?;
         transaction.commit().await?;
-        let published = row
-            .map(|row| -> Result<_, PublishError> {
-                Ok(PublishedRow {
-                    version: write_version(row.version)?,
-                    state: Candidate {
-                        generation: row.generation,
-                        checkpoint: row.position,
-                        payload: row.payload,
-                    },
-                })
-            })
-            .transpose()?;
+        let published = row.map(SavedCheckpoint::into_published).transpose()?;
         Ok((inputs, published))
     }
 }
@@ -379,8 +370,15 @@ impl CatchUpStorage for CheckpointStore {
     type Error = PublishError;
 
     async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, PublishError> {
-        let (_, row) = self.load_verified(token, ConfigurationRead::Verify).await?;
-        Ok(row)
+        let mut transaction = self.pool.begin().await?;
+        let binding = lock_registration(&mut transaction, self.projection_id)
+            .await?
+            .authorize(token)?
+            .bind_configuration(&mut transaction, &self.configuration)
+            .await?;
+        let row = read_row(&mut transaction, self.projection_id, binding.active()).await?;
+        transaction.commit().await?;
+        row.map(SavedCheckpoint::into_published).transpose()
     }
 
     async fn load_checkpoint(
@@ -388,16 +386,12 @@ impl CatchUpStorage for CheckpointStore {
         token: RegistrationToken,
     ) -> Result<Option<PublishedCheckpoint>, PublishError> {
         let mut transaction = self.pool.begin().await?;
-        let binding = lock_registration(&mut transaction, self.projection_id).await?;
-        let table = binding.qualified_table(token)?;
-        binding
-            .check_configuration(
-                &mut transaction,
-                &self.configuration,
-                ConfigurationRead::Verify,
-            )
+        let binding = lock_registration(&mut transaction, self.projection_id)
+            .await?
+            .authorize(token)?
+            .bind_configuration(&mut transaction, &self.configuration)
             .await?;
-        let row = read_checkpoint(&mut transaction, self.projection_id, &table, &binding).await?;
+        let row = read_checkpoint(&mut transaction, self.projection_id, binding.active()).await?;
         transaction.commit().await?;
         Ok(row)
     }
@@ -529,26 +523,28 @@ async fn publish_first(
     configuration: &ProjectionConfiguration,
 ) -> Result<i64, PublishError> {
     let mut transaction = pool.begin().await?;
-    let binding = lock_registration(&mut transaction, projection_id).await?;
-    let table = binding.qualified_table(token)?;
-    binding
-        .check_configuration(&mut transaction, configuration, ConfigurationRead::Verify)
+    let binding = lock_registration(&mut transaction, projection_id)
+        .await?
+        .authorize(token)?
+        .bind_configuration(&mut transaction, configuration)
         .await?;
+    let active = binding.active();
     let position = storage_position(candidate)?;
     let generation = serde_json::to_value(candidate.generation)?;
 
     let statement = format!(
-        "INSERT INTO {table} (
+        "INSERT INTO {} (
             projection_id, schema_version, configuration_revision, write_version,
             feed_generation, checkpoint_position, payload
          ) VALUES ($1, $2, $3, 1, ($4::jsonb #>> '{{}}')::uuid, $5, $6)
          ON CONFLICT (projection_id) DO NOTHING",
+        active.table,
     );
     // Only the separately quoted registry identifiers are interpolated.
     let written = sqlx::query(AssertSqlSafe(statement))
         .bind(projection_id.to_string())
-        .bind(binding.schema_version)
-        .bind(&binding.configuration_revision)
+        .bind(active.schema_version)
+        .bind(&active.configuration_revision)
         .bind(generation)
         .bind(position)
         .bind(&candidate.payload)
@@ -560,15 +556,7 @@ async fn publish_first(
         1 => (),
         count => return Err(PublishError::UnexpectedRowCount(count)),
     }
-    verify_stored_checkpoint(
-        &mut transaction,
-        projection_id,
-        &table,
-        &binding,
-        1,
-        candidate,
-    )
-    .await?;
+    verify_stored_checkpoint(&mut transaction, projection_id, active, 1, candidate).await?;
     transaction
         .commit()
         .await
@@ -577,7 +565,7 @@ async fn publish_first(
 }
 
 #[derive(sqlx::FromRow)]
-struct Registration {
+struct RegistrationRow {
     token: String,
     retired: bool,
     table_schema: String,
@@ -586,36 +574,26 @@ struct Registration {
     configuration_revision: String,
 }
 
-impl Registration {
-    async fn check_configuration(
-        &self,
-        connection: &mut PgConnection,
-        expected: &ProjectionConfiguration,
-        read: ConfigurationRead,
-    ) -> Result<Option<Value>, PublishError> {
-        if u64::try_from(self.schema_version) != Ok(expected.schema_version.get())
-            || self.configuration_revision != expected.revision
-        {
-            return Err(PublishError::IncompatibleConfiguration);
-        }
-        let (inputs, matches): (Option<Value>, bool) = sqlx::query_as(
-            "SELECT CASE WHEN $3 AND inputs = $2::jsonb THEN inputs END,
-                    inputs = $2::jsonb
-             FROM public.projection_configuration WHERE revision = $1",
-        )
-        .bind(&self.configuration_revision)
-        .bind(&expected.inputs)
-        .bind(matches!(read, ConfigurationRead::Recover))
-        .fetch_optional(connection)
-        .await?
-        .ok_or(PublishError::MissingConfiguration)?;
-        if !matches {
-            return Err(PublishError::IncompatibleConfiguration);
-        }
-        Ok(inputs)
-    }
+struct ActiveRegistration {
+    table: String,
+    schema_version: i64,
+    configuration_revision: String,
+}
 
-    fn qualified_table(&self, expected_token: RegistrationToken) -> Result<String, PublishError> {
+struct BoundRegistration(ActiveRegistration);
+
+impl BoundRegistration {
+    fn active(&self) -> &ActiveRegistration {
+        let Self(active) = self;
+        active
+    }
+}
+
+impl RegistrationRow {
+    fn authorize(
+        self,
+        expected_token: RegistrationToken,
+    ) -> Result<ActiveRegistration, PublishError> {
         if self.retired {
             return Err(PublishError::Retired);
         }
@@ -638,7 +616,69 @@ impl Registration {
         }
         let schema = indexed_query::quote_identifier(&self.table_schema);
         let table = indexed_query::quote_identifier(&self.table_name);
-        Ok(format!("{schema}.{table}"))
+        Ok(ActiveRegistration {
+            table: format!("{schema}.{table}"),
+            schema_version: self.schema_version,
+            configuration_revision: self.configuration_revision,
+        })
+    }
+}
+
+enum ConfigurationFetch {
+    VerifyOnly,
+    FetchInputs,
+}
+
+impl ActiveRegistration {
+    async fn bind_configuration(
+        self,
+        connection: &mut PgConnection,
+        expected: &ProjectionConfiguration,
+    ) -> Result<BoundRegistration, PublishError> {
+        let _ = self
+            .match_durable_configuration(connection, expected, ConfigurationFetch::VerifyOnly)
+            .await?;
+        Ok(BoundRegistration(self))
+    }
+
+    async fn recover_configuration(
+        self,
+        connection: &mut PgConnection,
+        expected: &ProjectionConfiguration,
+    ) -> Result<(BoundRegistration, Value), PublishError> {
+        let inputs = self
+            .match_durable_configuration(connection, expected, ConfigurationFetch::FetchInputs)
+            .await?
+            .ok_or(PublishError::MissingConfiguration)?;
+        Ok((BoundRegistration(self), inputs))
+    }
+
+    async fn match_durable_configuration(
+        &self,
+        connection: &mut PgConnection,
+        expected: &ProjectionConfiguration,
+        fetch: ConfigurationFetch,
+    ) -> Result<Option<Value>, PublishError> {
+        if u64::try_from(self.schema_version) != Ok(expected.schema_version.get())
+            || self.configuration_revision != expected.revision
+        {
+            return Err(PublishError::IncompatibleConfiguration);
+        }
+        let (inputs, matches): (Option<Value>, bool) = sqlx::query_as(
+            "SELECT CASE WHEN $3 AND inputs = $2::jsonb THEN inputs END,
+                    inputs = $2::jsonb
+             FROM public.projection_configuration WHERE revision = $1",
+        )
+        .bind(&self.configuration_revision)
+        .bind(&expected.inputs)
+        .bind(matches!(fetch, ConfigurationFetch::FetchInputs))
+        .fetch_optional(connection)
+        .await?
+        .ok_or(PublishError::MissingConfiguration)?;
+        if !matches {
+            return Err(PublishError::IncompatibleConfiguration);
+        }
+        Ok(inputs)
     }
 }
 
@@ -650,6 +690,19 @@ struct SavedCheckpoint {
     payload: Value,
 }
 
+impl SavedCheckpoint {
+    fn into_published(self) -> Result<PublishedRow, PublishError> {
+        Ok(PublishedRow {
+            version: write_version(self.version)?,
+            state: Candidate {
+                generation: self.generation,
+                checkpoint: self.position,
+                payload: self.payload,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 async fn load_checkpoint(
     pool: &PgPool,
@@ -657,9 +710,10 @@ async fn load_checkpoint(
     token: RegistrationToken,
 ) -> Result<Option<SavedCheckpoint>, PublishError> {
     let mut transaction = pool.begin().await?;
-    let binding = lock_registration(&mut transaction, projection_id).await?;
-    let table = binding.qualified_table(token)?;
-    let row = read_row(&mut transaction, projection_id, &table, &binding).await?;
+    let active = lock_registration(&mut transaction, projection_id)
+        .await?
+        .authorize(token)?;
+    let row = read_row(&mut transaction, projection_id, &active).await?;
     transaction.commit().await?;
     Ok(row)
 }
@@ -680,13 +734,14 @@ async fn advance_checkpoint(
     configuration: &ProjectionConfiguration,
 ) -> Result<i64, PublishError> {
     let mut transaction = pool.begin().await?;
-    let binding = lock_registration(&mut transaction, projection_id).await?;
-    let table = binding.qualified_table(token)?;
-    binding
-        .check_configuration(&mut transaction, configuration, ConfigurationRead::Verify)
+    let binding = lock_registration(&mut transaction, projection_id)
+        .await?
+        .authorize(token)?
+        .bind_configuration(&mut transaction, configuration)
         .await?;
+    let active = binding.active();
     let observed = write_version(observed_version)?;
-    let row = read_checkpoint(&mut transaction, projection_id, &table, &binding)
+    let row = read_checkpoint(&mut transaction, projection_id, active)
         .await?
         .filter(|row| row.version == observed)
         .ok_or(PublishError::Conflict)?;
@@ -706,8 +761,9 @@ async fn advance_checkpoint(
         .ok_or(PublishError::VersionExhausted)?;
 
     let statement = format!(
-        "UPDATE {table} SET write_version = $3, checkpoint_position = $4, payload = $5
+        "UPDATE {} SET write_version = $3, checkpoint_position = $4, payload = $5
          WHERE projection_id = $1 AND write_version = $2",
+        active.table,
     );
     let written = sqlx::query(AssertSqlSafe(statement))
         .bind(projection_id.to_string())
@@ -723,15 +779,7 @@ async fn advance_checkpoint(
         1 => (),
         count => return Err(PublishError::UnexpectedRowCount(count)),
     }
-    verify_stored_checkpoint(
-        &mut transaction,
-        projection_id,
-        &table,
-        &binding,
-        version,
-        candidate,
-    )
-    .await?;
+    verify_stored_checkpoint(&mut transaction, projection_id, active, version, candidate).await?;
     #[cfg(test)]
     if PAUSE_CHECKPOINT_COMMIT
         .try_with(|signal| signal.notify_one())
@@ -749,12 +797,11 @@ async fn advance_checkpoint(
 async fn verify_stored_checkpoint(
     transaction: &mut PgConnection,
     projection_id: ProjectionId,
-    table: &str,
-    binding: &Registration,
+    active: &ActiveRegistration,
     version: i64,
     candidate: &CheckpointCandidate,
 ) -> Result<(), PublishError> {
-    let stored = read_row(transaction, projection_id, table, binding)
+    let stored = read_row(transaction, projection_id, active)
         .await?
         .ok_or(PublishError::IncompatibleRow)?;
     if stored.version != version
@@ -779,7 +826,7 @@ fn classify_publication_commit(error: sqlx::Error) -> PublishError {
 async fn lock_registration(
     connection: &mut PgConnection,
     projection_id: ProjectionId,
-) -> Result<Registration, PublishError> {
+) -> Result<RegistrationRow, PublishError> {
     sqlx::query_as(
         "SELECT token, retired, table_schema, table_name, schema_version, configuration_revision
          FROM public.projection_registry WHERE projection_id = $1 FOR SHARE",
@@ -800,9 +847,12 @@ struct StoredCheckpoint {
 }
 
 impl StoredCheckpoint {
-    fn validate(self, binding: &Registration) -> Result<PublishedCheckpoint, PublishError> {
-        if self.schema_version != binding.schema_version
-            || self.configuration_revision != binding.configuration_revision
+    fn into_published(
+        self,
+        active: &ActiveRegistration,
+    ) -> Result<PublishedCheckpoint, PublishError> {
+        if self.schema_version != active.schema_version
+            || self.configuration_revision != active.configuration_revision
         {
             return Err(PublishError::IncompatibleRow);
         }
@@ -849,37 +899,35 @@ async fn read_checkpoint_row(
 async fn read_checkpoint(
     connection: &mut PgConnection,
     projection_id: ProjectionId,
-    table: &str,
-    binding: &Registration,
+    active: &ActiveRegistration,
 ) -> Result<Option<PublishedCheckpoint>, PublishError> {
     read_checkpoint_row(
         connection,
         projection_id,
-        table,
+        &active.table,
         CheckpointColumns::Metadata,
     )
     .await?
-    .map(|row| StoredCheckpoint::from_row(&row)?.validate(binding))
+    .map(|row| StoredCheckpoint::from_row(&row)?.into_published(active))
     .transpose()
 }
 
 async fn read_row(
     connection: &mut PgConnection,
     projection_id: ProjectionId,
-    table: &str,
-    binding: &Registration,
+    active: &ActiveRegistration,
 ) -> Result<Option<SavedCheckpoint>, PublishError> {
     read_checkpoint_row(
         connection,
         projection_id,
-        table,
+        &active.table,
         CheckpointColumns::WithPayload,
     )
     .await?
     .map(|row| {
         let stored = StoredCheckpoint::from_row(&row)?;
         let version = stored.write_version;
-        let metadata = stored.validate(binding)?;
+        let metadata = stored.into_published(active)?;
         Ok(SavedCheckpoint {
             version,
             generation: metadata.generation,
@@ -1196,12 +1244,9 @@ mod tests {
             projection_id: projection_id(),
             configuration: expected,
         };
-        let token = RegistrationToken(TOKEN.parse().unwrap());
-        let (inputs, _) = store
-            .load_verified(token, super::ConfigurationRead::Recover)
-            .await
-            .unwrap();
-        assert_eq!(inputs, Some(json!({"multiplier": 2})));
+        let token = registration_token();
+        let (inputs, _) = store.load_with_inputs(token).await.unwrap();
+        assert_eq!(inputs, json!({"multiplier": 2}));
         let different = super::CheckpointStore {
             configuration: super::ProjectionConfiguration {
                 inputs: json!({"multiplier": 3.0}),
@@ -1210,9 +1255,7 @@ mod tests {
             ..store
         };
         assert!(matches!(
-            different
-                .load_verified(token, super::ConfigurationRead::Verify)
-                .await,
+            event_sorcery::projection_processor::CatchUpStorage::load(&different, token).await,
             Err(PublishError::IncompatibleConfiguration)
         ));
     }
@@ -1236,17 +1279,18 @@ mod tests {
                 ..configuration()
             },
         };
-        let token = RegistrationToken(TOKEN.parse().unwrap());
-        for mode in [
-            super::ConfigurationRead::Verify,
-            super::ConfigurationRead::Recover,
-        ] {
-            let result = store.load_verified(token, mode).await;
-            assert!(
-                matches!(result, Err(PublishError::IncompatibleConfiguration)),
-                "{result:?}"
-            );
-        }
+        let token = registration_token();
+        let verify_result =
+            event_sorcery::projection_processor::CatchUpStorage::load(&store, token).await;
+        assert!(
+            matches!(verify_result, Err(PublishError::IncompatibleConfiguration)),
+            "{verify_result:?}"
+        );
+        let recover_result = store.load_with_inputs(token).await;
+        assert!(
+            matches!(recover_result, Err(PublishError::IncompatibleConfiguration)),
+            "{recover_result:?}"
+        );
     }
 
     #[sqlx::test(migrations = false)]
