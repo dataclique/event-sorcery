@@ -29,17 +29,6 @@ Rust typed API and the C ABI lower through it. Deterministic CBOR is the ABI
 interchange encoding, not a replacement for the existing persistence format. The
 shared conformance corpus is defined by `SPEC.md`.
 
-The migration is compulsory. The replacement is the 0.4.0 monorepo stack. The
-cutover gate is the complete Rust, ABI, Haskell, Nix, conformance, and benchmark
-suite against the real engine. After the replacement stack exists remotely as
-draft pull requests and the gate is green, the separate `event-sorcery-hs`
-GitHub repository is deleted. Before deletion, its Git refs, issues, pull
-requests, releases, repository settings, and protection configuration are
-exported, and the restoration runbook is verified against a disposable
-repository. The export and local clone are retained until rollback is closed by
-an explicit owner decision; a local clone alone is not a remote-repository
-backup.
-
 ## Consequences
 
 - Engine fixes and optimizations land once and reach every binding.

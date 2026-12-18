@@ -95,9 +95,7 @@ path) is renamed `StandaloneJob` (`perform`). The embedded machine is
 
 4. **One command, one dispatch.** `Effect::Dispatch` carries exactly one job.
    Multi-leg flows are chains: the delivery of one leg's outcome is a command,
-   and its handler may dispatch the next leg. This is the st0x.liquidity audit's
-   finding restated as a rule -- the sequencing is domain logic, each hop
-   durable.
+   and its handler may dispatch the next leg. The entity controls the sequence.
 
 5. **Fire-and-forget from handlers is gone, not grandfathered.** A notification
    email is a job with `Output = ()` -- the entity's state honestly
@@ -130,18 +128,12 @@ path) is renamed `StandaloneJob` (`perform`). The embedded machine is
 ### Allow N job dispatches per command
 
 - Pros: one command could fan out several effects.
-- Cons: multiplies the guard/correlation surface; the audit found zero handler
-  sites that need it (multi-leg flows are sequential chains).
+- Cons: each dispatch needs its own identity and settlement guard.
 - Rejected because: chains-of-single-dispatches express the real cases and keep
   "what did this command durably start" answerable with one job id.
 
 ## Consequences
 
-- **Every consumer handler breaks** -- by design. Both examples must be
-  rewritten: `Order::Placed` becomes the fold of a dispatched-confirmation
-  intent that settles through delivery; the support ticket's `NotifyClosed`
-  becomes an `Output = ()` job or moves to a standalone enqueue outside the
-  handler.
 - The ADR-0008 machinery is reshaped, not discarded: the embedded machine,
   submit/reconcile, `OriginPort` delivery all stay; the command-plus-queue
   transition form is replaced by `dispatch` (guarded construction) and a sealed
@@ -153,10 +145,3 @@ path) is renamed `StandaloneJob` (`perform`). The embedded machine is
 - Entities whose commands never touch the outside world return `Effect::Events`
   everywhere and pay one enum wrap per handler -- the full cost of the guarantee
   for everyone else.
-- SPEC.md's write path, docs/cqrs.md, docs/domain.md, and the ADR-0008 sections
-  describing handler-side `JobQueue` pushes must be updated with the new
-  contract.
-- Blast radius if wrong: the change is contract-shape, not storage-shape --
-  event schemas gain the job payload inside `Requested` but the events table,
-  job stream, and delivery semantics are unchanged, so a reversal is another
-  signature migration, not a data migration.

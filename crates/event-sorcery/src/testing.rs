@@ -294,8 +294,8 @@ impl<R: Reactor> ReactorHarness<R> {
     /// entity type via turbofish:
     ///
     /// ```ignore
-    /// harness.receive::<TokenizedEquityMint>(id, event).await?;
-    /// harness.receive::<EquityRedemption>(id, event).await?;
+    /// harness.receive::<Order>(id, event).await?;
+    /// harness.receive::<Invoice>(id, event).await?;
     /// ```
     ///
     /// Requires [`register_entities!`](crate::register_entities) to be called for the
@@ -327,7 +327,7 @@ impl<R: Reactor> ReactorHarness<R> {
 /// # Example
 ///
 /// ```ignore
-/// let spy = SpyReactor::<UsdcRebalance>::new();
+/// let spy = SpyReactor::<Shipment>::new();
 /// let store = TestStore::with_reactor(spy.clone());
 ///
 /// store.send(&id, SomeCommand).await.unwrap();

@@ -24,29 +24,6 @@ Handlers must become pure `(state, command) -> Vec<Event>`. All side effects
 move to durable, retryable apalis-backed jobs whose enqueue commits in the same
 SQLite transaction as the events that trigger them.
 
-The shape of the job machinery is not a new design; it already exists, battle-
-tested, in the `st0x.liquidity` consumer at `src/conductor/job.rs`:
-
-- `trait Job<Ctx>` with `perform(&self, ctx: &Ctx)`, `WORKER_NAME`, `label()`,
-  `Output`, `Error`. (This ADR reshapes `Ctx` into an associated `Input` type on
-  the trait — see "`Job` trait" below.)
-- `JobQueue<Task>` newtype around
-  `apalis_sqlite::SqliteStorage<Task, JsonCodec,
-  SqliteFetcher>` with `push`,
-  `push_with_delay`, `cancel_all_pending`.
-- `build_supervised_worker!` macro that wires a `WorkerBuilder` with retry
-  policy + `ExponentialBackoff` + circuit breaker (`FAIL_STOP_RECOVERY_TIMEOUT`)
-  - terminal-failure notifier.
-- `work::<Ctx, J>` apalis handler (test-support and production variants).
-- `FailureInjector` keyed by a `JobKind` enum for end-to-end fault testing.
-- `Label` newtype for structured logging.
-- Tuned poll-interval config to meet a sub-second pickup SLO.
-
-This ADR lifts that machinery into `event-sorcery`, generalizes the
-consumer-specific bits (the `JobKind` enum's variants, anything liquidity-
-specific), wires job dispatch into the framework so events and job enqueue
-commit atomically, and removes `Services`.
-
 ## Decision
 
 ### `EventSourced` shape (after)
@@ -69,8 +46,7 @@ pub trait EventSourced: /* existing bounds */ {
     fn originate(event: &Self::Event) -> Option<Self>;
     fn evolve(entity: &Self, event: &Self::Event) -> Result<Option<Self>, Self::Error>;
 
-    /// Handlers receive a [`JobQueue`] and enqueue jobs through it directly,
-    /// mirroring the reference module's `JobQueue::push` ergonomics. Pushes
+    /// Handlers enqueue jobs through `JobQueue::push`. Pushes
     /// are buffered on the queue handle and flushed by the framework in the
     /// same SQL transaction that commits the returned events — so jobs are
     /// enqueued iff their triggering events commit, regardless of crash
@@ -95,12 +71,11 @@ Handlers are sync. `Services` is gone. Reads the handler used to do via services
 (clock, config, idempotency keys) move into the `Command` itself — the caller
 supplies them at dispatch time.
 
-### `Job` trait — lifted from `conductor::job::Job` into event-sorcery
+### `Job` trait
 
-The reference trait carries its context as a generic parameter (`Job<Ctx>`).
-This ADR instead makes the context an associated `Input` type on the trait, so a
-`Job` impl is fully self-describing and `EventSourced` does not need to forward
-a separate context type.
+The associated `Input` type identifies the dependencies of each job, so a `Job`
+impl is fully self-describing and `EventSourced` does not need to forward a
+separate context type.
 
 ```rust
 pub trait Job: Serialize + DeserializeOwned + Send + 'static {
@@ -130,9 +105,7 @@ pub trait Job: Serialize + DeserializeOwned + Send + 'static {
 apalis workers require the returned future to be `Send`, which a bare `async fn`
 in a trait does not guarantee.
 
-`JOB_KIND` (which references a liquidity-specific `JobKind` enum used by
-`FailureInjector`) collapses into the generic `KIND: &'static str` so the
-failure-injection registry can key on it without naming consumer variants.
+A stable `KIND` identifies the job without an application-specific enum.
 
 ### `JobList` / `HasJob` -- one aggregate, many job types
 
@@ -170,9 +143,8 @@ list -- checked at compile time. A `Nil` list admits no pushes.
 
 - `Label`, `JobError`, `QueuePushError`, `ExponentialBackoff`, `RETRY_BACKOFF`,
   `FAIL_STOP_RECOVERY_TIMEOUT`, `build_poll_config`.
-- Two related types share the `JobQueue` name in the reference; this ADR splits
-  them. `JobQueue<J>` is what the handler sees; `JobBackend<J>` is what the
-  worker macro consumes.
+- Handlers buffer work in `JobQueue<J>`. The worker macro consumes
+  `JobBackend<J>`.
 
 ```rust
 /// Handler-facing job handle. `push` / `push_with_delay` are sync and
@@ -212,8 +184,7 @@ impl<Jobs: JobList> JobQueue<Jobs> {
 
 /// Apalis-backed storage for a single job type. Built once at startup;
 /// owned by the worker side. `Store::send` borrows the pool/storage from
-/// this when flushing a `JobQueue` at commit time. Mirrors the reference
-/// module's `JobQueue<Task>` surface minus the handler-facing `push`.
+/// this when flushing a `JobQueue` at commit time.
 pub struct JobBackend<J: Job> {
     storage: apalis_sqlite::SqliteStorage<
         J,
@@ -226,7 +197,7 @@ impl<J: Job> JobBackend<J> {
     pub fn new(pool: &SqlitePool) -> Self { /* SqliteStorage::new_with_config */ }
     pub fn into_storage(self) -> /* SqliteStorage<...> */ { self.storage }
     pub fn pool(&self) -> &SqlitePool { self.storage.pool() }
-    pub async fn cancel_all_pending(&self) { /* same query as reference */ }
+    pub async fn cancel_all_pending(&self) { /* cancel pending jobs of this kind */ }
 }
 ```
 
@@ -258,11 +229,8 @@ event store uses. The framework's write path becomes:
    the same transaction.
 6. Commit. On rollback, neither events nor jobs are visible.
 
-This is why the handler-facing `JobQueue::push` is sync and buffered rather than
-the reference module's async direct push: a direct `INSERT INTO Jobs` inside the
-handler races with the event commit and reopens the crash-safety hole this ADR
-exists to close. Buffering keeps the handler I/O-free and lets the framework own
-atomicity.
+Buffering keeps handlers free of I/O. A separate insert from the handler could
+publish a job even if its command rolls back.
 
 The crash-safety guarantee requires the buffer to flush inside the same
 transaction that writes the events. The implementation threads this through a
@@ -313,20 +281,10 @@ re-exports the minimal subset consumers need.
 - Crash safety. Job enqueue and event persistence commit in the same SQLite
   transaction, so a crash can never leave a side effect without the event that
   records it (or vice versa).
-- One opinionated queue/worker stack across consumers; the liquidity bot's
-  `conductor::job` module collapses to consumer-specific `Job` impls + the
-  `Input` struct.
 - Sync, pure handlers.
 
-**Negative / migration cost**
+**Tradeoffs**
 
-- Breaking change across every `impl EventSourced` (workspace + downstream):
-  - drop `type Services`, add `type Jobs` (`Nil` if no jobs),
-  - remove `async fn` / `&services`; accept `&mut JobQueue<Self::Jobs>`,
-  - move external calls into `Job` variants and declare each job's `Input`,
-  - return `Vec<Self::Event>` (jobs are pushed through the queue handle).
-- `send_command`, `TestHarness::with(services)`, `wire::sqlite_snapshot_cqrs`
-  lose their services parameter and gain (where relevant) job-queue plumbing.
 - Runtime context moves from handler-time reads to command construction: every
   call site that leaned on `Services` to fetch the clock, config values, or
   idempotency keys on demand now gathers them and puts them on the `Command`
@@ -361,9 +319,8 @@ re-exports the minimal subset consumers need.
   couples them and bloats a single worker's `Input`. A type-level `JobList` lets
   each command invoke whichever job(s) it needs -- per-job workers -- without
   losing the compile-time membership guarantee (`HasJob<J>`).
-- **Marker `Job` trait, no `perform`, consumer brings the queue.** Rejected:
-  this was the previous version of this ADR and it ignored the reference module
-  entirely. The library ships the queue _and_ the worker contract.
+- **Marker `Job` trait, no `perform`, consumer brings the queue.** Rejected: a
+  marker alone cannot specify how workers execute committed jobs.
 - **Enqueue from a reactor instead of inside the event-write transaction.**
   Rejected: reintroduces the crash-safety window this whole change exists to
   close.
@@ -372,7 +329,6 @@ re-exports the minimal subset consumers need.
 
 ## Out of scope
 
-- `Input` construction (consumer concern; same as today in `conductor::job`
-  tests).
+- Construction of the worker input belongs to the application.
 - Schema migrations for the `Jobs` table beyond what apalis ships.
 - Multi-queue prioritization across aggregates.

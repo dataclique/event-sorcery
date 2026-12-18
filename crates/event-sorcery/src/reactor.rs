@@ -40,7 +40,7 @@ pub struct ReactorContext {
 /// run the matched handler.
 ///
 /// ```ignore
-/// deps!(RebalancingTrigger, [Position, TokenizedEquityMint]);
+/// deps!(RebalancingTrigger, [Position, Order]);
 ///
 /// #[async_trait]
 /// impl Reactor for RebalancingTrigger {
@@ -55,7 +55,7 @@ pub struct ReactorContext {
 ///                 self.on_position(symbol, event).await
 ///             })
 ///             .on(|id, event| async move {
-///                 self.on_mint(id, event).await
+///                 self.on_order(id, event).await
 ///             })
 ///             .exhaustive()
 ///             .await;

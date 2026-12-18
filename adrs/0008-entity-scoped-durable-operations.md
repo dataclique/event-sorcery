@@ -14,40 +14,10 @@ transactionally, workers execute at-least-once, and the job's own lifecycle
 exactly-once as events. What the framework does **not** model is the lifecycle
 of the _business operation on the entity_ that the job exists to perform.
 
-An audit of `st0x.liquidity` (the library's origin consumer) shows what that
-omission costs. Every fallible external operation — broker order, on-chain tx,
-CCTP bridge leg, transfer, wrap/unwrap, vault deposit — is hand-modeled as:
-
-- a Pending/Submitting -> Submitted/InFlight -> Confirmed/Failed event triad on
-  the entity, repeated per operation (`OffchainOrder`: ~75% of its events and
-  code are this plumbing; `EquityRedemption`: ~80-90%; `UsdcRebalance`: 21 of 21
-  event variants, one triad per bridge leg);
-- outcome-feedback commands (`MarkAccepted`, `MarkPlacementFailed`,
-  `ConfirmWithdrawal`, `FailBridging`, ...) that exist only to carry a job
-  result back into the entity;
-- a reload-and-state-guard idempotency check before every external call, so an
-  at-least-once retry that already settled does not act twice;
-- intent-before-call persistence (idempotency key, `from_block` chain head) so a
-  crash between the call and the outcome commit is recoverable;
-- a per-state resume dispatcher per entity (`resume_mint`,
-  `continue_alpaca_to_base_from_*`, startup recovery) that re-drives whatever
-  state the entity crashed in.
-
-The skeleton is byte-for-byte identical across entities; only the external call
-and the payload types differ. `st0x.liquidity`'s ADR-0014 is a case study of how
-error-prone hand-rolling it is (stuck-pending races between `MarkAccepted` and
-`MarkFailed`).
-
-On the library side the weld is missing entirely: `Job::Output` is discarded by
-the ack path (`AckService` maps `Done(_)` to `Succeeded` and drops the value),
-so a consumer who needs the result must inject a `Store` handle into
-`Job::Input` and send follow-up commands by hand inside `perform`. `perform`
-also does not receive the job id, so the documented guidance to key
-external-boundary idempotency on it cannot be followed through the API.
-
-Two more consumers (moneymentum and an upcoming dataclique service) are about to
-need this pattern. Without a library primitive, each will re-duplicate the
-plumbing.
+A worker can finish an external operation and crash before recording its result.
+The entity must distinguish an operation that has never started from one whose
+outcome is unknown. Retrying the latter requires reconciliation, not another
+unconditional submission.
 
 ## Decision
 
@@ -147,12 +117,11 @@ stays consumer code — that ordering _is_ the domain. Each leg becomes one
 
 ### Full saga / process-manager framework
 
-- Pros: would also absorb multi-leg sequencing (`UsdcRebalance`'s 7 legs as a
-  declarative workflow); one abstraction for everything.
+- Pros: one abstraction for sequencing multiple operations.
 - Cons: large blast radius on a young jobs subsystem; hides the domain sequence
-  inside framework config; the audit shows legs need bespoke policies
-  (fail-closed vs fail-open, block-capture, timeout semantics) that a generic
-  saga DSL would either forbid or reinvent as escape hatches.
+  inside framework config; individual steps need bespoke policies (fail-closed
+  vs fail-open, block-capture, timeout semantics) that a generic saga DSL would
+  either forbid or reinvent as escape hatches.
 - Rejected because: the expensive, identical part is the per-leg skeleton, not
   the sequencing. Absorb the skeleton first; a saga layer can compose
   `Operation`s later if a real need emerges.
@@ -162,8 +131,7 @@ stays consumer code — that ordering _is_ the domain. Each leg becomes one
 - Pros: minimal API delta (`Origin` + command mapping); fixes the discarded
   `Job::Output` and the hand-written weld.
 - Cons: consumers keep hand-writing the event triads, state guards, and resume
-  logic — which the audit shows is 75-95% of the boilerplate and the part
-  ADR-0014-class bugs live in.
+  logic for every operation.
 - Rejected because: it fixes the smaller half of the problem and leaves the
   error-prone half untouched.
 
@@ -184,23 +152,14 @@ stays consumer code — that ordering _is_ the domain. Each leg becomes one
 
 - Pros: smallest API change; consumers who care can branch on the attempt number
   themselves.
-- Cons: nothing forces the check-before-resubmit discipline; a consumer who
-  forgets the branch double-places a trade on the first lease expiry.
-  `st0x.liquidity` ADR-0014 documents precisely this class of incident with
-  hand-rolled guards.
-- Rejected because: for money movement, first-try-vs-follow-up is a safety
-  invariant, not a hint — it belongs in the method routing where the type system
-  enforces it, not in a field the consumer may ignore.
+- Rejected because a missed check can repeat an external effect after lease
+  expiry. Separate methods make the routing explicit.
 
 ### Status quo: keep the pattern in consumer code
 
 - Pros: zero library work; maximum consumer freedom.
-- Cons: three consumers (st0x.liquidity, moneymentum, the upcoming service) each
-  hand-roll the same crash-window-sensitive machinery; the library's stated
-  purpose (remove cqrs-es sharp edges that caused production bugs) argues the
-  opposite.
-- Rejected because: the pattern has already produced production incidents in the
-  origin consumer, and duplication is about to triple.
+- Rejected because each application would have to implement recovery across the
+  same crash window.
 
 ## Consequences
 
@@ -216,10 +175,9 @@ stays consumer code — that ordering _is_ the domain. Each leg becomes one
   path; a persistently failing origin entity will hold its job in retry. That is
   the correct failure mode (fail-stop, visible), consistent with ADR-0007's
   fail-stop direction.
-- The state guard subsumes the entity-driven part of ADR-0007 item 3 (dedup);
-  items 3-6 (dedup keys for standalone enqueue, terminal-failure hook, cancel,
-  prune) remain planned and compose with this design — terminal-failure hooks in
-  particular become "deliver `Failed` to the origin".
+- The entity guard prevents overlapping dispatches. Standalone deduplication,
+  terminal failure hooks, cancellation and pruning are separate policies
+  described in [ADR 0007](0007-reactor-side-job-enqueue.md).
 - SPEC.md must gain a durable-operations section (and its stale
   `EventSourced::Services` write-path text must be replaced by the
   jobs/operations model) before implementation, per the repo's spec-first rule.

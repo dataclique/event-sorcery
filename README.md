@@ -49,8 +49,7 @@ Data Clique Software Design FZCO maintains the open-source
 repository. It includes the Haskell binding in 0.4.0 and the planned TypeScript
 binding in 0.5.0.
 
-The project began as a fork of the ST0x implementation. External users are
-welcome, but the API surface is still in flux.
+The public API is still evolving.
 
 ## Event retention
 
