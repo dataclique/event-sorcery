@@ -4,6 +4,7 @@ mod backend;
 mod commit_outcome;
 mod committed_feed;
 mod event_repository;
+pub mod projection_checkpoint;
 mod projection_recovery;
 mod recovery;
 mod view_repository;
