@@ -1978,3 +1978,16 @@ async fn missing_envelope_is_not_skipped_for_an_undeclared_type() {
         } if failed_position == position && cursor == position
     ));
 }
+
+#[test]
+fn projection_id_round_trips_canonical_ulid_and_rejects_invalid_text() {
+    let raw = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let parsed: ProjectionId = raw.parse().unwrap();
+    assert_eq!(parsed.to_string(), raw);
+
+    let minted = ProjectionId::new();
+    assert_eq!(minted.to_string().parse::<ProjectionId>().unwrap(), minted);
+
+    assert!("not-a-ulid".parse::<ProjectionId>().is_err());
+    assert!("".parse::<ProjectionId>().is_err());
+}

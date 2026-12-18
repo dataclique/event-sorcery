@@ -167,6 +167,7 @@ pub use persistence::{
     guard_snapshot, reconcile_schema, register_schema,
 };
 pub use projection::{Column, MaterializedView, MaterializedViewError};
+pub use projection_processor::ProjectionId;
 pub use projection_recovery::recover_materialized_view;
 pub use reactor::{
     RETRY_BASE_DELAY_MS, RETRY_MAX_ATTEMPTS, RETRY_MAX_DELAY_MS, Reactor, ReactorContext,

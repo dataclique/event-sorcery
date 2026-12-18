@@ -53,6 +53,47 @@ pub enum ReplayError<ReaderError, FoldError> {
     },
 }
 
+/// Opaque identity of a registered projection instance.
+///
+/// Stored as canonical ULID text at the persistence boundary.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct ProjectionId(Ulid);
+
+impl ProjectionId {
+    /// Mints a fresh projection identity.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Ulid::new())
+    }
+}
+
+impl std::fmt::Display for ProjectionId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(ulid) = self;
+        std::fmt::Display::fmt(ulid, formatter)
+    }
+}
+
+impl std::str::FromStr for ProjectionId {
+    type Err = ulid::DecodeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.parse().map(Self)
+    }
+}
+
 /// Non-reusable token identifying one active registration revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegistrationToken(
