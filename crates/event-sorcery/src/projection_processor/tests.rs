@@ -1985,9 +1985,15 @@ fn projection_id_round_trips_canonical_ulid_and_rejects_invalid_text() {
     let parsed: ProjectionId = raw.parse().unwrap();
     assert_eq!(parsed.to_string(), raw);
 
-    let minted = ProjectionId::new();
+    let minted = ProjectionId::generate();
     assert_eq!(minted.to_string().parse::<ProjectionId>().unwrap(), minted);
 
-    assert!("not-a-ulid".parse::<ProjectionId>().is_err());
-    assert!("".parse::<ProjectionId>().is_err());
+    assert_eq!(
+        "not-a-ulid".parse::<ProjectionId>().unwrap_err(),
+        ulid::DecodeError::InvalidLength
+    );
+    assert_eq!(
+        "".parse::<ProjectionId>().unwrap_err(),
+        ulid::DecodeError::InvalidLength
+    );
 }

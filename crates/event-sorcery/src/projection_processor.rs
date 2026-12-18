@@ -57,24 +57,14 @@ pub enum ReplayError<ReaderError, FoldError> {
 ///
 /// Stored as canonical ULID text at the persistence boundary.
 #[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    serde::Serialize,
-    serde::Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct ProjectionId(Ulid);
 
 impl ProjectionId {
     /// Mints a fresh projection identity.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn generate() -> Self {
         Self(Ulid::new())
     }
 }
@@ -210,20 +200,28 @@ pub trait CatchUpStorage: Sync {
 /// Failure of an adapter's bounded catch-up or rebuild operation.
 #[derive(Debug, Error)]
 pub enum CatchUpError<ReaderError, StorageError, FoldError> {
+    /// Loading registration metadata, durable inputs, or saved state failed.
     #[error("cannot load projection state")]
     Load(#[source] StorageError),
+    /// Reading the committed feed head failed.
     #[error("cannot capture committed head")]
     Head(#[from] CommittedReadError<ReaderError>),
+    /// The saved checkpoint does not match the captured feed generation or boundary.
     #[error("published checkpoint is incompatible with the captured feed")]
     IncompatibleCheckpoint,
+    /// The saved payload JSON could not be decoded into `Model::Payload`.
     #[error("cannot decode projection payload")]
     DecodePayload(#[source] serde_json::Error),
+    /// The candidate payload could not be serialized to or reloaded from JSON.
     #[error("cannot serialize or reload candidate projection payload")]
     EncodePayload(#[source] serde_json::Error),
+    /// Serializing and reloading the candidate payload produced an unequal value.
     #[error("projection payload changed after a JSON round trip")]
     LossyPayload,
+    /// Reading, decoding, or folding a committed page failed.
     #[error("projection page replay failed")]
     Replay(#[from] ReplayError<ReaderError, FoldError>),
+    /// Publishing the candidate checkpoint and payload failed.
     #[error("cannot publish projection state")]
     Publish(#[source] StorageError),
 }
@@ -261,6 +259,7 @@ where
         through,
     } = ReplayBoundary::new(head, row.as_ref().map(PublishedCheckpoint::from))
         .ok_or(CatchUpError::IncompatibleCheckpoint)?;
+
     let mut checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
     let mut payload = row
         .as_ref()
@@ -288,13 +287,16 @@ where
             checkpoint,
             payload: encode_reloadable_payload(&payload)?,
         };
+
         let fence = row
             .as_ref()
             .map_or(RowFence::Absent, |row| RowFence::At(row.version));
+
         let version = storage
             .publish(token, fence, state.clone())
             .await
             .map_err(CatchUpError::Publish)?;
+
         let published = PublishedRow { version, state };
         if checkpoint == through {
             return Ok(published);
@@ -346,11 +348,13 @@ where
         .load_checkpoint(token)
         .await
         .map_err(CatchUpError::Load)?;
+
     let head = reader.committed_head().await?;
     let ReplayBoundary {
         generation,
         through,
     } = ReplayBoundary::new(head, original).ok_or(CatchUpError::IncompatibleCheckpoint)?;
+
     let fence = original.map_or(RowFence::Absent, |row| RowFence::At(row.version));
 
     let mut payload = Model::Payload::default();
@@ -360,6 +364,7 @@ where
             let page = replay_page(reader, model, decoder, checkpoint, through, limit, payload)
                 .await?
                 .ok_or(CatchUpError::IncompatibleCheckpoint)?;
+
             checkpoint = Some(page.checkpoint);
             payload = page.payload;
         }
@@ -370,10 +375,12 @@ where
         checkpoint: through,
         payload: encode_reloadable_payload(&payload)?,
     };
+
     let version = storage
         .publish(token, fence, state.clone())
         .await
         .map_err(CatchUpError::Publish)?;
+
     Ok(PublishedRow { version, state })
 }
 
@@ -406,6 +413,7 @@ impl ReplayBoundary {
             Empty { .. } => None,
             At(position) => Some(position),
         };
+
         if let Some(row) = row {
             if row.generation != generation {
                 return None;
