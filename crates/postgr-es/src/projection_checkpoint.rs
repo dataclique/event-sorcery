@@ -360,7 +360,7 @@ pub enum PublishError {
     ConfigurationInputs(#[source] serde_json::Error),
     /// The registered definition's dependency decoder could not be constructed.
     #[error("cannot construct the registered projection decoder")]
-    ConfigurationDecoder(#[source] event_sorcery::DependencyDecoderConfigError),
+    ConfigurationDecoder(#[from] event_sorcery::DependencyDecoderConfigError),
     /// The candidate has a different generation from its cursor or the saved row.
     #[error("checkpoint belongs to a different feed generation")]
     ForeignCheckpoint,
@@ -393,7 +393,7 @@ pub enum PublishError {
     Storage(#[from] sqlx::Error),
     /// Commit acknowledgement was not confirmed; start over from a durable read.
     #[error("could not confirm projection checkpoint commit; reread durable state before retry")]
-    UnknownCommit(#[source] crate::UnknownCommitOutcome),
+    UnknownCommit(#[from] crate::UnknownCommitOutcome),
 }
 
 async fn publish_first(
@@ -1139,8 +1139,7 @@ mod tests {
     where
         Model::Dependencies: event_sorcery::projection_processor::DecodeDependencies,
     {
-        let decoder = event_sorcery::DependencyDecoder::new(vec![])
-            .map_err(PublishError::ConfigurationDecoder)?;
+        let decoder = event_sorcery::DependencyDecoder::new(vec![])?;
         Ok(super::RecoveredDefinition { model, decoder })
     }
 
@@ -1181,8 +1180,7 @@ mod tests {
                     prefix: legacy_prefix,
                 },
             ),
-        ])
-        .map_err(PublishError::ConfigurationDecoder)?;
+        ])?;
         Ok(super::RecoveredDefinition {
             model: WeightedNotes { multiplier },
             decoder,
