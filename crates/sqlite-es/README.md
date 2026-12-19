@@ -26,8 +26,9 @@ sqlite_es::MIGRATOR.run(&pool).await?;
 ```
 
 `MIGRATOR` embeds the [complete library schema](migrations/), including event
-history, snapshot checkpoints and the job queue projection. Create application
-view tables separately before building their stores. For isolated tests,
+history, snapshot checkpoints and the job queue projection; you can run it
+directly or via `SqliteBackend::bootstrap_persistence`. Create application view
+tables separately before building their stores. For isolated tests,
 `sqlite_es::testing::create_test_pool().await?` returns an in-memory pool with
 the library schema applied.
 
@@ -41,6 +42,35 @@ the library schema applied.
   `MyAggregate::Services` is `()`, use
   `sqlite_es::sqlite_cqrs::<MyAggregate>(pool, vec![], ())`.
 
-SQLite serializes writers. See
-[SQLite contention](../../docs/sqlx.md#sqlite-contention) before enabling
-retries on a reactor.
+## Database schema
+
+`MIGRATOR` creates the library tables (including `events`, `snapshots`, and
+`job_queue_projection`). The core event and snapshot tables are:
+
+```sql
+CREATE TABLE IF NOT EXISTS events (
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    sequence BIGINT NOT NULL,
+    event_type TEXT NOT NULL,
+    event_version TEXT NOT NULL,
+    payload JSON NOT NULL,
+    metadata JSON NOT NULL,
+    PRIMARY KEY (aggregate_type, aggregate_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    last_sequence BIGINT NOT NULL,
+    snapshot_version BIGINT NOT NULL DEFAULT 0,
+    payload JSON NOT NULL,
+    timestamp TEXT NOT NULL,
+    PRIMARY KEY (aggregate_type, aggregate_id)
+);
+```
+
+SQLite serializes writers at the database level, uses `?` parameter placeholders,
+and defaults to `SERIALIZABLE` isolation. See
+[SQLite busy-retry notes](../../docs/sqlx.md#sqlite_busy-vs-sqlite_busy_snapshot)
+before wrapping an `IdempotentReactor` in `sqlite_es::RetryOnBusy`.

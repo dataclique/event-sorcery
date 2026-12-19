@@ -81,3 +81,19 @@ storage and execution guarantees.
 
 See the [durable job contract](../SPEC.md#durable-jobs-and-apalis) for the
 separate claim and failure budgets, deferral and reconciliation.
+
+## Naming conventions
+
+- **Hide `cqrs-es` names in public APIs**: expose `EventSourced`, `Store`,
+  `MaterializedView`, `Projection`, and `Reactor` rather than `Aggregate`,
+  `Query`, `View`, or `CqrsFramework`.
+- **Keep `AGGREGATE_TYPE` permanent**: use PascalCase matching the domain type
+  (`"SupportTicket"`, `"Order"`). Never change it after events are persisted.
+- **Name event types `EventEnum::Variant`**: keep `DomainEvent::event_type()`
+  stable and bump `event_version()` when a variant's payload format changes.
+- **Suffix derived tables `_projection` or `_view`**: use snake_case matching
+  `Entity::MATERIALIZED_VIEW` (`"order_view"`, `"totals_projection"`).
+- **Store domain types in errors**: carry typed identifiers (`InvalidOrder(OrderId)`)
+  rather than formatted strings.
+- **Keep renames complete**: when renaming a concept or type, update variables,
+  parameters, helpers, and docs together so no stale vocabulary remains.

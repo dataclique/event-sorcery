@@ -176,9 +176,128 @@ committed events; its effects are not part of the originating commit.
 
 A retry can repeat a successful earlier effect. Use `sqlite_es::RetryOnBusy`
 only for an `IdempotentReactor`. The
-[SQLite contention notes](sqlx.md#sqlite-contention) explain which errors
-qualify. If a command and a job must commit together, use dispatch rather than
-enqueueing from a reactor.
+[SQLite busy-retry notes](sqlx.md#sqlite_busy-vs-sqlite_busy_snapshot) explain
+which errors qualify. If a command and a job must commit together, use dispatch
+rather than enqueueing from a reactor.
+
+## View tables and generated columns
+
+`MaterializedView` stores one row per entity ID with `view_id TEXT PRIMARY KEY`,
+a positive `BIGINT` `version` (the event sequence checkpoint), and `payload`
+(`JSON` text on SQLite, `JSONB` on PostgreSQL). Applications own their view
+table migrations.
+
+Because `Lifecycle<Entity>` uses serde's externally-tagged representation,
+stored payloads have the shape:
+
+- `Lifecycle::Uninitialized` -> `"Uninitialized"`
+- `Lifecycle::Live(data)` -> `{"Live": <data>}`
+- `Lifecycle::Failed { error, last_valid_state }` -> `{"Failed": {...}}`
+
+For **struct-typed** entities, fields sit at stable JSON paths inside `Live` and
+can be exposed as indexed generated columns for `MaterializedView::filter`:
+
+```sql
+-- SQLite
+CREATE TABLE IF NOT EXISTS support_ticket_view (
+    view_id TEXT PRIMARY KEY,
+    version BIGINT NOT NULL CHECK (version > 0),
+    payload JSON NOT NULL,
+    status TEXT GENERATED ALWAYS AS (
+        json_extract(payload, '$.Live.status')
+    ) STORED
+);
+CREATE INDEX IF NOT EXISTS support_ticket_view_status
+    ON support_ticket_view (status);
+```
+
+See the [PostgreSQL table layout](../crates/postgr-es/README.md#materialized-view-storage)
+for the `JSONB` equivalent (`payload #>> '{Live,status}'`).
+
+For **enum-typed** entities, the JSON path changes per active variant
+(`$.Live.Pending.symbol` vs `$.Live.Filled.symbol`), so generated columns are
+fragile. Load rows with `MaterializedView::load` or `load_all` and match in Rust
+instead.
+
+## Schema versioning and upcasters
+
+Bump `EventSourced::SCHEMA_VERSION` when an entity's state, event, or view
+schema changes. On startup, `StoreBuilder::build` checks the entity's current
+`COMPACTION_POLICY`. For `CompactionPolicy::Retain`, it clears stale snapshots
+only when every positive sequence through each snapshot's covered boundary is
+present; missing or sparse covered history returns
+`ReconcileError::UnprovenSnapshotHistory` without clearing snapshots or
+advancing the registry. For compactable policies (`CompactAfterSnapshot` and
+`RetainLast`), startup rejects a recorded schema version change with
+`ReconcileError::CompactedSnapshotClear` even if compaction has not yet deleted
+any events.
+
+First registration of a `Retain` entity runs the same snapshot-history check
+when snapshots already exist without a registered version.
+
+### Adding optional fields to events
+
+When adding a field with a valid default for historical events, annotate it with
+`#[serde(default)]` rather than writing an upcaster:
+
+```rust
+#[derive(Serialize, Deserialize)]
+enum TicketEvent {
+    Opened {
+        subject: String,
+        #[serde(default)]
+        priority: u8, // old events deserialize as 0
+    },
+}
+```
+
+Use `Option<T>` with `#[serde(default)]` when old events must remain distinct
+from an explicit zero or default value. Bump `SCHEMA_VERSION` after adding the
+field so materialized views rebuild with the new shape.
+
+### Event upcasters
+
+When an event structure changes incompatibly and a default would be misleading,
+use `cqrs_es::persist::EventUpcaster` (such as `SemanticVersionEventUpcaster`)
+to transform old payloads at load time and bump `DomainEvent::event_version()`
+for newly emitted events. `StoreBuilder` does not register `EventUpcaster`s
+directly: register them via `DependencyDecoder::new` with
+`ScopedUpcaster::for_entity` for deterministic multi-aggregate projections, or
+directly on `cqrs_es::persist::PersistedEventStore::with_upcasters`.
+
+## Testing
+
+Downstream crates must enable `features = ["test-support"]` on `event-sorcery`
+(typically in `[dev-dependencies]`) to import these helpers. Choose the lightest
+helper that exercises the boundary under test:
+
+- `event_sorcery::replay::<Entity>(events)` -- pure fold of `originate` and
+  `evolve` with no command handler or database.
+- `event_sorcery::TestHarness::<Entity>::new()` -- BDD-style `given` / `when`
+  command decision testing without storage or workers.
+- `event_sorcery::TestStore::<Entity>::new()` -- in-memory `Store::send` and
+  `Store::load` across multiple commands.
+- `event_sorcery::test_store::<Entity, _>(backend)` -- real SQLite or PostgreSQL
+  persistence without reactors or materialized views. Use `StoreBuilder` when
+  testing views or reactors.
+
+## Forbidden patterns
+
+- **Never write to or query `events` or view tables with raw SQL in application
+  code.** Emit events through `Store::send` and read views through
+  `MaterializedView` (`load`, `load_all`, `filter`). Direct writes break
+  sequence numbering, optimistic concurrency, and reactor delivery.
+- **Never modify or delete retained events.** Emit compensating events for
+  corrections; only explicit compaction policies prune snapshot-covered history.
+- **Never perform external I/O in `initialize`, `transition`, `originate`, or
+  `evolve`.** Pass observations on the command and use `Effect::Dispatch` for
+  atomic durable work.
+- **Never implement `cqrs_es::Aggregate` or construct `Lifecycle` directly.**
+  Implement `EventSourced` and wire stores through `StoreBuilder`.
+- **Never build multiple `Store<Entity, Backend>` instances for the same entity
+  type.** Build one store at startup with all reactors attached via `.with()`
+  and share it; a second store silently bypasses the first store's reactors and
+  views.
 
 ## Event compaction
 

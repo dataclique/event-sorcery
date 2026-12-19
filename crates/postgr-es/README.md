@@ -120,7 +120,8 @@ commands.
 
 Applications provide their own view-table migrations. A table requires
 `view_id TEXT PRIMARY KEY`, a positive `BIGINT` `version`, and a non-null
-`JSONB` `payload`. Use the `_projection` suffix for projection tables.
+`JSONB` `payload`. Use the `_projection` suffix for projection tables, or
+`_view` for a simple materialized view.
 
 For the [ticket filter](../../docs/cqrs.md#build-the-store), expose the `status`
 field inside `Lifecycle::Live` as a text column. The table name must match the

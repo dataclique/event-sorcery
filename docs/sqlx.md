@@ -91,8 +91,7 @@ Never pair a raw `BEGIN` statement on a `PoolConnection` with a later raw
 `COMMIT` or `ROLLBACK`. An async future can be cancelled between those
 statements. Dropping the future then returns a connection with an open
 transaction to the pool, where the next borrower sees
-`cannot start a
-transaction within a transaction` and the retained writer lock
+`cannot start a transaction within a transaction` and the retained writer lock
 makes other connections see `SQLITE_BUSY`.
 
 Use `Pool::begin` or `Pool::begin_with` and keep the returned SQLx `Transaction`
@@ -124,11 +123,31 @@ future. Locking, migration validation, and execution remain enabled.
   `busy_timeout` does **not** retry this at all; the transaction must be rolled
   back and re-begun on a fresh snapshot by the caller.
 
-`is_retryable_sqlite_busy` follows error sources. It recognizes `sqlx::Error`
-and the boxed database error exposed through a transparent wrapper. It also
-inspects the boxed connection and unknown errors inside `PersistenceError`. A
-generic `AggregateError` can hide the database error from this walk. Without a
-recognizable busy code the classifier declines to retry.
+`is_retryable_sqlite_busy` walks the error's `source()` chain looking for
+SQLite busy codes `"5"` and `"517"`.
+
+### Pitfall: `PersistenceError` and `AggregateError` break naive `source()` walks
+
+`cqrs-es` declares `PersistenceError::ConnectionError(Box<dyn Error>)`,
+`PersistenceError::UnknownError(Box<dyn Error>)`, and
+`AggregateError::DatabaseConnectionError(Box<dyn Error>)` without `#[source]`,
+so a standard `.source()` walk stops before reaching the inner `sqlx::Error`:
+
+- `PersistenceError` is concrete, so `is_retryable_sqlite_busy` downcasts it and
+  continues walking into its boxed inner error. Busy errors surfaced through
+  `MaterializedViewError` or `sqlite-es` repositories are therefore recognized.
+- `AggregateError<T>` is generic over the entity's error type `T` and cannot be
+  downcast from generic retry code. A SQLite busy error raised inside a nested
+  `Store::send` call is unreachable and fails closed (not retried).
+
+### Pitfall: `#[error(transparent)]` skips `sqlx::Error`
+
+`#[error(transparent)]` delegates `Error::source()` to the wrapped error's own
+source, skipping `sqlx::Error` itself and landing on `Box<dyn DatabaseError>`
+inside `sqlx::Error::Database`. `is_retryable_sqlite_busy` downcasts both
+`sqlx::Error` and `Box<dyn sqlx::error::DatabaseError>`, so custom reactor
+errors work whether they wrap `sqlx::Error` with `#[error(transparent)]` or an
+explicit `#[source]` variant.
 
 The [reactor adapter](../crates/sqlite-es/src/reactor.rs) retries the entire
 handler, including effects that may already have succeeded. Use it only when

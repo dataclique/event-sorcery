@@ -6,26 +6,26 @@ persistence.
 
 ## Crates
 
-- **[`crates/core`](crates/core)** (`event-sorcery-core`) — shared persistence
+- **[`crates/core`](crates/core)** (`event-sorcery-core`) -- shared persistence
   contracts, including snapshot compaction policy. No database driver.
-- **[`crates/indexed-query`](crates/indexed-query)** — backend-neutral
+- **[`crates/indexed-query`](crates/indexed-query)** -- backend-neutral
   indexed-view query contracts, typed validation errors, and shared SQL
   lowering. Repositories own native argument encoding and execution. Existing
   SQLite query imports reexport the shared definitions.
-- **[`crates/sqlite-es`](crates/sqlite-es)** — SQLite implementation of
+- **[`crates/sqlite-es`](crates/sqlite-es)** -- SQLite implementation of
   `cqrs-es`'s event repository, view repository, and `CqrsFramework` glue.
-  Standalone — usable wherever you'd plug in a `cqrs-es` backend.
-- **[`crates/event-sorcery`](crates/event-sorcery)** — the public framework: the
-  `EventSourced` trait, `Lifecycle` adapter, typed `Store`, projections, schema
-  registry, reactor, and durable job dispatch enforced by the handler signature
+  Standalone -- usable wherever you'd plug in a `cqrs-es` backend.
+- **[`crates/event-sorcery`](crates/event-sorcery)** -- the public framework:
+  the `EventSourced` trait, typed `Store`, projections, schema registry,
+  reactor, and durable job dispatch enforced by the handler signature
   (dispatch/confirm/fail lifecycles with submit/reconcile retry safety and
   outcome feedback; see
   [ADR-0008](adrs/0008-entity-scoped-durable-operations.md) and
   [ADR-0009](adrs/0009-handlers-return-events-or-one-job-dispatch.md)).
-- **[`crates/event-sorcery-ffi`](crates/event-sorcery-ffi)** — C ABI over the
+- **[`crates/event-sorcery-ffi`](crates/event-sorcery-ffi)** -- C ABI over the
   shared Rust engine, with a generated C header and static library for language
   bindings.
-- **[`crates/postgr-es`](crates/postgr-es)** — PostgreSQL repositories,
+- **[`crates/postgr-es`](crates/postgr-es)** -- PostgreSQL repositories,
   migrations, and native backend integration for `event-sorcery`.
 
 Use `event-sorcery` for the framework and select `sqlite-es` or `postgr-es` for
@@ -77,14 +77,16 @@ dependency. Run the test with
 
 ## Documentation
 
-- [`docs/domain.md`](docs/domain.md) — domain terminology and naming
+- [`docs/domain.md`](docs/domain.md) -- domain terminology and naming
   conventions.
-- [`docs/cqrs.md`](docs/cqrs.md) — event-sourcing patterns, the `EventSourced`
+- [`docs/cqrs.md`](docs/cqrs.md) -- event-sourcing patterns, the `EventSourced`
   trait, projections, typed jobs, schema registry.
-- [Durable jobs](SPEC.md#durable-jobs-and-apalis) - enqueue, worker leases,
+- [Durable jobs](SPEC.md#durable-jobs-and-apalis) -- enqueue, worker leases,
   retries and recovery.
-- [`docs/sqlx.md`](docs/sqlx.md) — `SQLX_OFFLINE`, `query!` vs runtime queries,
+- [`docs/sqlx.md`](docs/sqlx.md) -- `SQLX_OFFLINE`, `query!` vs runtime queries,
   regenerating the query cache.
+- [`docs/threat-model.md`](docs/threat-model.md) -- engine boundary trust
+  boundaries and STRIDE abuse-test controls.
 
 ## Development
 
@@ -95,7 +97,7 @@ separate doctest suite.
 ```bash
 nix develop --impure # devenv shell: Rust, GHC, Stack and development tools
 cargo check --workspace
-cargo nextest run --workspace
+cargo nextest run --workspace --all-features
 cargo test --locked --workspace --all-features --doc
 ```
 
@@ -155,11 +157,11 @@ GRANT event_sorcery_feed_test_reader TO event_sorcery_feed_test;
 Linux Nix package and test checks run the database suite with an isolated
 PostgreSQL service. The pinned PostgreSQL test hook does not support Darwin, so
 pure Nix PostgreSQL test provisioning there remains blocked. For local tests on
-Darwin, start the service above and run `cargo nextest run --workspace` in the
-development shell.
+Darwin, start the service above and run
+`cargo nextest run --workspace --all-features` in the development shell.
 
 See [AGENTS.md](AGENTS.md) for contribution conventions.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT -- see [LICENSE](LICENSE).

@@ -24,18 +24,18 @@ without changing the example's domain code.
 | Typed `Id` with `Display` + `FromStr`                     | `TicketId`                                 |
 | Domain error with `thiserror`                             | `SupportTicketError`                       |
 | `type Materialized = Table` + `MATERIALIZED_VIEW = Table` | trait consts                               |
-| Typed durable jobs: `type Jobs = jobs![…]`                | `NotifyClosed`, the `Close` handler        |
+| Typed durable jobs: `type Jobs = jobs![...]`              | `NotifyClosed`, the `Close` handler        |
 | `impl Job` + a supervised worker via the macro            | `NotifyClosed`, `build_supervised_worker!` |
 | View-table SQL with a generated column                    | `migrations/*_support_ticket_view.sql`     |
 | `StoreBuilder::build()` returning a tuple                 | `main.rs`                                  |
 | `MaterializedView::load` and `filter`                     | `main.rs`                                  |
-| `Column` constant pattern                                 | `const STATUS: Column = …`                 |
+| `Column` constant pattern                                 | `const STATUS: Column = ...`               |
 
 ## Why these choices
 
 **`type Materialized = Table`.** Reads go through the projection (a denormalized
 SQLite table), not by replaying events on every read. Use this when you have a
-read pattern that benefits from a query-shaped table — filtering by status is
+read pattern that benefits from a query-shaped table -- filtering by status is
 the canonical case.
 
 **Generated column on `$.Live.status`.** The library wraps each entity in a
