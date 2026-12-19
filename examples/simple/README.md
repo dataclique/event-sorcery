@@ -4,7 +4,11 @@ Closing a `SupportTicket` dispatches `NotifyClosed`. Its status stays `Closing`
 until the worker delivers a successful verdict to the store. The example queries
 both `Closing` and `Closed` through a SQLite generated column.
 
-## Run
+## Prerequisites and run
+
+No external database or PostgreSQL server is required. The demo connects to an
+in-memory SQLite database (`:memory:`) and applies its committed SQLite
+migrations on startup.
 
 ```bash
 cargo run --manifest-path examples/simple/Cargo.toml

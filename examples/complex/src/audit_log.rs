@@ -47,9 +47,10 @@ impl Reactor for AuditLog {
 mod tests {
     use std::sync::Arc;
 
-    use sqlx::SqlitePool;
+    use sqlx::PgPool;
 
-    use event_sorcery::{SpyReactor, StoreBuilder};
+    use event_sorcery::{PersistenceBackend, SpyReactor, StoreBuilder};
+    use postgr_es::PostgresBackend;
 
     use super::*;
     use crate::inventory::Sku;
@@ -59,13 +60,13 @@ mod tests {
         Sku("widgets".to_string())
     }
 
-    #[tokio::test]
-    async fn appends_one_entry_per_dispatched_event() {
+    #[sqlx::test(migrations = false)]
+    async fn appends_one_entry_per_dispatched_event(pool: PgPool) {
         let log = Arc::new(AuditLog::new());
 
-        let pool = SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let store = StoreBuilder::<Order, _>::with_backend(sqlite_es::SqliteBackend { pool })
+        let backend = PostgresBackend { pool };
+        backend.bootstrap_persistence().await.unwrap();
+        let store = StoreBuilder::<Order, _>::with_backend(backend)
             .with(log.clone())
             .build()
             .await
@@ -97,13 +98,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn spy_reactor_captures_dispatched_order_events() {
+    #[sqlx::test(migrations = false)]
+    async fn spy_reactor_captures_dispatched_order_events(pool: PgPool) {
         let spy = SpyReactor::<Order>::new();
 
-        let pool = SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let store = StoreBuilder::<Order, _>::with_backend(sqlite_es::SqliteBackend { pool })
+        let backend = PostgresBackend { pool };
+        backend.bootstrap_persistence().await.unwrap();
+        let store = StoreBuilder::<Order, _>::with_backend(backend)
             .with(Arc::new(spy.clone()))
             .build()
             .await
@@ -142,7 +143,7 @@ mod tests {
     /// Simulate the framework delivering the confirmation verdict so `Fill`
     /// is allowed (the worker path is exercised in `main` and store tests).
     async fn settle_confirmation(
-        store: &event_sorcery::Store<Order, sqlite_es::SqliteBackend>,
+        store: &event_sorcery::Store<Order, PostgresBackend>,
         order: OrderId,
     ) {
         let placed = store.load(&order).await.unwrap().unwrap();

@@ -75,6 +75,7 @@
           runtimeInputs = rustBuildInputs ++ [
             pkgs.cargo-nextest
             pkgs.nushell
+            pkgs.postgresql
           ];
 
           text = ''
