@@ -39,15 +39,13 @@ retryable storage errors through `ViewBackend::is_retryable_error`.
 `EventSourced` implementations must declare `SNAPSHOT_SIZE` and
 `COMPACTION_POLICY`; `StandaloneJob` implementations must declare
 `TERMINAL_FAILURE_MSG`. These settings have no inherited defaults. See
-[implementing an entity](docs/cqrs.md#3-implement-eventsourced) for
-configuration.
+[implementing an entity](docs/cqrs.md#implement-eventsourced) for configuration.
 
 ## Status
 
 Data Clique Software Design FZCO maintains the open-source
 [`dataclique/event-sorcery`](https://github.com/dataclique/event-sorcery)
-repository. It includes the Haskell binding in 0.4.0 and the planned TypeScript
-binding in 0.5.0.
+repository. The Haskell binding uses the SQLite C ABI.
 
 The public API is still evolving.
 
@@ -116,14 +114,11 @@ Development-shell state lives under `.tmp/devenv/`.
 
 ### PostgreSQL persistence boundary
 
-`postgr-es` extends the official `postgres-es` adapter from the temporary CQRS
-fix fork with atomic job writes, recovery policy, and indexed queries. Ordinary
-event, snapshot, replay, and view persistence delegate to that adapter. It
-exports `PostgresBackend`, `PostgresEventRepository`, `PostgresViewRepository`,
-and `MIGRATOR`. After bootstrapping persistence, unprojected entities use
-`StoreBuilder::with_backend`; startup reconciles their schema in one transaction
-before exposing the store. PostgreSQL tests run in the ordinary workspace suite
-and require a test database.
+The [PostgreSQL adapter](crates/postgr-es/README.md) supports native Rust stores
+with or without a materialized view, view catch-up and rebuild, and durable
+workers. Prepare library storage and application view tables first. Use
+`StoreBuilder::with_backend` for entities and `JobRuntime::build` for workers.
+PostgreSQL tests run in the workspace suite and require a test database.
 
 ### Local PostgreSQL
 
