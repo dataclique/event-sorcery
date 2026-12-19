@@ -2,10 +2,10 @@
 
 Run a single-entity workflow or follow events across entities with reactors.
 
-| Example               | Domain                                                                                                                    |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| [`simple`](simple/)   | One entity (`SupportTicket`) with a materialized view, an injected `Clock` service, and filtered queries.                 |
-| [`complex`](complex/) | Two entities (`Order`, `Inventory`) with two reactors (`StockAlert`, `AuditLog`), an injected `Notifier`, and compaction. |
+| Example               | Domain                                                                                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`simple`](simple/)   | One entity (`SupportTicket`) with a materialized view, generated-column filtering, and durable jobs (`NotifyClosed`, `SweepStaleTickets`).       |
+| [`complex`](complex/) | Two entities (`Order`, `Inventory`), two reactors (`StockAlert`, `AuditLog`), a dispatched job (`SendOrderConfirmation`), and event compaction. |
 
 ## Run
 
@@ -17,10 +17,7 @@ cargo run --manifest-path examples/simple/Cargo.toml
 cargo run --manifest-path examples/complex/Cargo.toml
 ```
 
-Each example carries `#[cfg(test)] mod tests` blocks next to the modules they
-exercise, covering `replay`, `TestHarness`, `TestStore`, `SpyReactor`, and
-`ReactorHarness`. Run all checks (fmt, clippy, nextest, the demo run) through
-the helper script:
+Run formatting, linting, tests and both demos with `nix run .#check-examples` or:
 
 ```bash
 nu scripts/check-examples.nu
@@ -28,6 +25,5 @@ nu scripts/check-examples.nu
 
 CI runs the same script.
 
-Examples target SQLite, the backend currently bundled with this repo via
-`crates/sqlite-es`. The `event-sorcery` crate is backend-agnostic in principle;
-SQLite is the supported backend today.
+Both examples use SQLite. For native Rust stores using PostgreSQL, see the
+[PostgreSQL adapter](../crates/postgr-es/README.md).

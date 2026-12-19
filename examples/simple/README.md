@@ -1,9 +1,8 @@
 # simple
 
-Single-entity event-sourced example: a `SupportTicket` aggregate moving through
-`Open -> Pending -> Closed`, with a materialized view backed by a SQLite
-generated column for filtered queries, and a durable job -- closing a ticket
-enqueues a `NotifyClosed` job that a supervised worker runs.
+Closing a `SupportTicket` dispatches `NotifyClosed`. Its status stays `Closing`
+until the worker delivers a successful verdict to the store. The example queries
+both `Closing` and `Closed` through a SQLite generated column.
 
 ## Run
 
@@ -12,68 +11,51 @@ cargo run --manifest-path examples/simple/Cargo.toml
 cargo nextest run --manifest-path examples/simple/Cargo.toml
 ```
 
-The example's root manifest keeps a registry `cqrs-es = "=0.5.0"` requirement
-and patches it to the same CQRS fork revision as event-sorcery. This exercises
+The example uses a registry requirement for `cqrs-es` and patches it to the same
+CQRS fork revision as event-sorcery. This exercises
 [external-backend dependency alignment](../../docs/cqrs.md#cqrs-dependency-for-external-backends)
 without changing the example's domain code.
 
 ## What it covers
 
-| Capability                                                  | Where                                        |
-| ----------------------------------------------------------- | -------------------------------------------- |
-| `impl EventSourced` (all four methods)                      | `support_ticket.rs`                          |
-| Typed `Id` with `Display` + `FromStr`                       | `TicketId`                                   |
-| Domain error with `thiserror`                               | `SupportTicketError`                         |
-| `type Materialized = Table` + `MATERIALIZED_VIEW = Table`   | trait consts                                 |
-| Typed durable jobs: `type Jobs = jobs![…]`                  | `NotifyClosed`, the `Close` handler          |
-| `impl Job` + a supervised worker via the macro              | `NotifyClosed`, `build_supervised_worker!`   |
-| View-table SQL with a generated column                      | `migrations/*_support_ticket_view.sql`       |
-| `StoreBuilder::build()` returning a tuple                   | `main.rs`                                    |
-| `MaterializedView::load`, `load_all`, `filter`, `rebuild_*` | `main.rs`                                    |
-| `Column` constant pattern                                   | `const STATUS: Column = …`                   |
-| `replay`, `TestHarness`, `TestStore`                        | `#[cfg(test)] mod tests` in `support_ticket` |
+| Capability                                                | Where                                      |
+| --------------------------------------------------------- | ------------------------------------------ |
+| `impl EventSourced` (all four methods)                    | `support_ticket.rs`                        |
+| Typed `Id` with `Display` + `FromStr`                     | `TicketId`                                 |
+| Domain error with `thiserror`                             | `SupportTicketError`                       |
+| `type Materialized = Table` + `MATERIALIZED_VIEW = Table` | trait consts                               |
+| Typed durable jobs: `type Jobs = jobs![...]`              | `NotifyClosed`, the `Close` handler        |
+| `impl Job` + a supervised worker via the macro            | `NotifyClosed`, `build_supervised_worker!` |
+| View-table SQL with a generated column                    | `migrations/*_support_ticket_view.sql`     |
+| `StoreBuilder::build()` returning a tuple                 | `main.rs`                                  |
+| `MaterializedView::load` and `filter`                     | `main.rs`                                  |
+| `Column` constant pattern                                 | `const STATUS: Column = ...`               |
 
 ## Why these choices
 
 **`type Materialized = Table`.** Reads go through the projection (a denormalized
 SQLite table), not by replaying events on every read. Use this when you have a
-read pattern that benefits from a query-shaped table — filtering by status is
+read pattern that benefits from a query-shaped table -- filtering by status is
 the canonical case.
 
 **Generated column on `$.Live.status`.** The library wraps each entity in a
 `Lifecycle::Live(...)` enum before serializing, so struct fields land at
 `$.Live.<field>` in the JSON payload. That path is stable enough to feed a
 SQLite generated column, which lets `MaterializedView::filter` push the
-predicate into SQL. Enum-typed entities have variant-dependent paths and are
-unsuitable for generated columns; prefer `load_all` + filter-in-Rust there.
+predicate into SQL. For enum payloads, account for each variant in the generated
+expression or filter the loaded rows in Rust.
 
-**Migrations live inside the example crate.** The canonical event-sorcery schema
-(events + snapshots + the `job_queue_projection` view table) and the view-table
-SQL are committed under `migrations/` and applied with
-`sqlx::migrate!("./migrations")`. This mirrors the real consumer layout: a
-downstream project copies the event-sorcery schema into its own migration
-directory next to its own view tables, rather than depending on a path inside
-the library's source tree. The consumer owns migrations —
-`StoreBuilder::build()` and `JobRuntime::build()` wire over an already-migrated
-pool and do not migrate themselves.
+## Job execution
 
-**Typed jobs instead of injected services.** Command handlers are pure
-`(state, command) -> events` and take only a `JobQueue<Self::Jobs>` — no service
-injection. Inputs that used to come from a service (here, the event timestamp)
-are carried on the command instead, and side effects (notifying the customer)
-become durable jobs. `type Jobs = jobs![NotifyClosed]` declares the job types
-the entity may enqueue; `jobs.push(...)` is compile-checked to only accept a
-declared job. The job is flushed in the same transaction that commits its
-events, so it runs iff the close commits.
+The `Close` handler uses `fx(self.notify.dispatch(...))`. The dispatch and
+enqueue commit together. The worker receives a `JobInput` containing the
+notifier and the origin store for verdict delivery. `SweepStaleTickets` has no
+origin and uses `runtime.enqueue` independently.
 
-**`build_supervised_worker!`.** Wires a supervised apalis worker per job type
-over one `JobRuntime`, so the consumer supplies only the `Job::Input` bundle
-(`Notifier`) and the macro builds the claim/run/ack pipeline. `main` runs the
-monitor briefly to drain the queue the `Close` command filled.
+See [main.rs](src/main.rs) for the two worker registrations and
+[support_ticket.rs](src/support_ticket.rs) for command handling.
 
-**Standalone enqueue.** Besides the handler path, a job can be enqueued directly
-on the runtime with `runtime.enqueue(job)` (ADR-0007) — the path reactors,
-pollers, and startup recovery use, since they have no command commit to ride.
-`main` enqueues one `NotifyClosed` this way, and the worker drains it alongside
-the command-born one. (Unlike the handler push, a standalone enqueue is its own
-transaction, not atomic with whatever event or poll prompted it.)
+The example returns `Settled(())` on reconciliation without checking an external
+provider. This simulates success and can confirm work that never ran. For real
+delivery, look up the original request and return `Indeterminate` while its
+outcome is unknown.

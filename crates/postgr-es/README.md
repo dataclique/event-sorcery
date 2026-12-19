@@ -6,8 +6,8 @@ I/O delegate to that adapter. This crate adds atomic job writes, native store
 startup and projection recovery, and indexed view queries. Entity definitions
 and shared schema and snapshot policy remain in `event-sorcery`.
 
-PostgreSQL supports atomic job enqueue. The adapter exposes neither worker
-startup nor a public job-queue recovery entry point.
+`JobRuntime::build` recovers the PostgreSQL queue before workers start. The
+native Rust worker API is shared with SQLite.
 
 ## Public API
 
@@ -78,8 +78,8 @@ transaction before exposing the store. Snapshot recovery respects the entity's
 compaction policy. Commands continue through the existing CQRS execution path.
 
 For an application entity `ProjectedNote` declaring `Materialized = Table` and
-`PROJECTION = Table("notes_projection")`, apply its view-table migration before
-building:
+`MATERIALIZED_VIEW = Table("notes_projection")`, apply its view-table migration
+before building:
 
 ```rust
 use event_sorcery::StoreBuilder;
@@ -120,7 +120,23 @@ commands.
 
 Applications provide their own view-table migrations. A table requires
 `view_id TEXT PRIMARY KEY`, a positive `BIGINT` `version`, and a non-null
-`JSONB` `payload`. Use the `_projection` suffix for projection tables.
+`JSONB` `payload`. Use the `_projection` suffix for projection tables, or
+`_view` for a simple materialized view.
+
+For the [ticket filter](../../docs/cqrs.md#build-the-store), expose the `status`
+field inside `Lifecycle::Live` as a text column. The table name must match the
+entity's `MATERIALIZED_VIEW`:
+
+```sql
+CREATE TABLE support_ticket_view (
+    view_id TEXT PRIMARY KEY,
+    version BIGINT NOT NULL CHECK (version > 0),
+    payload JSONB NOT NULL,
+    status TEXT GENERATED ALWAYS AS (payload #>> '{Live,status}') STORED
+);
+
+CREATE INDEX support_ticket_view_status ON support_ticket_view (status);
+```
 
 Construct storage with
 `PostgresViewRepository::<ViewState, AggregateType>::new(pool, "notes_projection")`.

@@ -1,4 +1,4 @@
-# 0.4.0 engine boundary threat model
+# Engine boundary threat model
 
 ## Trust boundaries
 

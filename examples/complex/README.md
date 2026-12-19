@@ -4,6 +4,9 @@ Multi-entity event-sourced example: an `Order` placed/filled/cancelled
 aggregate, an `Inventory` aggregate with a materialized view, and two reactors
 -- one watching both streams (alerts), one watching `Order` only (audit log).
 
+Placing an order dispatches `SendOrderConfirmation`. The example waits for the
+worker verdict to move `PendingConfirmation` to `Placed` before filling it.
+
 ## Run
 
 ```bash
@@ -37,8 +40,8 @@ cargo nextest run --manifest-path examples/complex/Cargo.toml
 `SNAPSHOT_SIZE = 1` lets `compact_events` reclaim every event covered by a
 snapshot. Compactable entities must be `Materialized = Nil` -- the projection's
 `rebuild_all` reads from the events table and would miss compacted aggregates.
-Financial-audit aggregates that need every event preserved must keep the default
-`CompactionPolicy::Retain`.
+Financial-audit aggregates that need every event preserved must explicitly
+select `CompactionPolicy::Retain`.
 
 **Shared reactor via `Arc`.** A multi-entity reactor depends on multiple stores,
 so the same `Arc<StockAlert>` is wired into each entity's `StoreBuilder` via
@@ -62,9 +65,7 @@ wiring code knowing about either.
 one configurable mock with booleans -- distinct types make it obvious at the
 call site which behavior is in play.
 
-**Migrations live inside the example crate.** Both the canonical event-sorcery
-schema (events + snapshots tables) and the inventory view table are committed
-under `migrations/` and applied with `sqlx::migrate!("./migrations")`. This
-mirrors the real consumer layout: a downstream project copies the event-sorcery
-schema into its own migration directory next to its own view tables, rather than
-depending on a path inside the library's source tree.
+The example returns `Settled(())` on reconciliation without checking an external
+provider. This simulates success and can confirm work that never ran. For real
+delivery, look up the original request and return `Indeterminate` while its
+outcome is unknown.

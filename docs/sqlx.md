@@ -91,8 +91,7 @@ Never pair a raw `BEGIN` statement on a `PoolConnection` with a later raw
 `COMMIT` or `ROLLBACK`. An async future can be cancelled between those
 statements. Dropping the future then returns a connection with an open
 transaction to the pool, where the next borrower sees
-`cannot start a
-transaction within a transaction` and the retained writer lock
+`cannot start a transaction within a transaction` and the retained writer lock
 makes other connections see `SQLITE_BUSY`.
 
 Use `Pool::begin` or `Pool::begin_with` and keep the returned SQLx `Transaction`
@@ -124,76 +123,32 @@ future. Locking, migration validation, and execution remain enabled.
   `busy_timeout` does **not** retry this at all; the transaction must be rolled
   back and re-begun on a fresh snapshot by the caller.
 
-`crates/event-sorcery/src/reactor.rs`'s `is_retryable_sqlite_busy` classifies
-both as retryable by walking the error's `source()` chain and downcasting to
-`sqlx::Error`.
+`is_retryable_sqlite_busy` walks the error's `source()` chain looking for
+SQLite busy codes `"5"` and `"517"`.
 
-### Pitfall: the source-chain walk has a real, only partially-closable blind spot
+### Pitfall: `PersistenceError` and `AggregateError` break naive `source()` walks
 
-`cqrs-es`'s own `PersistenceError::ConnectionError(Box<dyn Error>)` and
-`AggregateError::DatabaseConnectionError(Box<dyn Error>)` are declared with
-plain `#[error("{0}")]` and **no** `#[source]`/`#[from]` on the boxed field.
-`thiserror` only wires `source()` for fields marked `#[source]`/`#[from]`/named
-`source`, so a naive `.source()`-only walk stalls at the first
-`PersistenceError`/`AggregateError` it hits and never reaches the `sqlx::Error`
-sealed inside.
+`cqrs-es` declares `PersistenceError::ConnectionError(Box<dyn Error>)`,
+`PersistenceError::UnknownError(Box<dyn Error>)`, and
+`AggregateError::DatabaseConnectionError(Box<dyn Error>)` without `#[source]`,
+so a standard `.source()` walk stops before reaching the inner `sqlx::Error`:
 
-Two sub-cases, and they are not symmetric:
+- `PersistenceError` is concrete, so `is_retryable_sqlite_busy` downcasts it and
+  continues walking into its boxed inner error. Busy errors surfaced through
+  `MaterializedViewError` or `sqlite-es` repositories are therefore recognized.
+- `AggregateError<T>` is generic over the entity's error type `T` and cannot be
+  downcast from generic retry code. A SQLite busy error raised inside a nested
+  `Store::send` call is unreachable and fails closed (not retried).
 
-- `cqrs_es::persist::PersistenceError` is a **concrete, non-generic** public
-  enum. Its boxed field is reachable without knowing any `Entity` type --
-  `error.downcast_ref::<PersistenceError>()` works from fully generic code.
-  `is_retryable_sqlite_busy` special-cases it: match `ConnectionError`/
-  `UnknownError` and manually continue the walk into the boxed inner error as
-  the next "source". This closes the gap for any reactor error chain that passes
-  through `PersistenceError` directly (e.g. via `MaterializedViewError<Entity>`
-  or `sqlite_event_repository.rs`'s conversions).
-- `cqrs_es::AggregateError<T>` (what `Store::send`'s error type resolves to) is
-  **generic over `T`**. Downcasting to a concrete
-  `AggregateError<LifecycleError<Entity>>` requires naming `Entity`, which is
-  unknowable at a generic classification site. This half of the gap is **not
-  closable** without a new bound on `Reactor` or a downstream-supplied hook --
-  both out of scope. A busy error originating inside a nested `Store::send()`
-  call (cross-aggregate orchestration) stays unreachable and
-  `is_retryable_sqlite_busy` fails closed ("not retryable") for it. This is the
-  correct default: don't retry what can't be positively identified as a safe
-  SQLite conflict.
+### Pitfall: `#[error(transparent)]` skips `sqlx::Error`
 
-### Pitfall: `#[error(transparent)]` breaks the walk differently than expected
+`#[error(transparent)]` delegates `Error::source()` to the wrapped error's own
+source, skipping `sqlx::Error` itself and landing on `Box<dyn DatabaseError>`
+inside `sqlx::Error::Database`. `is_retryable_sqlite_busy` downcasts both
+`sqlx::Error` and `Box<dyn sqlx::error::DatabaseError>`, so custom reactor
+errors work whether they wrap `sqlx::Error` with `#[error(transparent)]` or an
+explicit `#[source]` variant.
 
-`#[error(transparent)]` is the idiomatic thiserror pattern for "just forward a
-foreign error", and it changes what `source()` returns in a way that could
-defeat the walk above: thiserror generates `source()` to delegate to the
-_wrapped field's own_ `source()`, not to return the field itself. So a variant
-like `#[error(transparent)] Sqlx(#[from] sqlx::Error)` never surfaces the
-wrapped `sqlx::Error` node to the walk directly -- it's skipped straight
-through, and the walk instead lands on whatever `sqlx::Error::source()` itself
-returns.
-
-For the case that matters here
-(`sqlx::Error::Database(#[source] Box<dyn
-DatabaseError>)`), that is one further
-hop in: `Box<dyn DatabaseError>` itself, _not_ the concrete
-`sqlx::sqlite::SqliteError` sealed inside it. This was verified empirically
-against a real provoked `SQLITE_BUSY`: the node reachable after the transparent
-skip downcasts successfully as `Box<dyn
-sqlx::error::DatabaseError>` (sqlx's own
-`impl StdError for Box<dyn
-DatabaseError> {}` is what makes this typecheck) but
-fails to downcast as `SqliteError` -- the concrete sqlite type is not what the
-trait-object coercion vtables on. `is_retryable_sqlite_busy` therefore downcasts
-to `Box<dyn
-DatabaseError>` (in addition to `sqlx::Error` for the
-non-transparent shape) to close this gap for arbitrary downstream reactor error
-types, without requiring those types to avoid `transparent` the way
-`MaterializedViewError`'s own `Sqlx` and `Persistence` variants do (see above --
-that fix still stands for this crate's own error type, it just isn't the only
-way to close the gap anymore).
-
-Downstream reactor error types are free to use either shape:
-`#[error(transparent)] Sqlx(#[from] sqlx::Error)` now works, and an explicit
-`#[error("...: {0}")] Sqlx(#[source] sqlx::Error)` still works as before. A
-`transparent` variant wrapping something other than `sqlx::Error` directly (or a
-type that doesn't ultimately expose a `sqlx::Error`/`Box<dyn DatabaseError>`
-node in its `source()` chain) is still an unclosable blind spot from this
-function's perspective, same as the `AggregateError<T>` case above.
+The [reactor adapter](../crates/sqlite-es/src/reactor.rs) retries the entire
+handler, including effects that may already have succeeded. Use it only when
+repeating those effects is safe.
