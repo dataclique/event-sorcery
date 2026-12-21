@@ -992,7 +992,18 @@ impl EventSourced for JobState {
             _ => return Err(JobError::UnsupportedSettlement),
         };
 
-        if matches!(event, Completed { .. } | VerdictSealed { .. }) {
+        if let Completed { verdict } | VerdictSealed { verdict } = &event {
+            let has_nul = match verdict {
+                Success(value) | Rejected(value) => contains_nul(value),
+                Exhausted { detail, .. } => detail.contains('\0'),
+            };
+
+            if has_nul {
+                return Err(JobError::InvalidVerdict(
+                    "PostgreSQL JSONB cannot store U+0000".to_owned(),
+                ));
+            }
+
             let invalid = |error: serde_json::Error| JobError::InvalidVerdict(error.to_string());
             checked_json(&event).map_err(invalid)?;
             if matches!(event, VerdictSealed { .. }) {
@@ -1011,6 +1022,20 @@ fn checked_json<T: Serialize>(value: &T) -> serde_json::Result<String> {
     let text = serde_json::to_string(value)?;
     serde_json::from_str::<serde_json::Value>(&text)?;
     Ok(text)
+}
+
+// Inspect decoded strings so a literal backslash followed by u0000 remains valid.
+fn contains_nul(json: &serde_json::Value) -> bool {
+    use serde_json::Value::{Array, Bool, Null, Number, Object, String};
+
+    match json {
+        Array(items) => items.iter().any(contains_nul),
+        Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains('\0') || contains_nul(value)),
+        String(text) => text.contains('\0'),
+        Null | Bool(_) | Number(_) => false,
+    }
 }
 
 /// The strongly-typed success payload of a claim, handed back to the worker (and

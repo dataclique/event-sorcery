@@ -32,9 +32,9 @@ pub trait KeyedJob: PartialEq + Serialize + DeserializeOwned + Send + Sync + 'st
     type Key: Display + Sync;
     /// Immutable terms compared on every replay.
     type Request: Serialize + DeserializeOwned + Eq + Send;
-    /// Successful result retained in job history.
+    /// Successful result retained in job history. Must round-trip through JSON and fit JSONB.
     type Output: PartialEq + Serialize + DeserializeOwned + Send;
-    /// A definitive business rejection, distinct from exhausted retries.
+    /// A definitive business rejection. Must round-trip through JSON and fit JSONB.
     type Error: std::error::Error + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static;
 
     /// Generate a candidate without external effects. A concurrent winner may supersede it.

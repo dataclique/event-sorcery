@@ -146,10 +146,20 @@ Run a native worker for each routed entity or keyed job kind. Ordinary callers
 can see these jobs in `poll_jobs`, but `claim_job` skips them because ordinary
 acknowledgement cannot settle a typed result.
 
+Before upgrading an installation with unrouted entity jobs, stop legacy
+submissions and let the old workers finish delivery. The new entity worker
+skips those jobs even after a queue rebuild, leaving their origins in flight.
+
 Use a stable, injective `Display` for keys. Keep the kind unique across all
 workers. While dispatch history is retained, keep the request, generated
 payload, success and rejection codecs compatible. Recovery decodes the payload
 even for completed jobs.
+
+A verdict must survive a JSON round trip and fit PostgreSQL JSONB. Neither
+strings nor object keys may contain U+0000. A codec failure surfaces as a
+worker error, not a business result. Repair the codec before claims run out or
+reconcile the operation by job ID after exhaustion.
+
 `generate` can run for losing contenders, so never submit work there. Implement
 `JobHandler<Receipt>` on the dependency bundle and register
 `Registered<Receipt, Client> => client` with `build_supervised_worker!`. A

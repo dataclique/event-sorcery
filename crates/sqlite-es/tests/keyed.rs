@@ -327,20 +327,17 @@ mod tests {
         }
     }
 
-    struct DeepOutput;
+    #[derive(Clone)]
+    struct JsonOutput(serde_json::Value);
 
-    impl JobHandler<Candidate> for DeepOutput {
+    impl JobHandler<Candidate> for JsonOutput {
         fn submit(
             &self,
             _: &Candidate,
             _: &JobContext,
         ) -> impl Future<Output = Result<JobOutcome<serde_json::Value>, JobFailure<InvalidReceipt>>> + Send
         {
-            use serde_json::Value::{Array, Null};
-
-            ready(Ok(JobOutcome::Done(
-                (0..126).fold(Null, |value, _| Array(vec![value])),
-            )))
+            ready(Ok(JobOutcome::Done(self.0.clone())))
         }
 
         fn reconcile(
@@ -356,6 +353,27 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_settlement_reports_worker_error_instead_of_success() {
+        use serde_json::Value::{Array, Null};
+
+        for value in [
+            (0..126).fold(Null, |value, _| Array(vec![value])),
+            serde_json::json!({"nested": ["a\0b"]}),
+            serde_json::json!({"a\0b": true}),
+        ] {
+            check_settlement(value, JobStatus::Pending).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn literal_unicode_escape_survives_settlement() {
+        let value = serde_json::json!({"literal": r"\u0000"});
+        check_settlement(value.clone(), JobStatus::Succeeded(value)).await;
+    }
+
+    async fn check_settlement(
+        value: serde_json::Value,
+        expected: JobStatus<serde_json::Value, InvalidReceipt>,
+    ) {
         use Event::{Error, Success};
 
         let runtime = JobRuntime::build(SqliteBackend {
@@ -370,23 +388,28 @@ mod tests {
 
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let monitor = build_supervised_worker!(runtime.clone(), JobWorkerConfig::default(), Clock::system(), {
-            Registered<Candidate, DeepOutput> => DeepOutput
+            Registered<Candidate, JsonOutput> => JsonOutput(value)
         }).on_event(move |_, event| {
             if matches!(event, Success(_) | Error(_)) {
                 send.send(event.as_error()).unwrap();
             }
         });
 
-        timeout(Duration::from_secs(5), monitor.run_with_signal(async move {
-            let error = receive.recv().await.unwrap().expect("worker reported success");
-            assert!(matches!(
-                error.downcast_ref::<WorkerSettlementError>(),
-                Some(WorkerSettlementError::InvalidVerdict { job_id, .. }) if *job_id == job.id
-            ), "{error:?}");
+        timeout(Duration::from_secs(5), monitor.run_with_signal(async {
+            let result = receive.recv().await.unwrap();
+            if matches!(expected, JobStatus::Pending) {
+                let error = result.expect("worker reported success");
+                assert!(matches!(
+                    error.downcast_ref::<WorkerSettlementError>(),
+                    Some(WorkerSettlementError::InvalidVerdict { job_id, .. }) if *job_id == job.id
+                ), "{error:?}");
+            } else {
+                assert!(result.is_none(), "worker failed: {result:?}");
+            }
             Ok::<(), std::io::Error>(())
         })).await.unwrap().unwrap();
         let recovered = runtime.load::<Candidate>(&9).await.unwrap().unwrap();
-        assert_eq!(recovered.status, JobStatus::Pending);
+        assert_eq!(recovered.status, expected);
     }
 
     #[tokio::test]

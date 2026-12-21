@@ -89,6 +89,11 @@ routed entity and keyed jobs. The ordinary claim interface skips these jobs
 even when polling lists them. External calls still need stable idempotency
 keys: a crash can precede the verdict commit.
 
+If any entity jobs predate recorded routes, stop legacy submissions and let
+those workers finish delivery before upgrading. Rebuilding the queue makes
+unrouted jobs visible but cannot make them eligible for native entity claims.
+Their origins would remain in flight.
+
 The C ABI and Haskell binding still expose only ordinary jobs. Extending the
 shared protocol to support [routed jobs](../SPEC.md#routed-jobs) is deferred,
 not a decision to give foreign workers weaker recovery guarantees.
