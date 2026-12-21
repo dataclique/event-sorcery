@@ -161,8 +161,8 @@ pub struct JobContext {
 impl JobContext {
     /// Transfer a typed decision to the claim's acknowledgement layer.
     pub(crate) fn record<
-        Output: Serialize + DeserializeOwned,
-        Error: Serialize + DeserializeOwned,
+        Output: PartialEq + Serialize + DeserializeOwned,
+        Error: PartialEq + Serialize + DeserializeOwned,
     >(
         &self,
         outcome: Result<JobOutcome<Output>, JobFailure<Error>>,
@@ -171,17 +171,21 @@ impl JobContext {
         use JobOutcome::{Defer, Done};
         use Verdict::{Rejected, Success};
 
-        fn encode<T: Serialize + DeserializeOwned>(
-            value: T,
+        fn encode<T: PartialEq + Serialize + DeserializeOwned>(
+            value: &T,
         ) -> serde_json::Result<serde_json::Value> {
             let encoded = serde_json::to_value(value)?;
-            T::deserialize(&encoded)?;
+            if T::deserialize(&encoded)? != *value {
+                return Err(serde::ser::Error::custom(
+                    "verdict changed during serialization",
+                ));
+            }
             Ok(encoded)
         }
 
         let encoded = match outcome {
-            Ok(Done(output)) => encode(output).map(Success),
-            Err(Terminal(error)) => encode(error).map(Rejected),
+            Ok(Done(output)) => encode(&output).map(Success),
+            Err(Terminal(error)) => encode(&error).map(Rejected),
             Ok(Defer(delay)) => return Ok(Defer(delay)),
             Err(Transient(error)) => return Err(Transient(error)),
         };
@@ -1488,7 +1492,7 @@ mod tests {
 
     #[test]
     fn write_only_verdicts_cannot_enter_settlement() {
-        #[derive(Debug, Serialize, Deserialize)]
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
         enum Response {
             Readable,
             #[serde(skip_deserializing)]
@@ -1498,6 +1502,19 @@ mod tests {
         for outcome in [
             Ok(JobOutcome::Done(Response::WriteOnly)),
             Err(JobFailure::Terminal(Response::WriteOnly)),
+        ] {
+            let ctx = JobContext::default();
+            ctx.record(outcome).unwrap();
+            assert!(matches!(ctx.verdict.get(), Some(Err(_))));
+        }
+    }
+
+    #[test]
+    fn lossy_verdicts_cannot_enter_settlement() {
+        let value: Option<Option<u32>> = Some(None);
+        for outcome in [
+            Ok(JobOutcome::Done(value)),
+            Err(JobFailure::Terminal(value)),
         ] {
             let ctx = JobContext::default();
             ctx.record(outcome).unwrap();

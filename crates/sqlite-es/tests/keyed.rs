@@ -159,9 +159,13 @@ mod tests {
         }
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(PartialEq, Serialize, Deserialize)]
     enum Candidate {
         Valid,
+        Lossy {
+            #[serde(skip)]
+            amount: u32,
+        },
         #[serde(skip_deserializing)]
         WriteOnly,
     }
@@ -174,19 +178,19 @@ mod tests {
         type Error = InvalidReceipt;
 
         fn generate(_: &u64, request: &Self::Request, _: JobId) -> Self {
-            use Candidate::{Valid, WriteOnly};
+            use Candidate::{Lossy, Valid, WriteOnly};
 
-            if matches!(request, Some(Some(_))) {
-                WriteOnly
-            } else {
-                Valid
+            match request {
+                Some(Some(2)) => Lossy { amount: 2 },
+                Some(Some(_)) => WriteOnly,
+                _ => Valid,
             }
         }
     }
 
     #[tokio::test]
     async fn invalid_codecs_cannot_reserve_a_key_or_enqueue() {
-        use DispatchError::{InvalidPayload, LossyRequest};
+        use DispatchError::{InvalidPayload, LossyPayload, LossyRequest};
 
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
@@ -202,6 +206,12 @@ mod tests {
         assert!(matches!(
             runtime.dispatch::<Candidate>(9, Some(Some(1))).await,
             Err(InvalidPayload(_))
+        ));
+        assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
+
+        assert!(matches!(
+            runtime.dispatch::<Candidate>(9, Some(Some(2))).await,
+            Err(LossyPayload)
         ));
         assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
 
@@ -283,6 +293,7 @@ mod tests {
         let backend = SqliteBackend {
             pool: create_test_pool().await.unwrap(),
         };
+
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
 
         let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
@@ -313,6 +324,7 @@ mod tests {
                 .claim(&id, |read| plan_test_claim(job.id, read, at, 1, 1))
                 .await
                 .unwrap();
+
             if at == now {
                 assert!(matches!(outcome, Won(2)));
             } else {

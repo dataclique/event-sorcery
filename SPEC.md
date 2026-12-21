@@ -996,7 +996,9 @@ before the settlement deadline after the retry delay.
 
 - A recorded transient failure consumes an attempt. `RetryScheduled` preserves
   the claim count and schedules another run with backoff. Exhausting the attempt
-  budget or reporting a terminal failure ends execution in `Dead`.
+  budget or reporting a terminal failure ends execution. Routed entity jobs
+  remain runnable for delivery and enter `Dead` only after origin acceptance.
+  Other jobs enter `Dead` immediately.
 - `JobOutcome::Defer` records `Rescheduled`, preserves the attempt count and
   resets the claim count. Waiting for an external result is not a failure.
 - A crash before settlement can consume a claim without recording an attempt.
@@ -1015,6 +1017,19 @@ operation key. `JobContext::job_id` is stable across retries of one job, not
 across separate enqueues of the same business operation. For entity jobs,
 reconcile a later claim before submitting again. `NotSubmitted` permits another
 submission; `Indeterminate` requires deferral.
+
+### Routed jobs
+
+New entity dispatches and `JobRuntime::dispatch` record a route. They require
+native workers to settle typed results. `poll_jobs` can list these candidates,
+but the language-neutral `claim_job` returns `JobClaimResult::Skipped` without
+consuming a claim or abandoning the job. Lightweight standalone enqueues and
+historical jobs without a route remain eligible for ordinary claims.
+
+Keyed requests and generated payloads MUST survive a JSON round trip unchanged
+before reservation. Workers MUST check the same property for typed success and
+rejection values before recording a verdict. A codec failure cannot establish
+an authoritative result.
 
 ### Entity-scoped dispatch
 

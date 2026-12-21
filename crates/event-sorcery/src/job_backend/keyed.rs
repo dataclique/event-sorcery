@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// An immutable payload generated for a caller-owned operation key.
-pub trait KeyedJob: Serialize + DeserializeOwned + Send + Sync + 'static {
+pub trait KeyedJob: PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Stable, globally unique worker routing name.
     const KIND: &'static str;
     /// Display must be stable and injective within this kind.
@@ -33,9 +33,9 @@ pub trait KeyedJob: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Immutable terms compared on every replay.
     type Request: Serialize + DeserializeOwned + Eq + Send;
     /// Successful result retained in job history.
-    type Output: Serialize + DeserializeOwned + Send;
+    type Output: PartialEq + Serialize + DeserializeOwned + Send;
     /// A definitive business rejection, distinct from exhausted retries.
-    type Error: std::error::Error + Serialize + DeserializeOwned + Send + Sync + 'static;
+    type Error: std::error::Error + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static;
 
     /// Generate a candidate without external effects. A concurrent winner may supersede it.
     fn generate(key: &Self::Key, request: &Self::Request, id: JobId) -> Self;
@@ -121,6 +121,9 @@ pub enum DispatchError {
     /// Encoding cannot preserve the immutable request.
     #[error("request changed during serialization")]
     LossyRequest,
+    /// Encoding changes the generated arguments.
+    #[error("generated payload changed during serialization")]
+    LossyPayload,
     /// The candidate cannot be decoded by the registered worker.
     #[error("generated payload cannot be decoded")]
     InvalidPayload(#[source] serde_json::Error),
@@ -239,7 +242,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         request: J::Request,
     ) -> Result<Dispatch<J>, DispatchError> {
         use Dispatch::{Created, Existing};
-        use DispatchError::{Commit, Conflict, InvalidPayload, LossyRequest};
+        use DispatchError::{Commit, Conflict, InvalidPayload, LossyPayload, LossyRequest};
 
         let index = dispatch_key::<J>(&key)?;
         if let Some((job, terms)) = self.recover::<J>(&index).await? {
@@ -256,8 +259,11 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         }
 
         let id = JobId::new();
-        let payload = serde_json::to_value(J::generate(&key, &request, id))?;
-        serde_json::from_value::<J>(payload.clone()).map_err(InvalidPayload)?;
+        let generated = J::generate(&key, &request, id);
+        let payload = serde_json::to_value(&generated)?;
+        if J::deserialize(&payload).map_err(InvalidPayload)? != generated {
+            return Err(LossyPayload);
+        }
 
         let candidate = Candidate {
             id,
