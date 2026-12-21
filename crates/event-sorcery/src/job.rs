@@ -1164,7 +1164,7 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
 pub enum ClaimAdapter {
     /// Lightweight standalone jobs and language-neutral consumers.
     Ordinary,
-    /// Native entity dispatches, including historical unrouted jobs.
+    /// Native entity execution and delivery-only claims.
     Entity,
     /// Native registered handlers with a reserved operation key.
     Keyed,
@@ -1176,7 +1176,7 @@ impl ClaimAdapter {
 
         matches!(
             (self, route),
-            (Ordinary | Entity, None)
+            (Ordinary, None)
                 | (Entity, Some(Route::Entity | Route::Delivery(_)))
                 | (Keyed, Some(Route::Keyed { .. }))
         )
@@ -1939,6 +1939,35 @@ mod tests {
             panic!("expected events");
         };
         assert_eq!(events, vec![JobEvent::Succeeded]);
+    }
+
+    #[test]
+    fn only_ordinary_workers_can_reclaim_an_unrouted_job() {
+        use ClaimAdapter::{Entity, Ordinary};
+        use ClaimDecision::{Claim, Skip};
+
+        let id = JobId::new();
+        let payload = serde_json::to_string(&Lifecycle::Live(claimed("first", 1))).unwrap();
+        let reclaim = |adapter: ClaimAdapter| {
+            let read = ClaimRead {
+                version: 2,
+                payload: payload.clone(),
+                lease_until_ms: None,
+            };
+
+            plan_claim(
+                id,
+                Some(read),
+                &WorkerId::new("replacement"),
+                101_000,
+                1,
+                2,
+                |route| adapter.accepts(route),
+            )
+        };
+
+        assert!(matches!(reclaim(Entity), Skip));
+        assert!(matches!(reclaim(Ordinary), Claim { .. }));
     }
 
     #[tokio::test]

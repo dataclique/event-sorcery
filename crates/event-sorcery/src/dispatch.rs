@@ -27,7 +27,6 @@ use tracing::{error, warn};
 use crate::job::{
     DeadReason, JobContext, JobFailure, JobId, JobOutcome, Label, PendingPush, StandaloneJob,
 };
-use crate::job_backend::error_chain;
 use crate::job_store::EventBackend;
 use crate::{EventSourced, Store};
 
@@ -35,8 +34,8 @@ use crate::{EventSourced, Store};
 ///
 /// Unlike a [`StandaloneJob`], a `Job` has an [`Origin`](Self::Origin) entity:
 /// it is dispatched from a command handler (via [`DispatchedJob::dispatch`]),
-/// and its settled verdict is delivered back to the origin as a
-/// [`DispatchOutcome`] before the job acks.
+/// and the worker seals its verdict before a delivery-only claim sends the
+/// [`DispatchOutcome`] to the origin. The job finishes only after acceptance.
 ///
 /// It does not implement `perform`: the framework routes the FIRST execution
 /// to [`submit`](Self::submit) and every later execution (retry, lease-expired
@@ -733,19 +732,10 @@ fn delivery_deferral(ctx: &JobContext, delivery_error: &OriginDeliveryError) -> 
 
 /// Every [`Job`] is a [`StandaloneJob`] whose execution is the
 /// submit/reconcile routing plus verdict delivery (ADR-0008/0009).
-/// New entity dispatches seal the verdict before a delivery-only claim.
-/// The following single-claim protocol applies to historical enqueues.
-///
-/// The first execution runs [`submit`](Job::submit); every later one runs
-/// [`reconcile`](Job::reconcile) first and only re-submits on an explicit
-/// [`Reconciliation::NotSubmitted`]. A settled verdict is delivered to the
-/// origin entity BEFORE the job acks: failed delivery defers the job (no
-/// attempt counted -- the job itself settled), so the verdict is re-derived
-/// and re-delivered until the origin accepts it, and duplicates are absorbed
-/// by the [`DispatchedJob`] guard. A transient failure that exhausts the
-/// retry budget best-effort delivers a dead-letter verdict before the worker
-/// dead-letters; if even that delivery fails, the worker logs loudly and
-/// dead-letters anyway, leaving the origin in flight.
+/// The first execution runs [`submit`](Job::submit); every later execution runs
+/// [`reconcile`](Job::reconcile) first and only resubmits on an explicit
+/// [`Reconciliation::NotSubmitted`]. Delivery claims forward the sealed verdict
+/// without running the operation again.
 impl<J: Job> StandaloneJob for J {
     type Input = JobInput<J>;
     type Output = ();
@@ -765,7 +755,7 @@ impl<J: Job> StandaloneJob for J {
         ctx: &JobContext,
         wrapped: &JobInput<J>,
     ) -> Result<JobOutcome<()>, JobFailure<J::Error>> {
-        use crate::job::Route::{Delivery, Entity};
+        use crate::job::Route::Delivery;
 
         if let Some(Delivery(verdict)) = &ctx.route {
             return Ok(deliver_recorded(self, ctx, wrapped, verdict).await);
@@ -782,61 +772,7 @@ impl<J: Job> StandaloneJob for J {
             }
         };
 
-        if matches!(ctx.route, Some(Entity)) {
-            return ctx.record(outcome);
-        }
-
-        let attempts = ctx.attempt() + 1;
-        match outcome {
-            Ok(JobOutcome::Done(output)) => {
-                let confirm = DispatchOutcome::confirmed(ctx.job_id(), output, attempts);
-                match wrapped.origin.deliver(&self.origin_id(), confirm).await {
-                    Ok(()) => Ok(JobOutcome::Done(())),
-                    Err(delivery_error) => {
-                        Ok(JobOutcome::Defer(delivery_deferral(ctx, &delivery_error)))
-                    }
-                }
-            }
-            Ok(JobOutcome::Defer(delay)) => Ok(JobOutcome::Defer(delay)),
-            Err(JobFailure::Terminal(domain_error)) => {
-                let fail = DispatchOutcome::failed(
-                    ctx.job_id(),
-                    DispatchFailure::Rejected(domain_error.clone()),
-                    attempts,
-                );
-                match wrapped.origin.deliver(&self.origin_id(), fail).await {
-                    Ok(()) => Err(JobFailure::Terminal(domain_error)),
-                    Err(delivery_error) => {
-                        Ok(JobOutcome::Defer(delivery_deferral(ctx, &delivery_error)))
-                    }
-                }
-            }
-            Err(JobFailure::Transient(domain_error)) => {
-                if ctx.is_final_attempt() {
-                    // The worker will dead-letter this job; tell the origin so
-                    // its dispatch does not dangle in flight. Best effort: a
-                    // failed delivery here is logged loudly for the operator.
-                    let fail = DispatchOutcome::failed(
-                        ctx.job_id(),
-                        DispatchFailure::DeadLettered {
-                            reason: DeadReason::RetriesExhausted,
-                            detail: error_chain(&domain_error),
-                        },
-                        attempts,
-                    );
-                    if let Err(delivery_error) =
-                        wrapped.origin.deliver(&self.origin_id(), fail).await
-                    {
-                        error!(
-                            ?delivery_error, job_id = %ctx.job_id(),
-                            "DISPATCH DANGLING: job dead-letters but the origin \
-                             entity could not be told; operator intervention needed"
-                        );
-                    }
-                }
-                Err(JobFailure::Transient(domain_error))
-            }
-        }
+        ctx.record(outcome)
     }
 }
 
@@ -1385,8 +1321,24 @@ mod tests {
     fn ctx_with_claim_seq(claim_seq: i64) -> JobContext {
         JobContext {
             claim_seq,
+            route: Some(crate::job::Route::Entity),
             ..JobContext::default()
         }
+    }
+
+    async fn deliver_verdict(job: &ProbeJob, ctx: &JobContext, run: &ProbeRun) {
+        assert!(run.port.delivered.lock().unwrap().is_empty());
+        let verdict = ctx.verdict.get().unwrap().as_ref().unwrap().clone();
+        let delivery = JobContext {
+            job_id: ctx.job_id(),
+            route: Some(crate::job::Route::Delivery(verdict)),
+            ..JobContext::default()
+        };
+
+        let outcome = StandaloneJob::perform(job, &delivery, &run.input)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, JobOutcome::Done(())));
     }
 
     #[tokio::test]
@@ -1399,6 +1351,7 @@ mod tests {
             .await
             .unwrap();
 
+        deliver_verdict(&job, &ctx, &run).await;
         assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert!(matches!(
@@ -1415,10 +1368,12 @@ mod tests {
         let run = probe_run();
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
 
-        let outcome = StandaloneJob::perform(&job, &ctx_with_claim_seq(3), &run.input)
+        let ctx = ctx_with_claim_seq(3);
+        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
             .await
             .unwrap();
 
+        deliver_verdict(&job, &ctx, &run).await;
         assert_eq!(*run.calls.lock().unwrap(), ["reconcile"]);
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert!(matches!(
@@ -1461,11 +1416,12 @@ mod tests {
         let job = probe(ProbeSubmit::RejectTerminal, ProbeVerdict::Settled);
         let ctx = ctx_with_claim_seq(2);
 
-        let failure = StandaloneJob::perform(&job, &ctx, &run.input)
+        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert!(matches!(failure, JobFailure::Terminal(_)));
+        assert!(matches!(outcome, JobOutcome::Done(())));
+        deliver_verdict(&job, &ctx, &run).await;
         assert!(matches!(
             run.port.delivered.lock().unwrap().as_slice(),
             [(1, DispatchOutcome(Verdict::Failed(settled)))]
@@ -1483,7 +1439,9 @@ mod tests {
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
         let retry_delay = Duration::from_millis(750);
         let ctx = JobContext {
-            claim_seq: 2,
+            route: Some(crate::job::Route::Delivery(crate::job::Verdict::Success(
+                serde_json::json!("submitted"),
+            ))),
             delivery: DeliveryPolicy {
                 retry_delay,
                 ..DeliveryPolicy::default()
@@ -1521,21 +1479,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_transient_attempt_delivers_the_dead_letter_verdict() {
+    async fn delivery_of_retry_exhaustion_preserves_the_attempt_count() {
         let run = probe_run();
         let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotSubmitted);
         let ctx = JobContext {
-            claim_seq: 9,
+            route: Some(crate::job::Route::Delivery(
+                crate::job::Verdict::Exhausted {
+                    reason: DeadReason::RetriesExhausted,
+                    detail: "timeout".to_owned(),
+                },
+            )),
             attempt: 4,
             max_attempts: 5,
             ..JobContext::default()
         };
 
-        let failure = StandaloneJob::perform(&job, &ctx, &run.input)
+        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert!(matches!(failure, JobFailure::Transient(_)));
+        assert!(matches!(outcome, JobOutcome::Done(())));
+        assert!(run.calls.lock().unwrap().is_empty());
         assert!(matches!(
             run.port.delivered.lock().unwrap().as_slice(),
             [(1, DispatchOutcome(Verdict::Failed(settled)))]
@@ -1550,10 +1514,9 @@ mod tests {
         let run = probe_run();
         let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotSubmitted);
         let ctx = JobContext {
-            claim_seq: 9,
             attempt: 1,
             max_attempts: 5,
-            ..JobContext::default()
+            ..ctx_with_claim_seq(9)
         };
 
         let failure = StandaloneJob::perform(&job, &ctx, &run.input)

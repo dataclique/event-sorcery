@@ -998,17 +998,14 @@ before the settlement deadline after the retry delay.
   the claim count and schedules another run with backoff. Exhausting the attempt
   budget or reporting a terminal failure sends standalone and keyed jobs to
   `Dead`. Routed entity jobs remain runnable for delivery and enter `Dead`
-  only after origin acceptance. Historical entity jobs defer if rejection
-  delivery fails. On retry exhaustion they attempt delivery once before
-  entering `Dead`, even if delivery fails.
+  only after origin acceptance.
 - `JobOutcome::Defer` records `Rescheduled`, preserves the attempt count and
   resets the claim count. Waiting for an external result is not a failure.
 - A crash before settlement can consume a claim without recording an attempt.
   When eligible work has exhausted `max_claims`, the next claim decision records
   `Dead` with `DeadReason::Abandoned` instead of starting another run, except
   for entity dispatches with a recorded route. These seal abandonment for
-  delivery to the origin. Historical jobs without a route go directly to `Dead`
-  without guaranteed origin delivery.
+  delivery to the origin.
 - A succeeded or dead job is not runnable. Terminal history remains available
   for reconciliation. A dead job does not stop later jobs of the same kind.
 
@@ -1047,9 +1044,9 @@ exhaustion. Delivery-only claims may exceed the
 execution claim limit. They MUST retry only the sealed verdict, never submit or
 reconcile the operation, and may acknowledge it only under the current fence.
 
-Historical enqueues without a route retain the original protocol. They deliver
-before acknowledgement and reconcile again after interruption. Upgrading a
-worker does not create a verdict for an outstanding historical job.
+Native entity workers MUST claim only entity execution and delivery routes.
+They MUST NOT infer an origin from an unrouted job's kind or payload. Historical
+events remain replayable, but replay does not grant entity execution rights.
 
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
 duplicate settlement behavior, and submit/reconcile routing remain normative.

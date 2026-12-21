@@ -55,9 +55,9 @@ not proof of acceptance. Retain the verdict and use the refusal backoff.
 
 ### Delivery-only claims
 
-Historical jobs without a route retain direct abandonment, so their origins
-may remain in flight. For routed entity jobs, seal exhaustion of attempts or
-claims as a dead-letter verdict for the origin. Allow delivery-only claims past the
+Only a persisted entity route authorizes native entity execution. Replay does
+not infer one from the payload. Seal exhaustion of attempts or claims as a
+dead-letter verdict for the origin. Allow delivery-only claims past the
 execution limit until the origin accepts the verdict. This changes the
 [abandonment rule](../SPEC.md#retry-deferral-and-recovery): a crash on the last
 claim no longer strands a sealed verdict. A persistently refusing origin
