@@ -114,6 +114,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keyed_workers_leave_unreserved_candidates_for_ordinary_claims() {
+        let runtime = JobRuntime::build(SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        })
+        .await
+        .unwrap();
+
+        let ordinary = JobId::new();
+        runtime
+            .enqueue_job_payload(
+                ordinary,
+                Receipt::KIND.to_owned(),
+                serde_json::to_value(Receipt(ordinary)).unwrap(),
+                0,
+            )
+            .await
+            .unwrap();
+        runtime.dispatch::<Receipt>(9, 7).await.unwrap();
+        run_claim(runtime.clone(), Submit, SystemTime::now()).await;
+        let event_sorcery::JobClaimResult::Claimed(job) = runtime
+            .claim_job(ordinary, "ordinary", 2_000_000_000_000, 1000, 50)
+            .await
+            .unwrap()
+        else {
+            panic!("ordinary job must remain runnable");
+        };
+
+        assert!(job.handle.is_first_execution());
+    }
+
+    #[tokio::test]
     async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
         use JobStatus::{Rejected, Succeeded};
 

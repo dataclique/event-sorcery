@@ -345,7 +345,15 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     return crate::ClaimDecision::Skip;
                 }
 
-                plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims, adapter)
+                plan_claim(
+                    job_id,
+                    read,
+                    worker,
+                    now_ms,
+                    lease_ms,
+                    max_claims,
+                    |route| adapter.accepts(route),
+                )
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
@@ -472,7 +480,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
         use SettlementVerdict::{Applied, Fenced, Rejected, Transient, Unconfirmed};
 
-        let settled = settled_outcome(&command);
+        let settled = settled_outcome(&command, None);
 
         let deadline = Instant::now()
             .checked_add(SETTLEMENT_TIMEOUT)
@@ -605,7 +613,7 @@ struct JobPoller<Backend: EventBackend> {
 impl<Backend: EventBackend> JobPoller<Backend> {
     /// Claims one candidate through the shared facade claim, reusing this
     /// worker's stable identity rather than minting one per attempt.
-    async fn claim_one(
+    async fn claim_one<J: StandaloneJob>(
         &self,
         job_id: JobId,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
@@ -617,7 +625,7 @@ impl<Backend: EventBackend> JobPoller<Backend> {
                 || self.clock.now().timestamp_millis(),
                 lease_millis(self.config.lease_duration),
                 self.config.max_claims,
-                ClaimAdapter::Native,
+                J::CLAIM_ADAPTER,
             )
             .await?;
         match result {
@@ -788,7 +796,7 @@ fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
                     continue;
                 }
             };
-            match backend.claim_one(job_id).await {
+            match backend.claim_one::<J>(job_id).await {
                 Ok(JobClaimResult::Claimed(claimed)) => {
                     if let Some(task) = build_task::<J>(claimed, &backend.config) {
                         return Some((Some(task), backend));
@@ -1313,7 +1321,7 @@ async fn ack<Backend: EventBackend>(
         None => ack_command(config, clock, ctx, plan)?,
     };
 
-    let settled = settled_outcome(&command);
+    let settled = settled_outcome(&command, ctx.route.as_ref());
 
     let deadline = Instant::now()
         .checked_add(config.settlement_timeout)
@@ -1390,6 +1398,8 @@ enum SettledOutcome {
     Succeeded,
     /// The job did not succeed, so a re-claimer repeating it is expected.
     Unsuccessful,
+    /// Another claim owns delivery of an already durable decision.
+    Delivery,
 }
 
 async fn settlement_attempt<Backend: EventBackend>(
@@ -1439,21 +1449,35 @@ where
     }
 }
 
-fn settled_outcome(command: &JobCommand) -> SettledOutcome {
+fn settled_outcome(command: &JobCommand, route: Option<&Route>) -> SettledOutcome {
+    use crate::job::Verdict::Success;
     use JobCommand::{Kill, Record, Reschedule, RetrySchedule, Succeed};
+    use SettledOutcome::{Delivery, Succeeded, Unsuccessful};
 
+    if matches!(route, Some(Route::Delivery(_))) {
+        return Delivery;
+    }
     match command {
-        Succeed { .. } | Record { .. } => SettledOutcome::Succeeded,
-        RetrySchedule { .. } | Reschedule { .. } | Kill { .. } => SettledOutcome::Unsuccessful,
+        Succeed { .. }
+        | Record {
+            verdict: Success(_),
+            ..
+        } => Succeeded,
+        Record { .. } | RetrySchedule { .. } | Reschedule { .. } | Kill { .. } => Unsuccessful,
     }
 }
 
 fn report_fenced_settlement(job_id: JobId, settled: SettledOutcome) {
+    use SettledOutcome::{Delivery, Succeeded, Unsuccessful};
+
     match settled {
-        SettledOutcome::Succeeded => {
+        Delivery => {
+            warn!(%job_id, "delivery fenced; a re-claimer owns the sealed verdict");
+        }
+        Succeeded => {
             error!(%job_id, "DOUBLE-EXECUTION RISK: job succeeded but a re-claimer owns the outcome");
         }
-        SettledOutcome::Unsuccessful => {
+        Unsuccessful => {
             warn!(%job_id, "settlement fenced; a re-claimer owns the outcome");
         }
     }
@@ -1600,6 +1624,50 @@ mod tests {
 
     use super::*;
     use crate::job::Label;
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn fenced_diagnostics_distinguish_execution_from_delivery() {
+        use crate::job::ClaimId;
+        use crate::job::JobCommand::{Record, Succeed};
+        use crate::job::Route::{Delivery, Entity};
+        use crate::job::Verdict::{Rejected, Success};
+
+        let record = |verdict| Record {
+            claim_id: ClaimId::new(),
+            verdict,
+        };
+
+        let success = Success(serde_json::Value::Null);
+        let rejection = Rejected(serde_json::Value::Null);
+        let ack = Succeed {
+            claim_id: ClaimId::new(),
+        };
+
+        for (command, route, level, message) in [
+            (record(success), Entity, "ERROR", "DOUBLE-EXECUTION RISK"),
+            (
+                record(rejection.clone()),
+                Entity,
+                "WARN",
+                "settlement fenced",
+            ),
+            (ack, Delivery(rejection), "WARN", "delivery fenced"),
+        ] {
+            let id = JobId::new();
+            report_fenced_settlement(id, settled_outcome(&command, Some(&route)));
+            logs_assert(|lines| {
+                let field = format!("job_id={id}");
+                if lines.iter().any(|line| {
+                    line.contains(level) && line.contains(message) && line.contains(&field)
+                }) {
+                    Ok(())
+                } else {
+                    Err(format!("expected {level} {message} for {field}: {lines:?}"))
+                }
+            });
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn settlement_does_not_retry_if_worker_resumes_past_deadline() {

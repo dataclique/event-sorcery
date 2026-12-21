@@ -1020,11 +1020,17 @@ submission; `Indeterminate` requires deferral.
 
 ### Routed jobs
 
-New entity dispatches and `JobRuntime::dispatch` record a route. They require
-native workers to settle typed results. `poll_jobs` can list these candidates,
-but the language-neutral `claim_job` returns `JobClaimResult::Skipped` without
-consuming a claim or abandoning the job. Lightweight standalone enqueues and
-historical jobs without a route remain eligible for ordinary claims.
+Native entity jobs created by `Effect::Dispatch` and keyed jobs created by
+`JobRuntime::dispatch` record a route. Only a matching native worker can claim
+these jobs. A keyed worker MUST NOT execute an unrouted payload, even when the
+kind and payload match. `poll_jobs` can list routed candidates, but the
+language-neutral `claim_job` returns `JobClaimResult::Skipped` without consuming
+a claim or abandoning the job.
+
+`OpaqueCommitRequest::with_job` commits a binding's `JobSeed` atomically with
+its events but records no route. These jobs use ordinary settlement without a
+sealed verdict or guaranteed origin delivery. Lightweight standalone enqueues
+and historical jobs without a route also remain eligible for ordinary claims.
 
 Keyed requests and generated payloads MUST survive a JSON round trip unchanged
 before reservation. Workers MUST check the same property for typed success and

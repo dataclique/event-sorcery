@@ -63,6 +63,10 @@ pub trait StandaloneJob: Serialize + DeserializeOwned + Send + 'static {
     /// used to route a job to the worker that runs it.
     const KIND: &'static str;
 
+    /// Settlement protocol supported by this worker. Ordinary jobs need no override.
+    #[doc(hidden)]
+    const CLAIM_ADAPTER: ClaimAdapter = ClaimAdapter::Ordinary;
+
     /// Message for reporting exhausted retries, selected explicitly by the implementation.
     const TERMINAL_FAILURE_MSG: &'static str;
 
@@ -570,9 +574,60 @@ pub(crate) enum JobError {
     /// The claim is current but cannot settle this stage with the given command.
     #[error("unsupported settlement for the current job stage")]
     UnsupportedSettlement,
+    /// The verdict cannot be read back from the durable event or queue row.
+    #[error("invalid persisted verdict: {0}")]
+    InvalidVerdict(String),
     /// No further execution claims fit the persisted counter.
     #[error("job claim counter overflow")]
     ClaimOverflow,
+}
+
+impl JobState {
+    fn accepts_dead_letter(&self, reason: &DeadReason) -> bool {
+        use DeadReason::{Abandoned, RetriesExhausted};
+        use JobState::{Claimed, Pending};
+        use Route::{Delivery, Keyed};
+        use Verdict::{Exhausted, Rejected};
+
+        match (self, reason) {
+            (Pending { route: None, .. } | Claimed { route: None, .. }, _)
+            | (
+                Claimed {
+                    route: Some(Keyed { .. }),
+                    ..
+                },
+                RetriesExhausted,
+            )
+            | (
+                Claimed {
+                    route: Some(Delivery(Rejected(_))),
+                    ..
+                },
+                DeadReason::Rejected,
+            ) => true,
+            (
+                Pending {
+                    route: Some(Keyed { .. }),
+                    claims,
+                    ..
+                }
+                | Claimed {
+                    route: Some(Keyed { .. }),
+                    claims,
+                    ..
+                },
+                Abandoned,
+            ) => *claims > 0,
+            (
+                Claimed {
+                    route: Some(Delivery(Exhausted { reason: sealed, .. })),
+                    ..
+                },
+                _,
+            ) => sealed == reason,
+            _ => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -598,7 +653,7 @@ impl EventSourced for JobState {
                 kind,
                 payload,
                 run_at,
-            } => Some(Self::Pending {
+            } if !matches!(route, Some(Route::Delivery(_))) => Some(Self::Pending {
                 route: route.clone(),
                 kind: kind.clone(),
                 payload: payload.clone(),
@@ -647,10 +702,12 @@ impl EventSourced for JobState {
                 },
             ) => Claimed {
                 route: match (route, exhaustion) {
-                    (Some(Entity), Some(DeadReason::Abandoned)) => Some(Delivery(Exhausted {
-                        reason: DeadReason::Abandoned,
-                        detail: "claim budget exhausted".to_owned(),
-                    })),
+                    (Some(Entity), Some(DeadReason::Abandoned)) if *claims > 0 => {
+                        Some(Delivery(Exhausted {
+                            reason: DeadReason::Abandoned,
+                            detail: "claim budget exhausted".to_owned(),
+                        }))
+                    }
                     (_, None) => route.clone(),
                     (_, Some(_)) => return Ok(None),
                 },
@@ -782,38 +839,13 @@ impl EventSourced for JobState {
                 attempt: *attempt,
                 claims: 0,
             },
-            (
-                Pending {
-                    kind,
-                    route,
-                    claims,
-                    ..
-                }
-                | Claimed {
-                    kind,
-                    route,
-                    claims,
-                    ..
-                },
-                JobEvent::Dead { reason, .. },
-            ) => {
-                use DeadReason::{Abandoned, RetriesExhausted};
-
-                let allowed = match (entity, route, reason) {
-                    (_, Some(Keyed { .. }), Abandoned) => *claims > 0,
-                    (_, None, _)
-                    | (Claimed { .. }, Some(Keyed { .. }), RetriesExhausted)
-                    | (Claimed { .. }, Some(Delivery(Rejected(_))), DeadReason::Rejected) => true,
-                    (Claimed { .. }, Some(Delivery(Exhausted { reason: sealed, .. })), _) => {
-                        sealed == reason
-                    }
-                    _ => false,
-                };
-
-                return Ok(allowed.then(|| Dead {
+            (Pending { kind, .. } | Claimed { kind, .. }, JobEvent::Dead { reason, .. })
+                if entity.accepts_dead_letter(reason) =>
+            {
+                Dead {
                     kind: kind.clone(),
                     reason: reason.clone(),
-                }));
+                }
             }
             // Any other event for this state is a corrupt stream; surface it
             // loudly rather than silently no-op.
@@ -907,8 +939,25 @@ impl EventSourced for JobState {
             _ => return Err(JobError::UnsupportedSettlement),
         };
 
+        if matches!(event, Completed { .. } | VerdictSealed { .. }) {
+            let invalid = |error: serde_json::Error| JobError::InvalidVerdict(error.to_string());
+            checked_json(&event).map_err(invalid)?;
+            if matches!(event, VerdictSealed { .. }) {
+                let next = Self::evolve(self, &event)?.ok_or(JobError::UnsupportedSettlement)?;
+                checked_json(&Lifecycle::Live(next)).map_err(invalid)?;
+            }
+        }
+
         Ok(crate::Effect::Events(vec![event]))
     }
+}
+
+/// Check the full envelope: the JSON text decoder counts the enclosing objects
+/// against its recursion limit, unlike deserialization from an in-memory value.
+fn checked_json<T: Serialize>(value: &T) -> serde_json::Result<String> {
+    let text = serde_json::to_string(value)?;
+    serde_json::from_str::<serde_json::Value>(&text)?;
+    Ok(text)
 }
 
 /// The strongly-typed success payload of a claim, handed back to the worker (and
@@ -1103,11 +1152,29 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
     }
 }
 
-/// Only native workers can settle jobs with a recorded route.
+/// Selects the durable stages a worker can settle before it acquires a lease.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) enum ClaimAdapter {
+pub enum ClaimAdapter {
+    /// Lightweight standalone jobs and language-neutral consumers.
     Ordinary,
-    Native,
+    /// Native entity dispatches, including historical unrouted jobs.
+    Entity,
+    /// Native registered handlers with a reserved operation key.
+    Keyed,
+}
+
+impl ClaimAdapter {
+    pub(crate) fn accepts(self, route: Option<&Route>) -> bool {
+        use ClaimAdapter::{Entity, Keyed, Ordinary};
+
+        matches!(
+            (self, route),
+            (Ordinary | Entity, None)
+                | (Entity, Some(Route::Entity | Route::Delivery(_)))
+                | (Keyed, Some(Route::Keyed { .. }))
+        )
+    }
 }
 
 /// Decides what a claim transaction should do, given the row it re-read in-txn.
@@ -1120,7 +1187,7 @@ pub(crate) fn plan_claim(
     now_ms: i64,
     lease_ms: i64,
     max_claims: u32,
-    adapter: ClaimAdapter,
+    accepts: impl FnOnce(Option<&Route>) -> bool,
 ) -> ClaimDecision<WonClaim> {
     use JobState::{Claimed, Dead, Done, Pending};
 
@@ -1170,7 +1237,7 @@ pub(crate) fn plan_claim(
         Done { .. } | Dead { .. } => return ClaimDecision::Skip,
     };
 
-    if route.is_some() && matches!(adapter, ClaimAdapter::Ordinary) {
+    if !accepts(route.as_ref()) {
         return ClaimDecision::Skip;
     }
 
@@ -1291,16 +1358,14 @@ pub(crate) fn enqueued_event(request: &EnqueueRequest) -> Result<SerializedEvent
 /// Builds the seed `job_queue_projection` projection payload (version 1) for an enqueue:
 /// `Lifecycle::Live(Pending)`.
 pub(crate) fn pending_seed_payload(request: &EnqueueRequest) -> Result<String, JobStoreError> {
-    Ok(serde_json::to_string(&Lifecycle::Live(
-        JobState::Pending {
-            route: request.route.clone(),
-            kind: request.kind.clone(),
-            payload: request.payload.clone(),
-            run_at: instant_from_millis(request.run_at_ms)?,
-            attempt: 0,
-            claims: 0,
-        },
-    ))?)
+    Ok(checked_json(&Lifecycle::Live(JobState::Pending {
+        route: request.route.clone(),
+        kind: request.kind.clone(),
+        payload: request.payload.clone(),
+        run_at: instant_from_millis(request.run_at_ms)?,
+        attempt: 0,
+        claims: 0,
+    }))?)
 }
 
 /// A dispatched job awaiting flush at the next commit, produced only by
@@ -1519,6 +1584,89 @@ mod tests {
             let ctx = JobContext::default();
             ctx.record(outcome).unwrap();
             assert!(matches!(ctx.verdict.get(), Some(Err(_))));
+        }
+    }
+
+    #[test]
+    fn replay_cannot_start_with_delivery_or_abandonment() {
+        use JobEvent::{Claimed, Enqueued};
+        use Route::{Delivery, Entity};
+
+        let enqueue = |route| Enqueued {
+            route: Some(route),
+            kind: JobKind::new("receipt"),
+            payload: serde_json::Value::Null,
+            run_at: at(0),
+        };
+
+        let pending = JobState::originate(&enqueue(Entity)).unwrap();
+        let abandonment = Claimed {
+            exhaustion: Some(DeadReason::Abandoned),
+            worker: WorkerId::new("worker"),
+            claim_id: ClaimId::new(),
+            lease_until: at(10),
+        };
+
+        assert!(JobState::evolve(&pending, &abandonment).unwrap().is_none());
+        let delivery = Delivery(Verdict::Success(serde_json::Value::Null));
+        assert!(JobState::originate(&enqueue(delivery)).is_none());
+    }
+
+    fn deep_value() -> serde_json::Value {
+        use serde_json::Value::{Array, Null};
+
+        (0..126).fold(Null, |value, _| Array(vec![value]))
+    }
+
+    #[test]
+    fn enqueue_rejects_unreadable_json_envelopes() {
+        use serde_json::Value::Null;
+
+        for (request, payload) in [(deep_value(), Null), (Null, deep_value())] {
+            let seed = EnqueueRequest {
+                route: Some(Route::Keyed {
+                    key: DispatchKey("receipt".to_owned()),
+                    request,
+                }),
+                job_id: JobId::new(),
+                kind: JobKind::new("receipt"),
+                payload,
+                run_at_ms: 0,
+            };
+
+            assert!(matches!(
+                pending_seed_payload(&seed),
+                Err(JobStoreError::Encode(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_verdict_envelopes_cannot_settle_a_claim() {
+        use Route::{Entity, Keyed};
+
+        for stage in [
+            Entity,
+            Keyed {
+                key: DispatchKey("receipt".to_owned()),
+                request: serde_json::Value::Null,
+            },
+        ] {
+            let mut state = claimed("worker", 1);
+            let JobState::Claimed { route, .. } = &mut state else {
+                panic!("expected a claim");
+            };
+
+            *route = Some(stage);
+            let record = JobCommand::Record {
+                claim_id: ClaimId("worker".to_owned()),
+                verdict: Verdict::Success(deep_value()),
+            };
+
+            assert!(matches!(
+                state.transition(record).await,
+                Err(JobError::InvalidVerdict(_))
+            ));
         }
     }
 
@@ -1798,7 +1946,7 @@ mod tests {
                 101_000 + version * 10,
                 1,
                 1,
-                ClaimAdapter::Native,
+                |route| ClaimAdapter::Entity.accepts(route),
             )
             else {
                 panic!("delivery remains runnable past the execution cap");

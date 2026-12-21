@@ -362,7 +362,7 @@ fn decode_history<J: KeyedJob>(
     use JobEvent::{Completed, Dead, Enqueued};
     use JobStatus::{Exhausted, Pending, Rejected, Succeeded};
     use LoadError::InvalidHistory;
-    use Verdict::{Rejected as Rejection, Success};
+    use Verdict::Success;
 
     let mut events = events.into_iter().enumerate().map(|(offset, row)| {
         let event: JobEvent = serde_json::from_value(row.payload)?;
@@ -408,7 +408,7 @@ fn decode_history<J: KeyedJob>(
                 verdict: Success(value),
             } => Succeeded(serde_json::from_value(value)?),
             Completed {
-                verdict: Rejection(value),
+                verdict: Verdict::Rejected(value),
             } => Rejected(serde_json::from_value(value)?),
             Dead {
                 reason: DeadReason::Rejected,
@@ -436,6 +436,7 @@ impl<Payload: KeyedJob, Handler: JobHandler<Payload>> StandaloneJob
     type Output = ();
     type Error = Payload::Error;
 
+    const CLAIM_ADAPTER: crate::ClaimAdapter = crate::ClaimAdapter::Keyed;
     const KIND: &'static str = Payload::KIND;
     const WORKER_NAME: &'static str = Payload::KIND;
     const TERMINAL_FAILURE_MSG: &'static str = "Keyed job failed after retries";

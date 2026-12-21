@@ -36,15 +36,9 @@ pub fn plan_test_claim(
     use crate::ClaimDecision::{Abandon, Claim, Skip};
 
     let worker = crate::job::WorkerId::new("conformance");
-    match crate::job::plan_claim(
-        job_id,
-        read,
-        &worker,
-        now_ms,
-        lease_ms,
-        max_claims,
-        crate::job::ClaimAdapter::Native,
-    ) {
+    match crate::job::plan_claim(job_id, read, &worker, now_ms, lease_ms, max_claims, |_| {
+        true
+    }) {
         Claim {
             event,
             payload,

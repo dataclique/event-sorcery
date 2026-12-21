@@ -152,8 +152,9 @@ pub use engine::{
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
 pub use job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
-    JobStoreError, Label, PreparedJobRenewal, PreparedPendingJobs, StandaloneJob, plan_job_renewal,
+    ClaimAdapter, DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement,
+    JobSettlementFoldError, JobStoreError, Label, PreparedJobRenewal, PreparedPendingJobs,
+    StandaloneJob, plan_job_renewal,
 };
 pub use job_backend::{
     Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,
