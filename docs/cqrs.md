@@ -135,6 +135,13 @@ rejection or prove that the operation never ran. Reusing the key recovers the
 same job without restarting it. Reconcile the external effect using the saved
 job ID before authorizing replacement work.
 
+For entity jobs, `DispatchFailure::Rejected` records a business rejection.
+`DispatchFailure::DeadLettered` can mean that a worker submitted the operation
+and crashed before recording its result. Dispatching again from `Failed` gives
+the replacement a new job ID and starts with `submit`, not `reconcile`.
+Reconcile the previous job ID first or reuse a business operation key that the
+external service deduplicates across dispatches.
+
 Run a native worker for each routed entity or keyed job kind. Ordinary callers
 can see these jobs in `poll_jobs`, but `claim_job` skips them because ordinary
 acknowledgement cannot settle a typed result.

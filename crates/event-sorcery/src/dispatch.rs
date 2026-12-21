@@ -761,13 +761,14 @@ impl<J: Job> StandaloneJob for J {
             return Ok(deliver_recorded(self, ctx, wrapped, verdict).await);
         }
 
+        let handler = ctx.handler_context();
         let outcome = if ctx.is_first_execution() {
-            self.submit(ctx, &wrapped.input).await
+            self.submit(&handler, &wrapped.input).await
         } else {
-            match self.reconcile(ctx, &wrapped.input).await {
+            match self.reconcile(&handler, &wrapped.input).await {
                 Ok(Reconciliation::Settled(output)) => Ok(JobOutcome::Done(output)),
                 Ok(Reconciliation::Indeterminate(delay)) => return Ok(JobOutcome::Defer(delay)),
-                Ok(Reconciliation::NotSubmitted) => self.submit(ctx, &wrapped.input).await,
+                Ok(Reconciliation::NotSubmitted) => self.submit(&handler, &wrapped.input).await,
                 Err(failure) => Err(failure),
             }
         };
@@ -1210,6 +1211,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     enum ProbeSubmit {
+        NestedThenFail,
         Succeed,
         RejectTerminal,
         FailTransient,
@@ -1240,24 +1242,31 @@ mod tests {
             1
         }
 
-        fn submit(
+        async fn submit(
             &self,
-            _ctx: &JobContext,
+            ctx: &JobContext,
             input: &Self::Input,
-        ) -> impl Future<Output = Result<JobOutcome<String>, JobFailure<OrderRejected>>> + Send
-        {
-            poll_fn(move |_| {
-                input.lock().unwrap().push("submit");
-                Poll::Ready(match self.submit {
-                    ProbeSubmit::Succeed => Ok(JobOutcome::Done("submitted".to_string())),
-                    ProbeSubmit::RejectTerminal => Err(JobFailure::Terminal(OrderRejected {
-                        reason: "no funds".to_string(),
-                    })),
-                    ProbeSubmit::FailTransient => Err(JobFailure::Transient(OrderRejected {
-                        reason: "timeout".to_string(),
-                    })),
-                })
-            })
+        ) -> Result<JobOutcome<String>, JobFailure<OrderRejected>> {
+            use ProbeSubmit::{FailTransient, NestedThenFail, RejectTerminal, Succeed};
+
+            input.lock().unwrap().push("submit");
+            match self.submit {
+                NestedThenFail => {
+                    let wrapped = JobInput::new((), Arc::new(RecordingPort::default()));
+                    let nested = StandaloneJob::perform(&place(), ctx, &wrapped).await?;
+                    assert!(matches!(nested, JobOutcome::Done(())));
+                    Err(JobFailure::Transient(OrderRejected {
+                        reason: "outer failure".to_owned(),
+                    }))
+                }
+                Succeed => Ok(JobOutcome::Done("submitted".to_string())),
+                RejectTerminal => Err(JobFailure::Terminal(OrderRejected {
+                    reason: "no funds".to_string(),
+                })),
+                FailTransient => Err(JobFailure::Transient(OrderRejected {
+                    reason: "timeout".to_string(),
+                })),
+            }
         }
 
         fn reconcile(
@@ -1284,6 +1293,17 @@ mod tests {
     struct RecordingPort {
         delivered: std::sync::Mutex<Vec<(u64, DispatchOutcome<ProbeJob>)>>,
         unavailable: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl OriginPort<PlaceOrder> for RecordingPort {
+        async fn deliver(
+            &self,
+            _: &u64,
+            _: DispatchOutcome<PlaceOrder>,
+        ) -> Result<(), OriginDeliveryError> {
+            panic!("nested execution must not deliver")
+        }
     }
 
     #[async_trait]
@@ -1339,6 +1359,20 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, JobOutcome::Done(())));
+    }
+
+    #[tokio::test]
+    async fn nested_success_cannot_settle_a_failed_outer_execution() {
+        let run = probe_run();
+        let job = probe(ProbeSubmit::NestedThenFail, ProbeVerdict::NotSubmitted);
+        let ctx = ctx_with_claim_seq(2);
+        let result = StandaloneJob::perform(&job, &ctx, &run.input).await;
+
+        assert!(
+            matches!(result, Err(JobFailure::Transient(error)) if error.reason == "outer failure")
+        );
+        assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
+        assert!(ctx.verdict.get().is_none());
     }
 
     #[tokio::test]

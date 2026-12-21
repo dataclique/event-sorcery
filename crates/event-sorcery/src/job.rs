@@ -168,7 +168,46 @@ pub struct JobContext {
     pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<serde_json::Error>>>>,
 }
 
+/// Compare both storage representations before publishing a typed value. PostgreSQL
+/// JSONB expands exponent notation, which can turn a float into an integer.
+pub(crate) fn survives_storage<T: DeserializeOwned + PartialEq>(
+    value: &T,
+    encoded: &serde_json::Value,
+) -> serde_json::Result<bool> {
+    use serde_json::Value::{Array, Bool, Null, Number, Object, String};
+
+    fn expand_exponents(json: &mut serde_json::Value) -> serde_json::Result<()> {
+        match json {
+            Array(items) => items.iter_mut().try_for_each(expand_exponents)?,
+            Object(fields) => fields.values_mut().try_for_each(expand_exponents)?,
+            Number(number) if number.is_f64() && number.to_string().contains('e') => {
+                let float = serde_json::from_value::<f64>(Number(number.clone()))?;
+                *json = serde_json::from_str(&float.to_string())?;
+            }
+            Null | Bool(_) | Number(_) | String(_) => {}
+        }
+        Ok(())
+    }
+
+    let mut stored: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(encoded)?)?;
+    if stored != *encoded || serde_json::from_value::<T>(stored.clone())? != *value {
+        return Ok(false);
+    }
+
+    expand_exponents(&mut stored)?;
+    Ok(stored == *encoded || serde_json::from_value::<T>(stored)? == *value)
+}
+
 impl JobContext {
+    /// Application code may call another job with this context. Never give it the
+    /// acknowledgement slot shared by the worker and the top-level adapter.
+    pub(crate) fn handler_context(&self) -> Self {
+        Self {
+            verdict: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     /// Transfer a typed decision to the claim's acknowledgement layer.
     pub(crate) fn record<
         Output: PartialEq + Serialize + DeserializeOwned,
@@ -185,7 +224,7 @@ impl JobContext {
             value: &T,
         ) -> serde_json::Result<serde_json::Value> {
             let encoded = serde_json::to_value(value)?;
-            if serde_json::from_value::<T>(encoded.clone())? != *value {
+            if !survives_storage(value, &encoded)? {
                 return Err(serde::ser::Error::custom(
                     "verdict changed during serialization",
                 ));
@@ -1599,6 +1638,15 @@ mod tests {
             ctx.record(outcome).unwrap();
             assert!(matches!(ctx.verdict.get(), Some(Err(error)) if error.is_data()));
         }
+    }
+
+    #[test]
+    fn jsonb_normalization_cannot_change_a_sealed_verdict() {
+        let ctx = JobContext::default();
+        let value = serde_json::json!({"samples": [1e18]});
+        ctx.record::<_, ()>(Ok(JobOutcome::Done(value))).unwrap();
+
+        assert!(matches!(ctx.verdict.get(), Some(Err(error)) if error.is_data()));
     }
 
     #[test]

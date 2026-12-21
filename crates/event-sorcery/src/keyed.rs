@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::{
     DispatchKey, ErasedJob, JobEvent, JobKind, JobState, PendingPush, Route, Verdict,
+    survives_storage,
 };
 use crate::{
     CompactionPolicy, Effect, EventSourced, JobDispatch, Label, Lifecycle, Never, Nil,
@@ -106,9 +107,24 @@ pub enum LoadError {
     /// Reading the retained job stream failed.
     #[error(transparent)]
     Storage(#[from] PersistenceError),
-    /// Persisted data does not match the registered job codec.
-    #[error(transparent)]
-    Decode(#[from] serde_json::Error),
+    /// The lookup key could not be encoded.
+    #[error("could not encode dispatch key")]
+    EncodeKey(#[from] serde_json::Error),
+    /// Unreadable lifecycle envelope.
+    #[error("job {0} could not decode event at sequence {1}")]
+    DecodeEvent(JobId, usize, #[source] serde_json::Error),
+    /// Unreadable caller terms.
+    #[error("job {0} could not decode request at sequence 1")]
+    DecodeRequest(JobId, #[source] serde_json::Error),
+    /// Unreadable generated job.
+    #[error("job {0} could not decode payload at sequence 1")]
+    DecodePayload(JobId, #[source] serde_json::Error),
+    /// Unreadable successful result.
+    #[error("job {0} could not decode success at sequence {1}")]
+    DecodeSuccess(JobId, usize, #[source] serde_json::Error),
+    /// Unreadable business rejection.
+    #[error("job {0} could not decode rejection at sequence {1}")]
+    DecodeRejection(JobId, usize, #[source] serde_json::Error),
     /// The retained stream skipped a required event.
     #[error("job {id} expected event {expected}, found {actual}")]
     SequenceGap {
@@ -293,14 +309,14 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         }
 
         let terms = serde_json::to_value(&request)?;
-        if serde_json::from_value::<J::Request>(terms.clone()).map_err(InvalidRequest)? != request {
+        if !survives_storage(&request, &terms).map_err(InvalidRequest)? {
             return Err(LossyRequest);
         }
 
         let id = JobId::new();
         let generated = J::generate(&key, &request, id);
         let payload = serde_json::to_value(&generated)?;
-        if serde_json::from_value::<J>(payload.clone()).map_err(InvalidPayload)? != generated {
+        if !survives_storage(&generated, &payload).map_err(InvalidPayload)? {
             return Err(LossyPayload);
         }
 
@@ -405,7 +421,8 @@ fn decode_history<J: KeyedJob>(
     };
     use JobStatus::{Exhausted, Pending, Rejected, Succeeded};
     use LoadError::{
-        Apply, InvalidMetadata, InvalidOrigin, InvalidTransition, MissingEvents, MissingVerdict,
+        Apply, DecodeEvent, DecodePayload, DecodeRejection, DecodeRequest, DecodeSuccess,
+        InvalidMetadata, InvalidOrigin, InvalidTransition, MissingEvents, MissingVerdict,
         ReservationMismatch, SequenceGap,
     };
     use Verdict::Success;
@@ -419,7 +436,8 @@ fn decode_history<J: KeyedJob>(
             });
         }
 
-        let event: JobEvent = serde_json::from_value(row.payload)?;
+        let event: JobEvent = serde_json::from_value(row.payload)
+            .map_err(|source| DecodeEvent(id, expected, source))?;
 
         if row.aggregate_id != id.to_string()
             || row.aggregate_type != JobState::AGGREGATE_TYPE
@@ -460,10 +478,16 @@ fn decode_history<J: KeyedJob>(
         status = match event {
             Completed {
                 verdict: Success(value),
-            } => Succeeded(serde_json::from_value(value)?),
+            } => Succeeded(
+                serde_json::from_value(value)
+                    .map_err(|source| DecodeSuccess(id, sequence, source))?,
+            ),
             Completed {
                 verdict: Verdict::Rejected(value),
-            } => Rejected(serde_json::from_value(value)?),
+            } => Rejected(
+                serde_json::from_value(value)
+                    .map_err(|source| DecodeRejection(id, sequence, source))?,
+            ),
             Dead {
                 reason: DeadReason::Rejected,
                 ..
@@ -484,10 +508,10 @@ fn decode_history<J: KeyedJob>(
     Ok((
         RecoveredJob {
             id,
-            payload: serde_json::from_value(payload)?,
+            payload: serde_json::from_value(payload).map_err(|source| DecodePayload(id, source))?,
             status,
         },
-        serde_json::from_value(request)?,
+        serde_json::from_value(request).map_err(|source| DecodeRequest(id, source))?,
     ))
 }
 
@@ -515,13 +539,14 @@ impl<Payload: KeyedJob, Handler: JobHandler<Payload>> StandaloneJob
         use JobOutcome::{Defer, Done};
         use Reconciliation::{Indeterminate, NotSubmitted, Settled};
 
+        let execution = ctx.handler_context();
         let outcome = if ctx.is_first_execution() {
-            handler.submit(&self.0, ctx).await
+            handler.submit(&self.0, &execution).await
         } else {
-            match handler.reconcile(&self.0, ctx).await {
+            match handler.reconcile(&self.0, &execution).await {
                 Ok(Settled(output)) => Ok(Done(output)),
                 Ok(Indeterminate(delay)) => Ok(Defer(delay)),
-                Ok(NotSubmitted) => handler.submit(&self.0, ctx).await,
+                Ok(NotSubmitted) => handler.submit(&self.0, &execution).await,
                 Err(error) => Err(error),
             }
         };

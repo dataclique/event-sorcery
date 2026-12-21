@@ -711,6 +711,10 @@ pub async fn run_job<J: StandaloneJob>(
     ctx: JobContext,
     input: Data<Arc<J::Input>>,
 ) -> Result<JobOutcome<J::Output>, JobFailure<J::Error>> {
+    if matches!(J::CLAIM_ADAPTER, ClaimAdapter::Ordinary) {
+        return job.perform(&ctx.handler_context(), &input).await;
+    }
+
     job.perform(&ctx, &input).await
 }
 

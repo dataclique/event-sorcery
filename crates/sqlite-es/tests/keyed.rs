@@ -152,6 +152,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_retained_values_identify_job_sequence_and_codec() {
+        use event_sorcery::LoadError;
+
+        for (view, sequence, stage) in [
+            (
+                "CREATE TEMP VIEW events AS SELECT aggregate_type, aggregate_id, sequence, \
+              event_type, event_version, metadata, \
+              json_replace(payload, '$.Enqueued.payload', json('false')) AS payload FROM main.events",
+                1,
+                "payload",
+            ),
+            (
+                "CREATE TEMP VIEW events AS SELECT aggregate_type, aggregate_id, sequence, \
+              event_type, event_version, metadata, \
+              json_replace(payload, '$.Completed.verdict.Success', json('false')) AS payload FROM main.events",
+                5,
+                "success",
+            ),
+        ] {
+            let pool = create_test_pool().await.unwrap();
+            let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+                .await
+                .unwrap();
+            let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+                panic!("expected a new dispatch");
+            };
+
+            let now = SystemTime::now();
+            run_claim(runtime.clone(), Submit, now).await;
+            run_claim(
+                runtime.clone(),
+                Recover(Ok(42)),
+                now + Duration::from_secs(61),
+            )
+            .await;
+
+            // Replace a retained value only in the reader's view, not the event store.
+            sqlx::query(view).execute(&pool).await.unwrap();
+            let Err(error) = runtime.load::<Receipt>(&9).await else {
+                panic!("expected malformed {stage}");
+            };
+
+            use LoadError::{DecodePayload, DecodeSuccess};
+
+            let (id, source) = match (sequence, error) {
+                (1, DecodePayload(id, source)) | (5, DecodeSuccess(id, 5, source)) => (id, source),
+                (_, other) => panic!("unexpected {stage} error: {other:?}"),
+            };
+
+            assert_eq!(id, job.id);
+            assert!(source.is_data(), "{source}");
+        }
+    }
+
+    #[tokio::test]
     async fn missing_claim_identifies_the_gap_in_retained_history() {
         use event_sorcery::LoadError;
 
@@ -500,6 +555,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn different_kinds_recover_independently_under_the_same_key() {
+        use Dispatch::Created;
+
+        let backend = SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        };
+        let runtime = JobRuntime::build(backend).await.unwrap();
+        let Created(first) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+            panic!("expected a new receipt");
+        };
+
+        let Created(second) = runtime.dispatch::<Candidate>(9, None).await.unwrap() else {
+            panic!("distinct kinds must reserve independently");
+        };
+
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            runtime.load::<Receipt>(&9).await.unwrap().unwrap().id,
+            first.id
+        );
+        assert_eq!(
+            runtime.load::<Candidate>(&9).await.unwrap().unwrap().id,
+            second.id
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_retries_recover_the_committed_identifiers() {
         use Dispatch::{Created, Existing};
 
@@ -522,7 +604,16 @@ mod tests {
 
         assert_eq!(original.id, retry.id);
         assert_eq!(original.payload, retry.payload);
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'job_key'), \
+                    (SELECT count(*) FROM events WHERE aggregate_type = 'job'), \
+                    (SELECT count(*) FROM job_queue_projection)",
+        )
+        .fetch_one(&backend.pool)
+        .await
+        .unwrap();
 
+        assert_eq!(counts, (1, 1, 1));
         let restarted = JobRuntime::build(backend).await.unwrap();
         let loaded = restarted.load::<Receipt>(&9).await.unwrap().unwrap();
         assert_eq!(loaded.id, original.id);

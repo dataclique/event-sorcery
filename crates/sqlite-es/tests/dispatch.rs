@@ -118,7 +118,7 @@ mod tests {
     }
 
     impl Job for PlaceOrder {
-        type Input = ();
+        type Input = Arc<std::sync::Mutex<Vec<&'static str>>>;
         type Output = String;
         type Error = OrderRejected;
         type Origin = Desk;
@@ -137,10 +137,12 @@ mod tests {
         fn submit(
             &self,
             _ctx: &JobContext,
-            _input: &(),
+            calls: &Self::Input,
         ) -> impl Future<Output = Result<JobOutcome<String>, JobFailure<OrderRejected>>> + Send
         {
             use JobFailure::{Terminal, Transient};
+
+            calls.lock().unwrap().push("submit");
 
             let error = || OrderRejected {
                 reason: "unavailable".to_owned(),
@@ -155,9 +157,10 @@ mod tests {
         fn reconcile(
             &self,
             _ctx: &JobContext,
-            _input: &(),
+            calls: &Self::Input,
         ) -> impl Future<Output = Result<Reconciliation<String>, JobFailure<OrderRejected>>> + Send
         {
+            calls.lock().unwrap().push("reconcile");
             ready(Ok(Reconciliation::Settled("reconciled".to_string())))
         }
     }
@@ -200,6 +203,76 @@ mod tests {
         }
     }
 
+    struct Hanging;
+
+    #[async_trait::async_trait]
+    impl OriginPort<PlaceOrder> for Hanging {
+        async fn deliver(
+            &self,
+            _: &u64,
+            _: DispatchOutcome<PlaceOrder>,
+        ) -> Result<(), OriginDeliveryError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
+        use std::time::SystemTime;
+
+        let pool = create_test_pool().await.unwrap();
+        let backend = SqliteBackend { pool: pool.clone() };
+        let origin = StoreBuilder::<Desk, _>::with_backend(backend.clone())
+            .build()
+            .await
+            .unwrap();
+
+        origin.send(&7, DeskCommand::Place(place())).await.unwrap();
+        let now = SystemTime::now();
+        let config = JobWorkerConfig {
+            max_attempts: 1,
+            max_claims: 1,
+            execution_timeout: Duration::from_millis(100),
+            ..JobWorkerConfig::default()
+        };
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let worker = build_supervised_worker!(runtime, config.clone(), Clock::from_fn(move || now.into()), {
+            PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), Arc::new(Hanging))
+        });
+
+        timeout(
+            Duration::from_secs(5),
+            worker.run_with_signal(wait_for_version(&pool, 5)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let later = now + config.delivery.retry_delay;
+        let runtime = JobRuntime::build(backend).await.unwrap();
+        let worker = build_supervised_worker!(runtime, config, Clock::from_fn(move || later.into()), {
+            PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), origin.clone())
+        });
+
+        timeout(
+            Duration::from_secs(5),
+            worker.run_with_signal(wait_for_version(&pool, 7)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let DispatchedJob::Confirmed(order) = origin.load(&7).await.unwrap().unwrap().order else {
+            panic!("expected sealed confirmation after timeout");
+        };
+
+        assert_eq!(*calls.lock().unwrap(), ["submit"]);
+        assert_eq!(order.output(), "filled");
+        assert_eq!(order.attempts(), 1);
+    }
+
     #[tokio::test]
     async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
         use DispatchFailure::{DeadLettered, Rejected};
@@ -225,7 +298,7 @@ mod tests {
             };
             let runtime = JobRuntime::build(backend.clone()).await.unwrap();
             let worker = build_supervised_worker!(runtime, config.clone(), Clock::from_fn(move || now.into()), {
-                PlaceOrder => JobInput::<PlaceOrder>::new((), Arc::new(Offline))
+                PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), Arc::new(Offline))
             });
 
             timeout(
@@ -239,7 +312,7 @@ mod tests {
             let runtime = JobRuntime::build(backend).await.unwrap();
             let later = now + config.delivery.retry_delay;
             let worker = build_supervised_worker!(runtime, config, Clock::from_fn(move || later.into()), {
-                PlaceOrder => JobInput::<PlaceOrder>::new((), origin.clone())
+                PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), origin.clone())
             });
 
             timeout(
@@ -349,7 +422,7 @@ mod tests {
             let acknowledged = Arc::clone(&finished);
             let monitor = build_supervised_worker!(
                 runtime, JobWorkerConfig::default(), Clock::system(),
-                {PlaceOrder => JobInput::<PlaceOrder>::new((), desk_store.clone())}
+                {PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), desk_store.clone())}
             )
             .on_event(move |_context, event| {
                 if matches!(event, Event::Success(_)) {
