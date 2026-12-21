@@ -84,5 +84,9 @@ The index and verdicts consume storage for the lifetime of the job history.
 Upgrade readers and workers before enabling new writes. Old readers cannot
 safely resume streams containing the new events. Deploy native workers for
 routed entity and keyed jobs. The ordinary claim interface skips these jobs
-even when polling lists them. External calls still need
-stable idempotency keys: a crash can precede the verdict commit.
+even when polling lists them. External calls still need stable idempotency
+keys: a crash can precede the verdict commit.
+
+The C ABI and Haskell binding still expose only ordinary jobs. Extending the
+shared protocol to support [routed jobs](../SPEC.md#routed-jobs) is deferred,
+not a decision to give foreign workers weaker recovery guarantees.

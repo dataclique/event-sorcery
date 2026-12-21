@@ -47,6 +47,12 @@ Data Clique Software Design FZCO maintains the open-source
 [`dataclique/event-sorcery`](https://github.com/dataclique/event-sorcery)
 repository. The Haskell binding uses the SQLite C ABI.
 
+**Job recovery:** Non-Rust bindings currently lag behind Rust. Haskell can
+commit a job with its originating events, but it cannot yet persist a verdict
+separately from delivery. If a worker crashes before notifying the aggregate,
+its replacement cannot rely on the engine to retry only that notification.
+Use a Rust worker for [routed jobs](SPEC.md#routed-jobs).
+
 The public API is still evolving.
 
 ## Event retention

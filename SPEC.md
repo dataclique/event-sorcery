@@ -955,9 +955,10 @@ settle. First execution versus reconciliation still depends on the claim, not on
 the number of renewals. The ABI MAY encode these values as an opaque claim
 handle, but MUST NOT replace them with a newly invented token model.
 
-Apalis remains the native Rust worker host. A foreign-language worker adapter
-may poll and settle jobs through the facade, but it MUST invoke the same claim,
-renewal, and settlement operations as the Apalis backend.
+Apalis remains the native Rust worker host. For each supported job protocol,
+foreign workers MUST use the same engine operations for claims, renewal and
+settlement as the Apalis backend. See [Routed jobs](#routed-jobs) for the
+current binding limitation.
 
 #### Enqueue and execution
 
@@ -1027,10 +1028,17 @@ kind and payload match. `poll_jobs` can list routed candidates, but the
 language-neutral `claim_job` returns `JobClaimResult::Skipped` without consuming
 a claim or abandoning the job.
 
-`OpaqueCommitRequest::with_job` commits a binding's `JobSeed` atomically with
-its events but records no route. These jobs use ordinary settlement without a
-sealed verdict or guaranteed origin delivery. Lightweight standalone enqueues
-and historical jobs without a route also remain eligible for ordinary claims.
+**Deferred binding parity.** Non-Rust bindings, including Haskell, do not yet
+support routed jobs. `OpaqueCommitRequest::with_job` commits a binding's
+`JobSeed` atomically with its events but records no route. These jobs use
+ordinary settlement without a durable verdict separate from origin delivery.
+Lightweight standalone enqueues and historical jobs without a route also
+remain eligible for ordinary claims.
+
+When bindings support routed jobs, they MUST provide the same recovery
+guarantees as Rust. After the engine records an entity job's verdict, a
+replacement worker MUST retry only delivery, even after the execution limit.
+It MUST NOT submit or reconcile the external operation again.
 
 Before reservation, keyed requests and generated payloads MUST round-trip
 unchanged through the owned JSON values used for recovery. Workers MUST apply
@@ -1302,8 +1310,9 @@ migration. This is a Rust source-compatibility change, not a change to persisted
 data, the C ABI, or runtime choices. Test-only const-generic defaults remain
 permitted.
 
-The native worker remains Apalis-hosted. Its adapter consumes the same facade
-claim and settlement operations exported to foreign bindings.
+The Apalis adapter and foreign bindings share the ordinary claim and
+settlement operations. The facade does not yet export the additional
+operations for [routed jobs](#routed-jobs).
 
 ## Haskell binding
 
@@ -1405,7 +1414,9 @@ SQLite engine. There is deliberately no Haskell production mock backend.
 Cross-binding tests MUST prove that equivalent Rust and Haskell domain
 operations produce equivalent stored behavior and error identities through the
 same engine. For jobs, compare atomic enqueue, claims and settlement under the
-shared ordinary protocol. Native routed settlement has no `JobSeed` equivalent.
+shared ordinary protocol. When routed jobs are available through the C ABI,
+also compare recovery after a crash between recording a verdict and notifying
+the origin, including rejection of stale claims.
 
 ### Benchmarks
 
