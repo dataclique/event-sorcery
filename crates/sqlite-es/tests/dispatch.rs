@@ -194,28 +194,32 @@ mod tests {
             )))
         ));
 
-        let runtime = JobRuntime::build(backend).await.unwrap();
-        let finished = Arc::new(Notify::new());
-        let acknowledged = Arc::clone(&finished);
-        let monitor = build_supervised_worker!(
-            runtime, JobWorkerConfig::default(), Clock::system(),
-            {PlaceOrder => JobInput::<PlaceOrder>::new((), desk_store.clone())}
-        )
-        .on_event(move |_context, event| {
-            if matches!(event, Event::Success(_)) {
-                acknowledged.notify_one();
-            }
-        });
-        timeout(
-            Duration::from_secs(5),
-            monitor.run_with_signal(async move {
-                finished.notified().await;
-                Ok::<(), std::io::Error>(())
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        // Interrupt after the first successful claim. The second worker must deliver
+        // the original output, not the distinct value returned by reconciliation.
+        for _ in 0..2 {
+            let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+            let finished = Arc::new(Notify::new());
+            let acknowledged = Arc::clone(&finished);
+            let monitor = build_supervised_worker!(
+                runtime, JobWorkerConfig::default(), Clock::system(),
+                {PlaceOrder => JobInput::<PlaceOrder>::new((), desk_store.clone())}
+            )
+            .on_event(move |_context, event| {
+                if matches!(event, Event::Success(_)) {
+                    acknowledged.notify_one();
+                }
+            });
+            timeout(
+                Duration::from_secs(5),
+                monitor.run_with_signal(async move {
+                    finished.notified().await;
+                    Ok::<(), std::io::Error>(())
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
 
         let event_types: Vec<String> = sqlx::query_scalar(
             "SELECT event_type
@@ -227,7 +231,16 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(event_types, ["JobEnqueued", "JobClaimed", "JobSucceeded"]);
+        assert_eq!(
+            event_types,
+            [
+                "JobEnqueued",
+                "JobClaimed",
+                "JobVerdictSealed",
+                "JobClaimed",
+                "JobSucceeded"
+            ]
+        );
 
         let settled = desk_store.load(&7).await.unwrap().unwrap();
         let DispatchedJob::Confirmed(settled_order) = &settled.order else {

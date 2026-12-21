@@ -733,6 +733,8 @@ fn delivery_deferral(ctx: &JobContext, delivery_error: &OriginDeliveryError) -> 
 
 /// Every [`Job`] is a [`StandaloneJob`] whose execution is the
 /// submit/reconcile routing plus verdict delivery (ADR-0008/0009).
+/// New entity dispatches seal the verdict before a delivery-only claim.
+/// The following single-claim protocol applies to historical enqueues.
 ///
 /// The first execution runs [`submit`](Job::submit); every later one runs
 /// [`reconcile`](Job::reconcile) first and only re-submits on an explicit
@@ -762,6 +764,12 @@ impl<J: Job> StandaloneJob for J {
         ctx: &JobContext,
         wrapped: &JobInput<J>,
     ) -> Result<JobOutcome<()>, JobFailure<J::Error>> {
+        use crate::job::Route::{Delivery, Entity};
+
+        if let Some(Delivery(verdict)) = &ctx.route {
+            return Ok(deliver_recorded(self, ctx, wrapped, verdict).await);
+        }
+
         let outcome = if ctx.is_first_execution() {
             self.submit(ctx, &wrapped.input).await
         } else {
@@ -772,6 +780,10 @@ impl<J: Job> StandaloneJob for J {
                 Err(failure) => Err(failure),
             }
         };
+
+        if matches!(ctx.route, Some(Entity)) {
+            return ctx.record(outcome);
+        }
 
         let attempts = ctx.attempt() + 1;
         match outcome {
@@ -824,6 +836,61 @@ impl<J: Job> StandaloneJob for J {
                 Err(JobFailure::Transient(domain_error))
             }
         }
+    }
+}
+
+async fn deliver_recorded<J: Job>(
+    job: &J,
+    ctx: &JobContext,
+    input: &JobInput<J>,
+    verdict: &crate::job::Verdict,
+) -> JobOutcome<()> {
+    use crate::job::Verdict::{Exhausted, Rejected, Success};
+    use DispatchFailure::DeadLettered;
+    use JobOutcome::{Defer, Done};
+
+    let attempts = if matches!(
+        verdict,
+        Exhausted {
+            reason: DeadReason::Abandoned,
+            ..
+        }
+    ) {
+        ctx.attempt()
+    } else if let Some(count) = ctx.attempt().checked_add(1) {
+        count
+    } else {
+        error!(job_id = %ctx.job_id(), "verdict attempt count overflow");
+        return Defer(ctx.delivery.refused_backoff);
+    };
+
+    let id = ctx.job_id();
+    let decoded = match verdict {
+        Success(value) => serde_json::from_value(value.clone())
+            .map(|output| DispatchOutcome::confirmed(id, output, attempts)),
+        Rejected(value) => serde_json::from_value(value.clone())
+            .map(|error| DispatchOutcome::failed(id, DispatchFailure::Rejected(error), attempts)),
+        Exhausted { reason, detail } => Ok(DispatchOutcome::failed(
+            id,
+            DeadLettered {
+                reason: reason.clone(),
+                detail: detail.clone(),
+            },
+            attempts,
+        )),
+    };
+
+    let outcome = match decoded {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            error!(%id, ?error, "sealed verdict could not be decoded");
+            return Defer(ctx.delivery.refused_backoff);
+        }
+    };
+
+    match input.origin.deliver(&job.origin_id(), outcome).await {
+        Ok(()) => Done(()),
+        Err(error) => Defer(delivery_deferral(ctx, &error)),
     }
 }
 

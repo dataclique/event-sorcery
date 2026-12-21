@@ -386,6 +386,7 @@ impl JobSeed {
         run_at_ms: i64,
     ) -> Self {
         Self(EnqueueRequest {
+            route: None,
             job_id,
             kind: crate::job::JobKind::new(kind),
             payload,

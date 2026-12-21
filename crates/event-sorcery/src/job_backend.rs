@@ -44,8 +44,8 @@ use indexed_query::{Cmp, Order, Predicate, Term, Value};
 use crate::dispatch::DeliveryPolicy;
 use crate::job::{
     DeadReason, EnqueueRequest, JobCommand, JobContext, JobError, JobFailure, JobId, JobKind,
-    JobOutcome, JobState, JobStoreError, StandaloneJob, WorkerId, enqueue_request, enqueued_event,
-    pending_seed_payload, plan_claim,
+    JobOutcome, JobState, JobStoreError, Route, StandaloneJob, WorkerId, enqueue_request,
+    enqueued_event, pending_seed_payload, plan_claim,
 };
 use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
 use crate::projection::MaterializedView;
@@ -91,6 +91,7 @@ impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
 /// and event sequence remain the event-sourced fencing identity.
 #[derive(Debug, Clone)]
 pub struct JobClaimHandle {
+    route: Option<Route>,
     job_id: JobId,
     claim_seq: i64,
     claim_id: crate::job::ClaimId,
@@ -251,6 +252,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         run_at_ms: i64,
     ) -> Result<(), JobRuntimeError<Backend::Error>> {
         let request = EnqueueRequest {
+            route: None,
             job_id,
             kind: JobKind::new(kind),
             payload,
@@ -340,6 +342,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         Ok(match outcome {
             Won(won) => JobClaimResult::Claimed(ClaimedJob {
                 handle: JobClaimHandle {
+                    route: won.route,
                     job_id,
                     claim_seq: won.claim_seq,
                     claim_id: won.claim_id,
@@ -631,6 +634,8 @@ fn build_task<J: StandaloneJob>(claimed: ClaimedJob, config: &JobWorkerConfig) -
     let task = TaskBuilder::new(job)
         .data(InitialLeaseDeadline(handle.lease_until_ms))
         .data(JobContext {
+            route: handle.route,
+            verdict: Arc::default(),
             job_id,
             claim_seq: handle.claim_seq,
             claim_id: handle.claim_id,
@@ -1271,7 +1276,15 @@ async fn ack<Backend: EventBackend>(
     ctx: &JobContext,
     plan: AckPlan,
 ) -> Result<(), BoxDynError> {
-    let command = ack_command(config, clock, ctx, plan)?;
+    let command = match ctx.verdict.get() {
+        Some(Ok(verdict)) => JobCommand::Record {
+            claim_id: ctx.claim_id.clone(),
+            verdict: verdict.clone(),
+        },
+        Some(Err(error)) => return Err(format!("could not encode job verdict: {error}").into()),
+        None => ack_command(config, clock, ctx, plan)?,
+    };
+
     let settled = settled_outcome(&command);
 
     let deadline = Instant::now()
@@ -1399,11 +1412,11 @@ where
 }
 
 fn settled_outcome(command: &JobCommand) -> SettledOutcome {
+    use JobCommand::{Kill, Record, Reschedule, RetrySchedule, Succeed};
+
     match command {
-        JobCommand::Succeed { .. } => SettledOutcome::Succeeded,
-        JobCommand::RetrySchedule { .. }
-        | JobCommand::Reschedule { .. }
-        | JobCommand::Kill { .. } => SettledOutcome::Unsuccessful,
+        Succeed { .. } | Record { .. } => SettledOutcome::Succeeded,
+        RetrySchedule { .. } | Reschedule { .. } | Kill { .. } => SettledOutcome::Unsuccessful,
     }
 }
 
@@ -1424,6 +1437,13 @@ fn ack_command(
     ctx: &JobContext,
     plan: AckPlan,
 ) -> Result<JobCommand, JobScheduleError> {
+    if matches!(ctx.route, Some(Route::Delivery(_))) && matches!(plan, AckPlan::Failed(_)) {
+        return Ok(JobCommand::Reschedule {
+            claim_id: ctx.claim_id.clone(),
+            run_at: schedule_time(clock, ctx.delivery.retry_delay)?,
+        });
+    }
+
     let error_text = match plan {
         AckPlan::Succeeded => {
             return Ok(JobCommand::Succeed {

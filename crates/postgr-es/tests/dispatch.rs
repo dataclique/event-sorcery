@@ -295,7 +295,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     });
     timeout(
         Duration::from_secs(5),
-        monitor.run_with_signal(wait_for_queue_version(&pool, &job_key, 6)),
+        monitor.run_with_signal(wait_for_queue_version(&pool, &job_key, 8)),
     )
     .await
     .unwrap()
@@ -325,6 +325,8 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
             "JobClaimed",
             "JobClaimed",
             "JobRescheduled",
+            "JobClaimed",
+            "JobVerdictSealed",
             "JobClaimed",
             "JobSucceeded"
         ]

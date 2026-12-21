@@ -968,6 +968,15 @@ neither the command nor the job partially published. Standalone
 their own transaction. They cannot make a previous event or external effect
 atomic with the enqueue.
 
+`JobRuntime::dispatch` reserves a key within one job kind and commits its
+job ID, immutable request, generated payload and queue seed atomically. Reusing
+that key with equal terms returns the original ID and payload, including after
+restart. Different terms conflict. `JobRuntime::load` reads retained history,
+not the polling row. It distinguishes absence from failure, pending work, typed
+success, definitive rejection and operational exhaustion. Historical success
+without output MUST NOT be interpreted as a typed result. Workers bind concrete
+handlers at registration. Ordinary pollers need no output codec.
+
 A poll identifies candidates, not owners. The backend MUST recheck eligibility
 inside the claim transaction. A pending job is eligible when its scheduled time
 arrives. A claimed job becomes eligible only after its recorded deadline. SQLite
@@ -992,7 +1001,8 @@ before the settlement deadline after the retry delay.
   resets the claim count. Waiting for an external result is not a failure.
 - A crash before settlement can consume a claim without recording an attempt.
   When eligible work has exhausted `max_claims`, the next claim decision records
-  `Dead` with `DeadReason::Abandoned` instead of starting another run.
+  `Dead` with `DeadReason::Abandoned` instead of starting another run, except
+  for entity dispatches, which seal abandonment for delivery to the origin.
 - A succeeded or dead job is not runnable. Terminal history remains available
   for reconciliation. A dead job does not stop later jobs of the same kind.
 
@@ -1005,6 +1015,11 @@ reconcile a later claim before submitting again. `NotSubmitted` permits another
 submission; `Indeterminate` requires deferral.
 
 ### Entity-scoped dispatch
+
+The current claim MUST record the verdict before origin delivery, including
+rejection and operational exhaustion. Delivery-only claims may exceed the
+execution claim limit. They MUST retry only the sealed verdict, never submit or
+reconcile the operation, and may acknowledge it only under the current fence.
 
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
 duplicate settlement behavior, and submit/reconcile routing remain normative.
