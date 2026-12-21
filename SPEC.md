@@ -996,9 +996,11 @@ before the settlement deadline after the retry delay.
 
 - A recorded transient failure consumes an attempt. `RetryScheduled` preserves
   the claim count and schedules another run with backoff. Exhausting the attempt
-  budget or reporting a terminal failure ends execution. Routed entity jobs
-  remain runnable for delivery and enter `Dead` only after origin acceptance.
-  Other jobs enter `Dead` immediately.
+  budget or reporting a terminal failure sends standalone and keyed jobs to
+  `Dead`. Routed entity jobs remain runnable for delivery and enter `Dead`
+  only after origin acceptance. Historical entity jobs defer if rejection
+  delivery fails. On retry exhaustion they attempt delivery once before
+  entering `Dead`, even if delivery fails.
 - `JobOutcome::Defer` records `Rescheduled`, preserves the attempt count and
   resets the claim count. Waiting for an external result is not a failure.
 - A crash before settlement can consume a claim without recording an attempt.
@@ -1014,9 +1016,9 @@ A handler can run more than once, or not at all if every claim expires before
 execution and the claim budget runs out. A crash can separate an external
 success from its durable acknowledgement. Consumers MUST deduplicate by a stable
 operation key. `JobContext::job_id` is stable across retries of one job, not
-across separate enqueues of the same business operation. For entity jobs,
-reconcile a later claim before submitting again. `NotSubmitted` permits another
-submission; `Indeterminate` requires deferral.
+across separate enqueues of the same business operation. On later execution
+claims, keyed and entity workers MUST reconcile before submitting again. Only
+`NotSubmitted` permits another submission. `Indeterminate` requires deferral.
 
 ### Routed jobs
 

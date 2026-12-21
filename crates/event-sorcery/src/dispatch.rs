@@ -751,7 +751,7 @@ impl<J: Job> StandaloneJob for J {
     type Output = ();
     type Error = J::Error;
 
-    const CLAIM_ADAPTER: crate::ClaimAdapter = crate::ClaimAdapter::Entity;
+    const CLAIM_ADAPTER: crate::job::ClaimAdapter = crate::job::ClaimAdapter::Entity;
     const WORKER_NAME: &'static str = <J as Job>::WORKER_NAME;
     const KIND: &'static str = <J as Job>::KIND;
     const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";

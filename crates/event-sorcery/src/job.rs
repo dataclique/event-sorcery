@@ -45,6 +45,12 @@ const JOB_EVENT_VERSION: &str = "1.0";
 /// is no command commit to ride and no entity waiting on the outcome. A job
 /// an ENTITY kicks off implements [`crate::Job`] instead (submit/reconcile +
 /// verdict delivery) and is dispatched from a command handler.
+///
+/// Ordinary implementations cannot select the entity settlement protocol.
+/// ```compile_fail
+/// use event_sorcery::ClaimAdapter;
+/// const ADAPTER: ClaimAdapter = ClaimAdapter::Entity;
+/// ```
 pub trait StandaloneJob: Serialize + DeserializeOwned + Send + 'static {
     /// Dependency bundle injected into [`perform`](StandaloneJob::perform).
     type Input: Send + Sync + 'static;

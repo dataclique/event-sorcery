@@ -436,7 +436,7 @@ impl<Payload: KeyedJob, Handler: JobHandler<Payload>> StandaloneJob
     type Output = ();
     type Error = Payload::Error;
 
-    const CLAIM_ADAPTER: crate::ClaimAdapter = crate::ClaimAdapter::Keyed;
+    const CLAIM_ADAPTER: crate::job::ClaimAdapter = crate::job::ClaimAdapter::Keyed;
     const KIND: &'static str = Payload::KIND;
     const WORKER_NAME: &'static str = Payload::KIND;
     const TERMINAL_FAILURE_MSG: &'static str = "Keyed job failed after retries";

@@ -163,6 +163,29 @@ pub enum JobSettlementResult {
     Fenced,
 }
 
+/// An aggregate rejection that prevents a native worker from completing its claim.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerSettlementError {
+    /// The event or queue envelope cannot be decoded after persistence.
+    #[error("job {job_id} produced an unreadable verdict: {source}")]
+    InvalidVerdict {
+        /// Job whose verdict was rejected.
+        job_id: JobId,
+        /// Original aggregate rejection.
+        #[source]
+        source: BoxDynError,
+    },
+    /// The aggregate refused a different non-fencing settlement command.
+    #[error("job {job_id} refused settlement: {source}")]
+    Rejected {
+        /// Job whose settlement was refused.
+        job_id: JobId,
+        /// Original aggregate rejection.
+        #[source]
+        source: BoxDynError,
+    },
+}
+
 /// Infrastructure failures from the language-neutral job facade.
 #[derive(Debug, thiserror::Error)]
 pub enum JobRuntimeError<BackendError> {
@@ -764,13 +787,43 @@ impl<J: StandaloneJob, Backend: EventBackend> BackendConfig for EventStoreBacken
     }
 }
 
+/// Preserve the exact ordering key even when a queue id is malformed.
+struct QueueCursor(String);
+
+/// Prefer the oldest due work. If a full page yields no task, walk the eligible
+/// rows by unique id so an incompatible prefix cannot hide other routes.
+enum PollPage {
+    Oldest,
+    ById { after: Option<QueueCursor> },
+}
+
 fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
     poller: JobPoller<Backend>,
 ) -> BoxStream<'static, Task<J>> {
-    stream::unfold(poller, |backend| async move {
+    use PollPage::{ById, Oldest};
+
+    stream::unfold((poller, Oldest), |(backend, page)| async move {
         let now_ms = backend.clock.now().timestamp_millis();
-        let predicate = poll_predicate(J::KIND, now_ms);
-        let order = poll_order();
+        let mut predicate = poll_predicate(J::KIND, now_ms);
+        let order = match &page {
+            Oldest => poll_order(),
+            ById { after } => {
+                if let Some(QueueCursor(id)) = after {
+                    for group in &mut predicate.any_of {
+                        group.push(Term {
+                            column: "view_id".to_owned(),
+                            cmp: Cmp::Gt,
+                            value: Some(Value::Text(id.clone())),
+                        });
+                    }
+                }
+                Order {
+                    column: "view_id".to_owned(),
+                    ascending: true,
+                }
+            }
+        };
+
         let candidates = match backend
             .runtime
             .queue
@@ -781,8 +834,21 @@ fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
             Err(error) => {
                 warn!(?error, kind = J::KIND, "job poll failed; idling");
                 sleep(backend.config.poll_interval).await;
-                return Some((None, backend));
+                return Some((None, (backend, page)));
             }
+        };
+
+        let next = if !candidates.is_empty()
+            && i64::try_from(candidates.len()) == Ok(backend.config.scan_limit)
+        {
+            match page {
+                Oldest => ById { after: None },
+                ById { .. } => ById {
+                    after: candidates.last().cloned().map(QueueCursor),
+                },
+            }
+        } else {
+            Oldest
         };
 
         for view_id in candidates {
@@ -799,7 +865,7 @@ fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
             match backend.claim_one::<J>(job_id).await {
                 Ok(JobClaimResult::Claimed(claimed)) => {
                     if let Some(task) = build_task::<J>(claimed, &backend.config) {
-                        return Some((Some(task), backend));
+                        return Some((Some(task), (backend, Oldest)));
                     }
                 }
                 // An abandoned dead-letter freed the slot; contended/skip move on.
@@ -814,7 +880,7 @@ fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
         }
 
         sleep(backend.config.poll_interval).await;
-        Some((None, backend))
+        Some((None, (backend, next)))
     })
     .filter_map(|task| async move { task })
     .boxed()
@@ -1365,8 +1431,22 @@ where
             }
             Unconfirmed(error) => return Err(error),
             Rejected(error) => {
-                error!(?error, %job_id, "ack rejected by the job aggregate; giving up");
-                return Ok(());
+                use WorkerSettlementError::InvalidVerdict;
+
+                let refusal = match error {
+                    AggregateError::UserError(LifecycleError::Apply(JobError::InvalidVerdict(
+                        _,
+                    ))) => InvalidVerdict {
+                        job_id,
+                        source: Box::new(error),
+                    },
+                    _ => WorkerSettlementError::Rejected {
+                        job_id,
+                        source: Box::new(error),
+                    },
+                };
+
+                return Err(Box::new(refusal));
             }
         }
     }

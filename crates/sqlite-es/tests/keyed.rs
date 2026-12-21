@@ -93,13 +93,20 @@ mod tests {
     ) {
         let finished = Arc::new(Notify::new());
         let acknowledged = Arc::clone(&finished);
-        let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || now.into()), {
-            Registered<Receipt, Handler> => handler
-        }).on_event(move |_, event| {
-            if matches!(event, Event::Success(_)) {
-                acknowledged.notify_one();
-            }
-        });
+        let config = JobWorkerConfig {
+            scan_limit: 1,
+            ..JobWorkerConfig::default()
+        };
+
+        let monitor =
+            build_supervised_worker!(runtime, config, Clock::from_fn(move || now.into()), {
+                Registered<Receipt, Handler> => handler
+            })
+            .on_event(move |_, event| {
+                if matches!(event, Event::Success(_)) {
+                    acknowledged.notify_one();
+                }
+            });
 
         timeout(
             Duration::from_secs(5),
@@ -205,7 +212,7 @@ mod tests {
         const KIND: &'static str = "candidate";
         type Key = u64;
         type Request = Option<Option<u32>>;
-        type Output = ();
+        type Output = serde_json::Value;
         type Error = InvalidReceipt;
 
         fn generate(_: &u64, request: &Self::Request, _: JobId) -> Self {
@@ -217,6 +224,69 @@ mod tests {
                 _ => Valid,
             }
         }
+    }
+
+    struct DeepOutput;
+
+    impl JobHandler<Candidate> for DeepOutput {
+        fn submit(
+            &self,
+            _: &Candidate,
+            _: &JobContext,
+        ) -> impl Future<Output = Result<JobOutcome<serde_json::Value>, JobFailure<InvalidReceipt>>> + Send
+        {
+            use serde_json::Value::{Array, Null};
+
+            ready(Ok(JobOutcome::Done(
+                (0..126).fold(Null, |value, _| Array(vec![value])),
+            )))
+        }
+
+        fn reconcile(
+            &self,
+            _: &Candidate,
+            _: &JobContext,
+        ) -> impl Future<
+            Output = Result<Reconciliation<serde_json::Value>, JobFailure<InvalidReceipt>>,
+        > + Send {
+            forbidden("only the initial claim should run")
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_settlement_reports_worker_error_instead_of_success() {
+        use Event::{Error, Success};
+        use event_sorcery::WorkerSettlementError;
+
+        let runtime = JobRuntime::build(SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        })
+        .await
+        .unwrap();
+
+        let Dispatch::Created(job) = runtime.dispatch::<Candidate>(9, None).await.unwrap() else {
+            panic!("expected a new dispatch");
+        };
+
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let monitor = build_supervised_worker!(runtime.clone(), JobWorkerConfig::default(), Clock::system(), {
+            Registered<Candidate, DeepOutput> => DeepOutput
+        }).on_event(move |_, event| {
+            if matches!(event, Success(_) | Error(_)) {
+                send.send(event.as_error()).unwrap();
+            }
+        });
+
+        timeout(Duration::from_secs(5), monitor.run_with_signal(async move {
+            let error = receive.recv().await.unwrap().expect("worker reported success");
+            assert!(matches!(
+                error.downcast_ref::<WorkerSettlementError>(),
+                Some(WorkerSettlementError::InvalidVerdict { job_id, .. }) if *job_id == job.id
+            ), "{error:?}");
+            Ok::<(), std::io::Error>(())
+        })).await.unwrap().unwrap();
+        let recovered = runtime.load::<Candidate>(&9).await.unwrap().unwrap();
+        assert_eq!(recovered.status, JobStatus::Pending);
     }
 
     #[tokio::test]
