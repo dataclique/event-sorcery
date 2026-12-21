@@ -152,6 +152,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_claim_identifies_the_gap_in_retained_history() {
+        use event_sorcery::LoadError;
+
+        let pool = create_test_pool().await.unwrap();
+        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+            panic!("expected a new dispatch");
+        };
+        run_claim(runtime.clone(), Submit, SystemTime::now()).await;
+
+        // Simulate a partial read without modifying any persisted events.
+        sqlx::query("CREATE TEMP VIEW events AS SELECT * FROM main.events WHERE sequence <> 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            runtime.load::<Receipt>(&9).await,
+            Err(LoadError::SequenceGap { id, expected: 2, actual: 3 }) if id == job.id
+        ));
+    }
+
+    #[tokio::test]
     async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
         use JobStatus::{Rejected, Succeeded};
 

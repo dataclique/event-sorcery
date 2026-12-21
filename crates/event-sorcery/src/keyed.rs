@@ -109,9 +109,44 @@ pub enum LoadError {
     /// Persisted data does not match the registered job codec.
     #[error(transparent)]
     Decode(#[from] serde_json::Error),
-    /// The reservation or referenced job is inconsistent.
-    #[error("invalid dispatch history")]
-    InvalidHistory,
+    /// The retained stream skipped a required event.
+    #[error("job {id} expected event {expected}, found {actual}")]
+    SequenceGap {
+        /// Reserved job.
+        id: JobId,
+        /// Next contiguous sequence.
+        expected: usize,
+        /// Observed sequence.
+        actual: usize,
+    },
+    /// The reservation was absent after the dispatch transaction.
+    #[error("no reservation found after dispatch attempt for job {0}")]
+    MissingReservation(JobId),
+    /// The reservation points to an empty stream.
+    #[error("reserved job {0} has no retained events")]
+    MissingEvents(JobId),
+    /// The event envelope disagrees with the requested stream or decoded event.
+    #[error("job {0} has inconsistent event metadata at sequence {1}")]
+    InvalidMetadata(JobId, usize),
+    /// The initial event does not create a runnable job.
+    #[error("job {0} has an invalid initial event at sequence 1")]
+    InvalidOrigin(JobId),
+    /// The enqueue route, key or kind disagrees with the reservation.
+    #[error("job {0} does not match its reservation at sequence 1")]
+    ReservationMismatch(JobId),
+    /// The event is not legal in the preceding state.
+    #[error("job {0} has an invalid transition at sequence {1}")]
+    InvalidTransition(JobId, usize),
+    /// Applying a retained event failed.
+    #[error("job {0} failed to apply event at sequence {1}: {2}")]
+    Apply(
+        JobId,
+        usize,
+        #[source] Box<dyn std::error::Error + Send + Sync>,
+    ),
+    /// A business rejection was recorded without its typed verdict.
+    #[error("job {0} lacks a rejection verdict at sequence {1}")]
+    MissingVerdict(JobId, usize),
 }
 
 /// Failure to create or recover a dispatch.
@@ -285,7 +320,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         let (job, terms) = self
             .recover::<J>(&index)
             .await?
-            .ok_or(LoadError::InvalidHistory)?;
+            .ok_or(LoadError::MissingReservation(id))?;
         if terms != request {
             return Err(Conflict);
         }
@@ -361,25 +396,36 @@ fn decode_history<J: KeyedJob>(
 ) -> Result<(RecoveredJob<J>, J::Request), LoadError> {
     use JobEvent::{Completed, Dead, Enqueued};
     use JobStatus::{Exhausted, Pending, Rejected, Succeeded};
-    use LoadError::InvalidHistory;
+    use LoadError::{
+        Apply, InvalidMetadata, InvalidOrigin, InvalidTransition, MissingEvents, MissingVerdict,
+        ReservationMismatch, SequenceGap,
+    };
     use Verdict::Success;
 
-    let mut events = events.into_iter().enumerate().map(|(offset, row)| {
+    let mut events = (1..=events.len()).zip(events).map(|(expected, row)| {
+        if row.sequence != expected {
+            return Err(SequenceGap {
+                id,
+                expected,
+                actual: row.sequence,
+            });
+        }
+
         let event: JobEvent = serde_json::from_value(row.payload)?;
+
         if row.aggregate_id != id.to_string()
             || row.aggregate_type != JobState::AGGREGATE_TYPE
-            || Some(row.sequence) != offset.checked_add(1)
             || row.event_type != event.event_type()
             || row.event_version != event.event_version()
         {
-            return Err(InvalidHistory);
+            return Err(InvalidMetadata(id, expected));
         }
 
-        Ok(event)
+        Ok((expected, event))
     });
 
-    let first = events.next().ok_or(InvalidHistory)??;
-    let mut state = JobState::originate(&first).ok_or(InvalidHistory)?;
+    let (_, first) = events.next().ok_or(MissingEvents(id))??;
+    let mut state = JobState::originate(&first).ok_or(InvalidOrigin(id))?;
     let Enqueued {
         kind,
         payload,
@@ -390,19 +436,19 @@ fn decode_history<J: KeyedJob>(
         ..
     } = first
     else {
-        return Err(InvalidHistory);
+        return Err(ReservationMismatch(id));
     };
 
     if stored != *key || kind != JobKind::new(J::KIND) {
-        return Err(InvalidHistory);
+        return Err(ReservationMismatch(id));
     }
 
     let mut status = Pending;
     for event in events {
-        let event = event?;
+        let (sequence, event) = event?;
         state = JobState::evolve(&state, &event)
-            .map_err(|_| InvalidHistory)?
-            .ok_or(InvalidHistory)?;
+            .map_err(|source| Apply(id, sequence, Box::new(source)))?
+            .ok_or(InvalidTransition(id, sequence))?;
         status = match event {
             Completed {
                 verdict: Success(value),
@@ -413,7 +459,7 @@ fn decode_history<J: KeyedJob>(
             Dead {
                 reason: DeadReason::Rejected,
                 ..
-            } => return Err(InvalidHistory),
+            } => return Err(MissingVerdict(id, sequence)),
             Dead { reason, .. } => Exhausted(reason),
             _ => Pending,
         };
