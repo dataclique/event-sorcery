@@ -152,6 +152,9 @@ pub enum LoadError {
 /// Failure to create or recover a dispatch.
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
+    /// The immutable request cannot be decoded during recovery.
+    #[error("encoded request cannot be decoded")]
+    InvalidRequest(#[source] serde_json::Error),
     /// Encoding cannot preserve the immutable request.
     #[error("request changed during serialization")]
     LossyRequest,
@@ -276,7 +279,9 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         request: J::Request,
     ) -> Result<Dispatch<J>, DispatchError> {
         use Dispatch::{Created, Existing};
-        use DispatchError::{Commit, Conflict, InvalidPayload, LossyPayload, LossyRequest};
+        use DispatchError::{
+            Commit, Conflict, InvalidPayload, InvalidRequest, LossyPayload, LossyRequest,
+        };
 
         let index = dispatch_key::<J>(&key)?;
         if let Some((job, terms)) = self.recover::<J>(&index).await? {
@@ -288,7 +293,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         }
 
         let terms = serde_json::to_value(&request)?;
-        if serde_json::from_value::<J::Request>(terms.clone())? != request {
+        if serde_json::from_value::<J::Request>(terms.clone()).map_err(InvalidRequest)? != request {
             return Err(LossyRequest);
         }
 
@@ -394,7 +399,10 @@ fn decode_history<J: KeyedJob>(
     id: JobId,
     events: Vec<SerializedEvent>,
 ) -> Result<(RecoveredJob<J>, J::Request), LoadError> {
-    use JobEvent::{Completed, Dead, Enqueued};
+    use JobEvent::{
+        Claimed, Completed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled,
+        VerdictSealed,
+    };
     use JobStatus::{Exhausted, Pending, Rejected, Succeeded};
     use LoadError::{
         Apply, InvalidMetadata, InvalidOrigin, InvalidTransition, MissingEvents, MissingVerdict,
@@ -461,7 +469,15 @@ fn decode_history<J: KeyedJob>(
                 ..
             } => return Err(MissingVerdict(id, sequence)),
             Dead { reason, .. } => Exhausted(reason),
-            _ => Pending,
+            Claimed { .. } | LeaseRenewed { .. } | Rescheduled { .. } | RetryScheduled { .. } => {
+                Pending
+            }
+            Enqueued { .. }
+            | JobEvent::Succeeded
+            | VerdictSealed { .. }
+            | Completed {
+                verdict: Verdict::Exhausted { .. },
+            } => return Err(InvalidTransition(id, sequence)),
         };
     }
 

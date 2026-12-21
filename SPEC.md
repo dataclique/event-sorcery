@@ -965,8 +965,9 @@ renewal, and settlement operations as the Apalis backend.
 the originating command's events and any snapshot. A failed commit MUST leave
 neither the command nor the job partially published. Standalone
 `JobRuntime::enqueue` and `enqueue_with_delay` commit the job event and row in
-their own transaction. They cannot make a previous event or external effect
-atomic with the enqueue.
+their own transaction. They MUST reject entity and keyed worker types before
+writing because standalone enqueue cannot supply an origin or reserve a key.
+They cannot make a previous event or external effect atomic with the enqueue.
 
 `JobRuntime::dispatch` reserves a key within one job kind and commits its
 job ID, immutable request, generated payload and queue seed atomically. Reusing

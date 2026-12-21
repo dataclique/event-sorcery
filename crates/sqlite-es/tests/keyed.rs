@@ -227,6 +227,24 @@ mod tests {
     }
 
     #[derive(PartialEq, Serialize, Deserialize)]
+    struct RequestProbe;
+
+    #[derive(PartialEq, Eq, Serialize, Deserialize)]
+    struct BorrowedRequest(#[serde(deserialize_with = "borrowed_text")] String);
+
+    impl KeyedJob for RequestProbe {
+        const KIND: &'static str = "request-probe";
+        type Key = u64;
+        type Request = BorrowedRequest;
+        type Output = ();
+        type Error = InvalidReceipt;
+
+        fn generate(_: &u64, _: &Self::Request, _: JobId) -> Self {
+            Self
+        }
+    }
+
+    #[derive(PartialEq, Serialize, Deserialize)]
     enum Candidate {
         Borrowed(#[serde(deserialize_with = "borrowed_text")] String),
         Valid,
@@ -322,12 +340,19 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_codecs_cannot_reserve_a_key_or_enqueue() {
-        use DispatchError::{InvalidPayload, LossyPayload, LossyRequest};
+        use DispatchError::{InvalidPayload, InvalidRequest, LossyPayload, LossyRequest};
 
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
+
+        let request = BorrowedRequest("receipt".to_owned());
+        assert!(matches!(
+            runtime.dispatch::<RequestProbe>(9, request).await,
+            Err(InvalidRequest(error)) if error.is_data()
+        ));
+        assert!(runtime.load::<RequestProbe>(&9).await.unwrap().is_none());
 
         assert!(matches!(
             runtime.dispatch::<Candidate>(9, Some(None)).await,

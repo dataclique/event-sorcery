@@ -544,7 +544,8 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     ///
     /// Contrast the handler-side [`Effect::Dispatch`](crate::Effect), where
     /// the framework enqueues atomically with the `Dispatched` event. Use that
-    /// for entity-kicked jobs; use this for everything else. A standalone
+    /// for entity jobs and [`Self::dispatch`] for keyed jobs. Both routed types
+    /// return [`JobEnqueueError::DispatchRequired`] here. A standalone
     /// enqueue is its own transaction -- NOT atomic with whatever event or poll
     /// prompted it (that has already committed).
     pub async fn enqueue<J: StandaloneJob>(
@@ -571,6 +572,10 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         job: J,
         delay: Option<std::time::Duration>,
     ) -> Result<JobId, JobEnqueueError<Backend::Error>> {
+        if !J::CLAIM_ADAPTER.accepts(None) {
+            return Err(JobEnqueueError::DispatchRequired);
+        }
+
         let request = enqueue_request(&job, delay)?;
         let event = enqueued_event(&request)?;
         let payload = pending_seed_payload(&request)?;
@@ -585,6 +590,9 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
 /// Why a standalone [`JobRuntime::enqueue`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum JobEnqueueError<BackendError> {
+    /// Entity and keyed jobs require a dispatch transaction.
+    #[error("standalone enqueue cannot create a routed job")]
+    DispatchRequired,
     /// The `Enqueued` event or seed payload could not be built (es-side encoding).
     #[error("failed to build the job enqueue payload")]
     Build(#[from] JobStoreError),

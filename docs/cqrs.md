@@ -140,7 +140,9 @@ can see these jobs in `poll_jobs`, but `claim_job` skips them because ordinary
 acknowledgement cannot settle a typed result.
 
 Use a stable, injective `Display` for keys. Keep the kind unique across all
-workers and the request and result codecs compatible with retained events.
+workers. While dispatch history is retained, keep the request, generated
+payload, success and rejection codecs compatible. Recovery decodes the payload
+even for completed jobs.
 `generate` can run for losing contenders, so never submit work there. Implement
 `JobHandler<Receipt>` on the dependency bundle and register
 `Registered<Receipt, Client> => client` with `build_supervised_worker!`. A
