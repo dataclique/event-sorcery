@@ -185,7 +185,7 @@ impl JobContext {
             value: &T,
         ) -> serde_json::Result<serde_json::Value> {
             let encoded = serde_json::to_value(value)?;
-            if T::deserialize(&encoded)? != *value {
+            if serde_json::from_value::<T>(encoded.clone())? != *value {
                 return Err(serde::ser::Error::custom(
                     "verdict changed during serialization",
                 ));
@@ -1577,6 +1577,27 @@ mod tests {
             let ctx = JobContext::default();
             ctx.record(outcome).unwrap();
             assert!(matches!(ctx.verdict.get(), Some(Err(_))));
+        }
+    }
+
+    #[test]
+    fn verdicts_requiring_borrowed_json_cannot_enter_settlement() {
+        #[derive(Debug, PartialEq, Serialize)]
+        struct Response(String);
+
+        impl<'de> Deserialize<'de> for Response {
+            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+                <&str>::deserialize(decoder).map(|text| Self(text.to_owned()))
+            }
+        }
+
+        for outcome in [
+            Ok(JobOutcome::Done(Response("ok".to_owned()))),
+            Err(JobFailure::Terminal(Response("rejected".to_owned()))),
+        ] {
+            let ctx = JobContext::default();
+            ctx.record(outcome).unwrap();
+            assert!(matches!(ctx.verdict.get(), Some(Err(error)) if error.is_data()));
         }
     }
 

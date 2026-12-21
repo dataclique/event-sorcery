@@ -222,8 +222,13 @@ mod tests {
         }
     }
 
+    fn borrowed_text<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+        <&str>::deserialize(decoder).map(str::to_owned)
+    }
+
     #[derive(PartialEq, Serialize, Deserialize)]
     enum Candidate {
+        Borrowed(#[serde(deserialize_with = "borrowed_text")] String),
         Valid,
         Lossy {
             #[serde(skip)]
@@ -241,9 +246,10 @@ mod tests {
         type Error = InvalidReceipt;
 
         fn generate(_: &u64, request: &Self::Request, _: JobId) -> Self {
-            use Candidate::{Lossy, Valid, WriteOnly};
+            use Candidate::{Borrowed, Lossy, Valid, WriteOnly};
 
             match request {
+                Some(Some(3)) => Borrowed("receipt".to_owned()),
                 Some(Some(2)) => Lossy { amount: 2 },
                 Some(Some(_)) => WriteOnly,
                 _ => Valid,
@@ -338,6 +344,12 @@ mod tests {
         assert!(matches!(
             runtime.dispatch::<Candidate>(9, Some(Some(2))).await,
             Err(LossyPayload)
+        ));
+        assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
+
+        assert!(matches!(
+            runtime.dispatch::<Candidate>(9, Some(Some(3))).await,
+            Err(InvalidPayload(_))
         ));
         assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
 

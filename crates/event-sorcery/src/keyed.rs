@@ -295,7 +295,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         let id = JobId::new();
         let generated = J::generate(&key, &request, id);
         let payload = serde_json::to_value(&generated)?;
-        if J::deserialize(&payload).map_err(InvalidPayload)? != generated {
+        if serde_json::from_value::<J>(payload.clone()).map_err(InvalidPayload)? != generated {
             return Err(LossyPayload);
         }
 

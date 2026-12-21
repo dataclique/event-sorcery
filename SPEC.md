@@ -1034,10 +1034,10 @@ its events but records no route. These jobs use ordinary settlement without a
 sealed verdict or guaranteed origin delivery. Lightweight standalone enqueues
 and historical jobs without a route also remain eligible for ordinary claims.
 
-Keyed requests and generated payloads MUST survive a JSON round trip unchanged
-before reservation. Workers MUST check the same property for typed success and
-rejection values before recording a verdict. A codec failure cannot establish
-an authoritative result.
+Before reservation, keyed requests and generated payloads MUST round-trip
+unchanged through the owned JSON values used for recovery. Workers MUST apply
+that same check to typed successes and rejections before recording a verdict.
+A codec failure cannot establish an authoritative result.
 
 ### Entity-scoped dispatch
 
@@ -1053,8 +1053,11 @@ worker does not create a verdict for an outstanding historical job.
 
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
 duplicate settlement behavior, and submit/reconcile routing remain normative.
-The Haskell surface MUST preserve the same invariants with sealed modules and
-compile-checked job membership.
+The Haskell surface MUST enforce the dispatch guard, job membership, outcome
+fold, duplicate settlement and submit/reconcile rules through sealed modules
+and compile-time checks. Only routed native entity jobs use sealed verdicts
+and delivery-only claims. Binding-created jobs use the ordinary settlement protocol
+specified under [Routed jobs](#routed-jobs).
 
 ### Reactors, projections, schema, and delivery
 
@@ -1403,7 +1406,8 @@ SQLite engine. There is deliberately no Haskell production mock backend.
 
 Cross-binding tests MUST prove that equivalent Rust and Haskell domain
 operations produce equivalent stored behavior and error identities through the
-same engine.
+same engine. For jobs, compare atomic enqueue, claims and settlement under the
+shared ordinary protocol. Native routed settlement has no `JobSeed` equivalent.
 
 ### Benchmarks
 
