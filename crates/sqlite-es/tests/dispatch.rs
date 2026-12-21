@@ -7,7 +7,7 @@ mod tests {
     use std::{
         future::{Future, ready},
         sync::Arc,
-        time::Duration,
+        time::{Duration, SystemTime},
     };
     use tokio::{sync::Notify, time::timeout};
 
@@ -218,8 +218,6 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
-        use std::time::SystemTime;
-
         let pool = create_test_pool().await.unwrap();
         let backend = SqliteBackend { pool: pool.clone() };
         let origin = StoreBuilder::<Desk, _>::with_backend(backend.clone())
@@ -276,7 +274,6 @@ mod tests {
     #[tokio::test]
     async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
         use DispatchFailure::{DeadLettered, Rejected};
-        use std::time::SystemTime;
 
         for amount in [0, 1] {
             let pool = create_test_pool().await.unwrap();

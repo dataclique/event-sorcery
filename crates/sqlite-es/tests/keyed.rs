@@ -10,9 +10,10 @@ mod tests {
     use tokio::{sync::Notify, time::timeout};
 
     use event_sorcery::{
-        Clock, Dispatch, DispatchError, JobContext, JobFailure, JobHandler, JobId, JobOutcome,
-        JobRuntime, JobStatus, JobWorkerConfig, KeyedJob, Reconciliation, Registered,
-        build_supervised_worker,
+        Clock, CompactionPolicy, DeadReason, Dispatch, DispatchError, EventBackend, JobClaimResult,
+        JobContext, JobFailure, JobHandler, JobId, JobOutcome, JobRuntime, JobStatus,
+        JobWorkerConfig, KeyedJob, LoadError, Reconciliation, Registered, SchemaTarget,
+        WorkerSettlementError, build_supervised_worker, plan_test_claim,
     };
     use sqlite_es::{SqliteBackend, testing::create_test_pool};
 
@@ -153,8 +154,6 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_retained_values_identify_job_sequence_and_codec() {
-        use event_sorcery::LoadError;
-
         for (view, sequence, stage) in [
             (
                 "CREATE TEMP VIEW events AS SELECT aggregate_type, aggregate_id, sequence, \
@@ -208,8 +207,6 @@ mod tests {
 
     #[tokio::test]
     async fn missing_claim_identifies_the_gap_in_retained_history() {
-        use event_sorcery::LoadError;
-
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
@@ -360,7 +357,6 @@ mod tests {
     #[tokio::test]
     async fn unreadable_settlement_reports_worker_error_instead_of_success() {
         use Event::{Error, Success};
-        use event_sorcery::WorkerSettlementError;
 
         let runtime = JobRuntime::build(SqliteBackend {
             pool: create_test_pool().await.unwrap(),
@@ -443,8 +439,6 @@ mod tests {
 
     #[tokio::test]
     async fn version_three_upgrade_rebuilds_legacy_pending_work() {
-        use event_sorcery::{CompactionPolicy, SchemaTarget};
-
         let pool = create_test_pool().await.unwrap();
         let backend = SqliteBackend { pool: pool.clone() };
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
@@ -506,8 +500,6 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_claims_are_not_a_business_rejection() {
-        use event_sorcery::{DeadReason, EventBackend, JobClaimResult, plan_test_claim};
-
         let backend = SqliteBackend {
             pool: create_test_pool().await.unwrap(),
         };

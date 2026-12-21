@@ -31,8 +31,10 @@ candidate can be discarded.
 `JobRuntime::load` looks up the kind and key and reads the job stream. It
 returns the committed payload, job ID and status: pending, typed success,
 definitive rejection or operational exhaustion. Only an absent mapping in a
-healthy index means not found. Missing or malformed referenced history is a read
-error. Replay of historical success without output never fabricates a value.
+healthy index means not found. An empty referenced stream, a sequence gap or
+an invalid event is a read error. The reservation does not record the last
+job sequence. If a restore loses the final events, a valid prefix can look
+like pending work. Replay never invents a missing result.
 
 Bind a handler to the persisted job type at worker registration. Ordinary
 `StandaloneJob` pollers keep `perform` and need no output codec. For keyed and

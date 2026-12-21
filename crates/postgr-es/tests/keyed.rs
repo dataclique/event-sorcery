@@ -6,7 +6,7 @@ mod tests {
     use sqlx::PgPool;
 
     use event_sorcery::{
-        Dispatch, JobId, JobRuntime, JobStatus, KeyedJob, Never, PersistenceBackend,
+        Dispatch, DispatchError, JobId, JobRuntime, JobStatus, KeyedJob, Never, PersistenceBackend,
     };
     use postgr_es::PostgresBackend;
 
@@ -42,8 +42,6 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn jsonb_numeric_normalization_cannot_reserve_an_unrecoverable_request(pool: PgPool) {
-        use event_sorcery::DispatchError;
-
         let backend = PostgresBackend { pool: pool.clone() };
         backend.bootstrap_persistence().await.unwrap();
         let runtime = JobRuntime::build(backend).await.unwrap();

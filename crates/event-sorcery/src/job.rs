@@ -851,19 +851,27 @@ impl EventSourced for JobState {
                     payload,
                     route,
                     claims,
+                    attempt: previous,
                     ..
                 },
                 RetryScheduled {
                     run_at, attempt, ..
                 },
-            ) if !matches!(route, Some(Delivery(_))) => Pending {
-                route: route.clone(),
-                kind: kind.clone(),
-                payload: payload.clone(),
-                run_at: *run_at,
-                attempt: *attempt,
-                claims: *claims,
-            },
+            ) if match route {
+                None => true,
+                Some(Entity | Keyed { .. }) => previous.checked_add(1) == Some(*attempt),
+                Some(Delivery(_)) => false,
+            } =>
+            {
+                Pending {
+                    route: route.clone(),
+                    kind: kind.clone(),
+                    payload: payload.clone(),
+                    run_at: *run_at,
+                    attempt: *attempt,
+                    claims: *claims,
+                }
+            }
             // A defer is a productive checkpoint, not a failure: keep the attempt,
             // re-arm run_at, and reset the claim budget so a poller may defer
             // indefinitely (the budget only catches claims with no outcome).
@@ -2163,6 +2171,55 @@ mod tests {
         };
 
         assert_eq!(JobState::evolve(&state, &shortened).unwrap(), None);
+    }
+
+    #[test]
+    fn routed_retries_require_one_more_failed_attempt() {
+        use JobState::{Claimed, Pending};
+        use Route::{Entity, Keyed};
+
+        for execution in [
+            Entity,
+            Keyed {
+                key: DispatchKey("receipt".to_owned()),
+                request: serde_json::Value::Null,
+            },
+        ] {
+            let pending = Pending {
+                route: Some(execution.clone()),
+                kind: JobKind::new("send-email"),
+                payload: serde_json::json!({}),
+                run_at: at(50),
+                attempt: 2,
+                claims: 1,
+            };
+
+            for (previous, recorded, expected) in [
+                (0, 0, None),
+                (1, 3, None),
+                (u32::MAX, 0, None),
+                (1, 2, Some(pending)),
+            ] {
+                let mut state = claimed("worker", 1);
+                let Claimed { route, attempt, .. } = &mut state else {
+                    panic!("expected a claim");
+                };
+
+                *route = Some(execution.clone());
+                *attempt = previous;
+                let event = JobEvent::RetryScheduled {
+                    run_at: at(50),
+                    attempt: recorded,
+                    error: "transient".to_owned(),
+                };
+
+                assert_eq!(
+                    JobState::evolve(&state, &event).unwrap(),
+                    expected,
+                    "{execution:?}: {previous} -> {recorded}"
+                );
+            }
+        }
     }
 
     #[test]
