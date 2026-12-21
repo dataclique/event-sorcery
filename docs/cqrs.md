@@ -124,6 +124,12 @@ For standalone work whose result must survive a lost response, implement
 `runtime.load::<Receipt>(&key)` returns `Ok(None)` only for an unknown key.
 `JobStatus` distinguishes pending work, success, rejection and exhaustion.
 
+Changing the request for a reserved key returns `DispatchError::Conflict`.
+`DispatchError::Commit` does not prove rollback, and `DispatchError::Load` can
+occur when reading back a committed job. A failed read does not prove absence.
+Keep the original key and request. Retry the same dispatch or load that key
+rather than risk starting a second operation under a new key.
+
 Use a stable, injective `Display` for keys. Keep the kind unique across all
 workers and the request and result codecs compatible with retained events.
 `generate` can run for losing contenders, so never submit work there. Implement

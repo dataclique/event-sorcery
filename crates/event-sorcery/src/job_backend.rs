@@ -43,8 +43,8 @@ use indexed_query::{Cmp, Order, Predicate, Term, Value};
 
 use crate::dispatch::DeliveryPolicy;
 use crate::job::{
-    DeadReason, EnqueueRequest, JobCommand, JobContext, JobError, JobFailure, JobId, JobKind,
-    JobOutcome, JobState, JobStoreError, Route, StandaloneJob, WorkerId, enqueue_request,
+    ClaimAdapter, DeadReason, EnqueueRequest, JobCommand, JobContext, JobError, JobFailure, JobId,
+    JobKind, JobOutcome, JobState, JobStoreError, Route, StandaloneJob, WorkerId, enqueue_request,
     enqueued_event, pending_seed_payload, plan_claim,
 };
 use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
@@ -131,12 +131,6 @@ pub struct ClaimedJob {
     pub handle: JobClaimHandle,
     /// Stored application payload. The engine does not interpret its shape.
     pub payload: serde_json::Value,
-}
-
-/// Only the native worker knows how to deliver a sealed verdict to an origin.
-enum ClaimAdapter {
-    Ordinary,
-    Native,
 }
 
 /// Result of attempting to claim one queue candidate.
@@ -297,7 +291,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     /// Claims one existing queue candidate through the canonical claim planner.
     ///
     /// Each call records a fresh worker identity derived from `worker_name`.
-    /// Entity jobs require a registered origin port and are skipped by this adapter.
+    /// Routed entity and keyed jobs require native settlement and are skipped.
     pub async fn claim_job(
         &self,
         job_id: JobId,
@@ -352,19 +346,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     return crate::ClaimDecision::Skip;
                 }
 
-                use crate::ClaimDecision::{Claim, Skip};
-                use Route::{Delivery, Entity};
-
-                let decision = plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims);
-                match &decision {
-                    Claim { won, .. }
-                        if matches!(adapter, ClaimAdapter::Ordinary)
-                            && matches!(won.route, Some(Entity | Delivery(_))) =>
-                    {
-                        Skip
-                    }
-                    _ => decision,
-                }
+                plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims, adapter)
             })
             .await
             .map_err(JobRuntimeError::Backend)?;

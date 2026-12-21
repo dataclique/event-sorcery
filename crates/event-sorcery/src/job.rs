@@ -160,7 +160,10 @@ pub struct JobContext {
 
 impl JobContext {
     /// Transfer a typed decision to the claim's acknowledgement layer.
-    pub(crate) fn record<Output: Serialize, Error: Serialize>(
+    pub(crate) fn record<
+        Output: Serialize + DeserializeOwned,
+        Error: Serialize + DeserializeOwned,
+    >(
         &self,
         outcome: Result<JobOutcome<Output>, JobFailure<Error>>,
     ) -> Result<JobOutcome<()>, JobFailure<Error>> {
@@ -168,9 +171,17 @@ impl JobContext {
         use JobOutcome::{Defer, Done};
         use Verdict::{Rejected, Success};
 
+        fn encode<T: Serialize + DeserializeOwned>(
+            value: T,
+        ) -> serde_json::Result<serde_json::Value> {
+            let encoded = serde_json::to_value(value)?;
+            T::deserialize(&encoded)?;
+            Ok(encoded)
+        }
+
         let encoded = match outcome {
-            Ok(Done(output)) => serde_json::to_value(output).map(Success),
-            Err(Terminal(error)) => serde_json::to_value(error).map(Rejected),
+            Ok(Done(output)) => encode(output).map(Success),
+            Err(Terminal(error)) => encode(error).map(Rejected),
             Ok(Defer(delay)) => return Ok(Defer(delay)),
             Err(Transient(error)) => return Err(Transient(error)),
         };
@@ -767,10 +778,39 @@ impl EventSourced for JobState {
                 attempt: *attempt,
                 claims: 0,
             },
-            (Pending { kind, .. } | Claimed { kind, .. }, JobEvent::Dead { reason, .. }) => Dead {
-                kind: kind.clone(),
-                reason: reason.clone(),
-            },
+            (
+                Pending {
+                    kind,
+                    route,
+                    claims,
+                    ..
+                }
+                | Claimed {
+                    kind,
+                    route,
+                    claims,
+                    ..
+                },
+                JobEvent::Dead { reason, .. },
+            ) => {
+                use DeadReason::{Abandoned, RetriesExhausted};
+
+                let allowed = match (entity, route, reason) {
+                    (_, Some(Keyed { .. }), Abandoned) => *claims > 0,
+                    (_, None, _)
+                    | (Claimed { .. }, Some(Keyed { .. }), RetriesExhausted)
+                    | (Claimed { .. }, Some(Delivery(Rejected(_))), DeadReason::Rejected) => true,
+                    (Claimed { .. }, Some(Delivery(Exhausted { reason: sealed, .. })), _) => {
+                        sealed == reason
+                    }
+                    _ => false,
+                };
+
+                return Ok(allowed.then(|| Dead {
+                    kind: kind.clone(),
+                    reason: reason.clone(),
+                }));
+            }
             // Any other event for this state is a corrupt stream; surface it
             // loudly rather than silently no-op.
             _ => return Ok(None),
@@ -1059,6 +1099,13 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
     }
 }
 
+/// Only native workers can settle jobs with a recorded route.
+#[derive(Clone, Copy)]
+pub(crate) enum ClaimAdapter {
+    Ordinary,
+    Native,
+}
+
 /// Decides what a claim transaction should do, given the row it re-read in-txn.
 ///
 /// The runnable check uses the event-derived deadline in the locked checkpoint.
@@ -1069,6 +1116,7 @@ pub(crate) fn plan_claim(
     now_ms: i64,
     lease_ms: i64,
     max_claims: u32,
+    adapter: ClaimAdapter,
 ) -> ClaimDecision<WonClaim> {
     use JobState::{Claimed, Dead, Done, Pending};
 
@@ -1117,6 +1165,10 @@ pub(crate) fn plan_claim(
         } => (kind, route, *claims),
         Done { .. } | Dead { .. } => return ClaimDecision::Skip,
     };
+
+    if route.is_some() && matches!(adapter, ClaimAdapter::Ordinary) {
+        return ClaimDecision::Skip;
+    }
 
     let Some(claim_seq) = read.version.checked_add(1) else {
         error!(%job_id, "job claim sequence overflow");
@@ -1435,6 +1487,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn write_only_verdicts_cannot_enter_settlement() {
+        #[derive(Debug, Serialize, Deserialize)]
+        enum Response {
+            Readable,
+            #[serde(skip_deserializing)]
+            WriteOnly,
+        }
+
+        for outcome in [
+            Ok(JobOutcome::Done(Response::WriteOnly)),
+            Err(JobFailure::Terminal(Response::WriteOnly)),
+        ] {
+            let ctx = JobContext::default();
+            ctx.record(outcome).unwrap();
+            assert!(matches!(ctx.verdict.get(), Some(Err(_))));
+        }
+    }
+
+    #[test]
+    fn replay_rejects_dead_letters_without_a_matching_execution() {
+        use DeadReason::{Abandoned, Rejected, RetriesExhausted};
+        use JobState::{Claimed, Pending};
+        use Route::{Delivery, Keyed};
+
+        let pending = Pending {
+            route: Some(Keyed {
+                key: DispatchKey("receipt".to_owned()),
+                request: serde_json::Value::Null,
+            }),
+            kind: JobKind::new("receipt"),
+            payload: serde_json::Value::Null,
+            run_at: at(0),
+            attempt: 0,
+            claims: 0,
+        };
+
+        let mut delivery = claimed("worker", 1);
+        let Claimed { route, .. } = &mut delivery else {
+            panic!("expected a claim");
+        };
+
+        *route = Some(Delivery(Verdict::Success(serde_json::Value::Null)));
+        for (state, reason) in [
+            (&pending, Abandoned),
+            (&pending, RetriesExhausted),
+            (&delivery, Rejected),
+        ] {
+            let event = JobEvent::Dead {
+                reason,
+                error: "unexpected".to_owned(),
+            };
+
+            assert!(JobState::evolve(state, &event).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn settlement_rejects_job_batches_starting_with_enqueue_or_claim() {
         let job_id = JobId::new();
         let instant = DateTime::UNIX_EPOCH;
@@ -1672,6 +1781,7 @@ mod tests {
                 101_000 + version * 10,
                 1,
                 1,
+                ClaimAdapter::Native,
             )
             else {
                 panic!("delivery remains runnable past the execution cap");

@@ -1002,7 +1002,9 @@ before the settlement deadline after the retry delay.
 - A crash before settlement can consume a claim without recording an attempt.
   When eligible work has exhausted `max_claims`, the next claim decision records
   `Dead` with `DeadReason::Abandoned` instead of starting another run, except
-  for entity dispatches, which seal abandonment for delivery to the origin.
+  for entity dispatches with a recorded route. These seal abandonment for
+  delivery to the origin. Historical jobs without a route go directly to `Dead`
+  without guaranteed origin delivery.
 - A succeeded or dead job is not runnable. Terminal history remains available
   for reconciliation. A dead job does not stop later jobs of the same kind.
 

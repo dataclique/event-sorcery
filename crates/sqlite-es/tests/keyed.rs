@@ -278,16 +278,12 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_claims_are_not_a_business_rejection() {
-        use event_sorcery::{
-            DeadReason,
-            JobClaimResult::{Abandoned, Claimed},
-        };
+        use event_sorcery::{DeadReason, EventBackend, JobClaimResult, plan_test_claim};
 
-        let runtime = JobRuntime::build(SqliteBackend {
+        let backend = SqliteBackend {
             pool: create_test_pool().await.unwrap(),
-        })
-        .await
-        .unwrap();
+        };
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
 
         let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
             panic!("expected a new dispatch");
@@ -301,26 +297,28 @@ mod tests {
         )
         .unwrap();
 
-        let Claimed(first) = runtime.claim_job(job.id, "first", now, 1, 1).await.unwrap() else {
-            panic!("expected the first claim");
-        };
+        let id = job.id.to_string();
+        for at in [now, now + 2] {
+            use event_sorcery::ClaimOutcome::{Abandoned, Won};
 
-        assert!(matches!(
-            runtime.acknowledge_job(first.handle.clone()).await,
-            Err(event_sorcery::JobRuntimeError::SettlementRefused { .. })
-        ));
-
-        assert!(matches!(
-            runtime
-                .claim_job(job.id, "replacement", now + 2, 1, 1)
+            assert!(matches!(
+                runtime
+                    .claim_job(job.id, "ordinary", at, 1, 1)
+                    .await
+                    .unwrap(),
+                JobClaimResult::Skipped
+            ));
+            // The native worker crashes immediately after winning sequence two.
+            let outcome = backend
+                .claim(&id, |read| plan_test_claim(job.id, read, at, 1, 1))
                 .await
-                .unwrap(),
-            Abandoned
-        ));
-        assert!(matches!(
-            runtime.acknowledge_job(first.handle).await.unwrap(),
-            event_sorcery::JobSettlementResult::Fenced
-        ));
+                .unwrap();
+            if at == now {
+                assert!(matches!(outcome, Won(2)));
+            } else {
+                assert!(matches!(outcome, Abandoned));
+            }
+        }
 
         let loaded = runtime.load::<Receipt>(&9).await.unwrap().unwrap();
         assert_eq!(loaded.status, JobStatus::Exhausted(DeadReason::Abandoned));
