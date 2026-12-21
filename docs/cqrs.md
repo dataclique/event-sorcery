@@ -117,6 +117,20 @@ returns a successful verdict to the origin store.
   `JobRuntime`. Do not enqueue an entity job this way: the origin would have no
   dispatch to settle.
 
+For standalone work whose result must survive a lost response, implement
+`KeyedJob`. Pass the same key and immutable request to
+`runtime.dispatch::<Receipt>(key, request)` on every retry. Both
+`Dispatch::Created` and `Dispatch::Existing` carry the committed `RecoveredJob`.
+`runtime.load::<Receipt>(&key)` returns `Ok(None)` only for an unknown key.
+`JobStatus` distinguishes pending work, success, rejection and exhaustion.
+
+Use a stable, injective `Display` for keys. Keep the kind unique across all
+workers and the request and result codecs compatible with retained events.
+`generate` can run for losing contenders, so never submit work there. Implement
+`JobHandler<Receipt>` on the dependency bundle and register
+`Registered<Receipt, Client> => client` with `build_supervised_worker!`. A
+replacement worker can register another handler type for the same payload.
+
 Reconciliation returns `Settled` only for an established outcome. `NotSubmitted`
 permits submission; `Indeterminate` defers it. Duplicate tolerance alone is not
 proof of success. The examples use a simulated notification result, not a
@@ -140,7 +154,8 @@ sequenceDiagram
     Note over W,N: Response lost before settlement
     W->>N: Reconcile on a later claim
     alt Delivery confirmed
-        W->>T: Deliver successful verdict
+        W->>W: Seal verdict in the job stream
+        W->>T: Deliver the recorded verdict on a delivery-only claim
         T->>T: Record Closed
     else No request reached the provider
         W->>N: Submit with the same key

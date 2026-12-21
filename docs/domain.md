@@ -75,6 +75,11 @@ storage and execution guarantees.
   `perform`. Only enqueue work without an origin directly through `JobRuntime`.
   Entity jobs also implement `StandaloneJob`, but require `Effect::Dispatch` so
   the origin has a recorded request to settle.
+- **Keyed job**: standalone work with a caller key scoped to `KeyedJob::KIND`.
+  `JobRuntime::dispatch` reserves the key. `JobRuntime::load` returns a
+  `RecoveredJob` with the original payload and its `JobStatus`.
+- **Delivery-only claim**: authority to deliver a recorded entity verdict, not
+  to execute the operation again. The execution claim limit does not apply.
 - **Claim**: time-limited authority to execute and settle a job. Renewal extends
   that claim. Reclaim replaces it. Neither guarantees exactly-once execution of
   an external request.

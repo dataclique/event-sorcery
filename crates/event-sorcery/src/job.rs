@@ -1637,6 +1637,69 @@ mod tests {
         assert_eq!(events, vec![JobEvent::Succeeded]);
     }
 
+    #[tokio::test]
+    async fn exhausted_entity_claims_only_deliver_the_same_abandonment() {
+        use JobState::Claimed;
+        use Route::{Delivery, Entity};
+
+        let mut state = claimed("first", 1);
+        let Claimed { route, .. } = &mut state else {
+            panic!("expected active claim")
+        };
+        *route = Some(Entity);
+
+        let id = JobId::new();
+        let mut payload = serde_json::to_string(&Lifecycle::Live(state)).unwrap();
+        for version in 2..=4 {
+            use Verdict::{Exhausted, Success};
+
+            let read = ClaimRead {
+                version,
+                payload,
+                lease_until_ms: None,
+            };
+            let ClaimDecision::Claim {
+                won,
+                payload: checkpoint,
+                ..
+            } = plan_claim(
+                id,
+                Some(read),
+                &WorkerId::new("replacement"),
+                101_000 + version * 10,
+                1,
+                1,
+            )
+            else {
+                panic!("delivery remains runnable past the execution cap");
+            };
+
+            assert!(matches!(
+                won.route,
+                Some(Delivery(Exhausted {
+                    reason: DeadReason::Abandoned,
+                    ..
+                }))
+            ));
+
+            let Lifecycle::Live(current) =
+                serde_json::from_str::<Lifecycle<JobState>>(&checkpoint).unwrap()
+            else {
+                panic!("expected a live delivery claim");
+            };
+
+            let contradictory = JobCommand::Record {
+                claim_id: won.claim_id,
+                verdict: Success(serde_json::Value::Null),
+            };
+            assert!(matches!(
+                current.transition(contradictory).await,
+                Err(JobError::Fenced)
+            ));
+            payload = checkpoint;
+        }
+    }
+
     #[test]
     fn evolve_claim_increments_claims_and_retains_the_recorded_lease() {
         let pending = JobState::Pending {

@@ -1,0 +1,278 @@
+//! Recovery through the public dispatch API.
+
+#[cfg(test)]
+mod tests {
+    use apalis_core::worker::event::Event;
+    use serde::{Deserialize, Serialize};
+    use std::future::ready;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+    use tokio::{sync::Notify, time::timeout};
+
+    use event_sorcery::{
+        Clock, Dispatch, DispatchError, JobContext, JobFailure, JobHandler, JobId, JobOutcome,
+        JobRuntime, JobStatus, JobWorkerConfig, KeyedJob, Reconciliation, Registered,
+        build_supervised_worker,
+    };
+    use sqlite_es::{SqliteBackend, testing::create_test_pool};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Receipt(JobId);
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+    #[error("invalid receipt")]
+    struct InvalidReceipt;
+
+    impl KeyedJob for Receipt {
+        const KIND: &'static str = "receipt";
+        type Key = u64;
+        type Request = u32;
+        type Output = u64;
+        type Error = InvalidReceipt;
+
+        fn generate(_: &u64, _: &u32, _: JobId) -> Self {
+            Self(JobId::new())
+        }
+    }
+
+    fn forbidden<T>(message: &str) -> std::future::Ready<T> {
+        panic!("{message}")
+    }
+
+    struct Submit;
+
+    impl JobHandler<Receipt> for Submit {
+        fn submit(
+            &self,
+            _: &Receipt,
+            _: &JobContext,
+        ) -> impl Future<Output = Result<JobOutcome<u64>, JobFailure<InvalidReceipt>>> + Send
+        {
+            ready(Ok(JobOutcome::Defer(Duration::from_secs(60))))
+        }
+
+        fn reconcile(
+            &self,
+            _: &Receipt,
+            _: &JobContext,
+        ) -> impl Future<Output = Result<Reconciliation<u64>, JobFailure<InvalidReceipt>>> + Send
+        {
+            forbidden("the first worker must only submit")
+        }
+    }
+
+    struct Recover(Result<u64, InvalidReceipt>);
+
+    impl JobHandler<Receipt> for Recover {
+        fn submit(
+            &self,
+            _: &Receipt,
+            _: &JobContext,
+        ) -> impl Future<Output = Result<JobOutcome<u64>, JobFailure<InvalidReceipt>>> + Send
+        {
+            forbidden("the replacement must not resubmit")
+        }
+
+        fn reconcile(
+            &self,
+            _: &Receipt,
+            _: &JobContext,
+        ) -> impl Future<Output = Result<Reconciliation<u64>, JobFailure<InvalidReceipt>>> + Send
+        {
+            ready(match self.0 {
+                Ok(value) => Ok(Reconciliation::Settled(value)),
+                Err(InvalidReceipt) => Err(JobFailure::Terminal(InvalidReceipt)),
+            })
+        }
+    }
+
+    async fn run_claim<Handler: JobHandler<Receipt>>(
+        runtime: JobRuntime<SqliteBackend>,
+        handler: Handler,
+        now: SystemTime,
+    ) {
+        let finished = Arc::new(Notify::new());
+        let acknowledged = Arc::clone(&finished);
+        let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || now.into()), {
+            Registered<Receipt, Handler> => handler
+        }).on_event(move |_, event| {
+            if matches!(event, Event::Success(_)) {
+                acknowledged.notify_one();
+            }
+        });
+
+        timeout(
+            Duration::from_secs(5),
+            monitor.run_with_signal(async move {
+                finished.notified().await;
+                Ok::<(), std::io::Error>(())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
+        use JobStatus::{Rejected, Succeeded};
+
+        for (verdict, expected) in [
+            (Ok(42), Succeeded(42)),
+            (Err(InvalidReceipt), Rejected(InvalidReceipt)),
+        ] {
+            use Dispatch::{Created, Existing};
+
+            let pool = create_test_pool().await.unwrap();
+            let backend = SqliteBackend { pool: pool.clone() };
+            let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+            let Created(original) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+                panic!("expected a new job");
+            };
+
+            let now = SystemTime::now();
+            run_claim(runtime, Submit, now).await;
+
+            let restarted = JobRuntime::build(backend).await.unwrap();
+            run_claim(
+                restarted.clone(),
+                Recover(verdict),
+                now + Duration::from_secs(61),
+            )
+            .await;
+
+            let removed = sqlx::query("DELETE FROM job_queue_projection WHERE view_id = ?")
+                .bind(original.id.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            assert_eq!(removed.rows_affected(), 1);
+
+            let Existing(replay) = restarted.dispatch::<Receipt>(9, 7).await.unwrap() else {
+                panic!("cleanup must not release the key");
+            };
+
+            assert_eq!(replay.id, original.id);
+            assert_eq!(replay.payload, original.payload);
+            assert_eq!(replay.status, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_queue_seed_rolls_back_the_key_and_job() {
+        let pool = create_test_pool().await.unwrap();
+        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        assert!(runtime.load::<Receipt>(&9).await.unwrap().is_none());
+
+        sqlx::query(
+            "CREATE TRIGGER reject_seed
+                     BEFORE INSERT ON job_queue_projection
+                     BEGIN
+                         SELECT RAISE(ABORT, 'seed rejected');
+                     END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            runtime.dispatch::<Receipt>(9, 7).await,
+            Err(DispatchError::Commit(_))
+        ));
+        assert!(runtime.load::<Receipt>(&9).await.unwrap().is_none());
+
+        let streams: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events
+            WHERE aggregate_type IN ('job', 'job_key')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(streams, 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_claims_are_not_a_business_rejection() {
+        use event_sorcery::{
+            DeadReason,
+            JobClaimResult::{Abandoned, Claimed},
+        };
+
+        let runtime = JobRuntime::build(SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        })
+        .await
+        .unwrap();
+
+        let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+            panic!("expected a new dispatch");
+        };
+
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+
+        let Claimed(first) = runtime.claim_job(job.id, "first", now, 1, 1).await.unwrap() else {
+            panic!("expected the first claim");
+        };
+
+        assert!(matches!(
+            runtime
+                .claim_job(job.id, "replacement", now + 2, 1, 1)
+                .await
+                .unwrap(),
+            Abandoned
+        ));
+        assert!(matches!(
+            runtime.acknowledge_job(first.handle).await.unwrap(),
+            event_sorcery::JobSettlementResult::Fenced
+        ));
+
+        let loaded = runtime.load::<Receipt>(&9).await.unwrap().unwrap();
+        assert_eq!(loaded.status, JobStatus::Exhausted(DeadReason::Abandoned));
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_recover_the_committed_identifiers() {
+        use Dispatch::{Created, Existing};
+
+        let backend = SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        };
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        assert!(runtime.load::<Receipt>(&9).await.unwrap().is_none());
+
+        let (left, right) = tokio::join!(
+            runtime.dispatch::<Receipt>(9, 7),
+            runtime.dispatch::<Receipt>(9, 7)
+        );
+
+        let ((Created(original), Existing(retry)) | (Existing(retry), Created(original))) =
+            (left.unwrap(), right.unwrap())
+        else {
+            panic!("expected a single winner");
+        };
+
+        assert_eq!(original.id, retry.id);
+        assert_eq!(original.payload, retry.payload);
+
+        let restarted = JobRuntime::build(backend).await.unwrap();
+        let loaded = restarted.load::<Receipt>(&9).await.unwrap().unwrap();
+        assert_eq!(loaded.id, original.id);
+        assert_eq!(loaded.payload, original.payload);
+        assert_eq!(loaded.status, JobStatus::Pending);
+
+        assert!(matches!(
+            restarted.dispatch::<Receipt>(9, 8).await,
+            Err(DispatchError::Conflict)
+        ));
+    }
+}

@@ -18,8 +18,10 @@ PostgreSQL enforce a unique mapping from job kind and stable key to job ID.
 Commit the mapping, a versioned enqueue event containing the key, immutable
 request and generated payload, and the initial queue row together. The mapping
 is an index, not a second job state. Retain it with the stream independently of
-queue cleanup. Rebuild it from enqueue events before accepting dispatches after
-index loss.
+queue cleanup. Use one retained `JobKeyReserved` event per `job_key` stream.
+The stream ID encodes the pair of kind and key. This reuses the repository's
+atomic enqueue path and stream uniqueness constraint. Restore both streams
+together from backup.
 
 On contention, read the winning stream. Compare the decoded request for equality,
 not the generated payload. Return the original ID and payload on a match and a
@@ -51,14 +53,14 @@ for the same settled dispatch. If a new dispatch has replaced the failed one,
 the old verdict must not settle the new job. Treat `OutcomeMismatch` as refusal,
 not proof of acceptance. Retain the verdict and use the refusal backoff.
 
-### Proposed exception to the claim limit
+### Delivery-only claims
 
 Cap execution as today. For entity jobs, seal exhaustion of attempts or claims
 as a dead-letter verdict for the origin. Allow delivery-only claims past the
 execution limit until the origin accepts the verdict. This changes the
 [abandonment rule](../SPEC.md#retry-deferral-and-recovery): a crash on the last
-claim would no longer strand a sealed verdict. A persistently refusing origin
-would require operator intervention and continue to incur delivery retries.
+claim no longer strands a sealed verdict. A persistently refusing origin
+requires operator intervention and continues to incur delivery retries.
 
 ## Alternatives Considered
 

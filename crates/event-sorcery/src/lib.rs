@@ -154,6 +154,9 @@ pub use job::{
     DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
     JobStoreError, Label, PreparedJobRenewal, PreparedPendingJobs, StandaloneJob, plan_job_renewal,
 };
+pub use job_backend::keyed::{
+    Dispatch, DispatchError, JobHandler, JobStatus, KeyedJob, LoadError, RecoveredJob, Registered,
+};
 pub use job_backend::{
     Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,
     JobLeaseResult, JobRuntime, JobRuntimeError, JobScheduleError, JobSettlementResult,

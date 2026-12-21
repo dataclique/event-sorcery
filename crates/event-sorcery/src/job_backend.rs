@@ -55,6 +55,8 @@ use crate::{
     Store,
 };
 
+pub(crate) mod keyed;
+
 /// The durable-jobs runtime over one [`EventBackend`].
 ///
 /// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`], built
@@ -64,6 +66,7 @@ pub struct JobRuntime<Backend: EventBackend> {
     backend: Backend,
     jobs: Arc<Store<JobState, Backend>>,
     queue: Arc<dyn JobQueueIndex>,
+    reservations: Arc<tokio::sync::OnceCell<Arc<Store<keyed::Reservation, Backend>>>>,
 }
 
 impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
@@ -78,6 +81,7 @@ impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
             backend,
             jobs,
             queue,
+            reservations: Arc::default(),
         })
     }
 }
@@ -238,6 +242,7 @@ impl<Backend: EventBackend> Clone for JobRuntime<Backend> {
             backend: self.backend.clone(),
             jobs: self.jobs.clone(),
             queue: self.queue.clone(),
+            reservations: self.reservations.clone(),
         }
     }
 }
