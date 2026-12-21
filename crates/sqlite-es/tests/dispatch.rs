@@ -140,7 +140,16 @@ mod tests {
             _input: &(),
         ) -> impl Future<Output = Result<JobOutcome<String>, JobFailure<OrderRejected>>> + Send
         {
-            ready(Ok(JobOutcome::Done("filled".to_string())))
+            use JobFailure::{Terminal, Transient};
+
+            let error = || OrderRejected {
+                reason: "unavailable".to_owned(),
+            };
+            ready(match self.amount {
+                0 => Err(Terminal(error())),
+                1 => Err(Transient(error())),
+                _ => Ok(JobOutcome::Done("filled".to_string())),
+            })
         }
 
         fn reconcile(
@@ -162,6 +171,100 @@ mod tests {
 
     fn confirmed(job_id: JobId) -> DispatchOutcome<PlaceOrder> {
         DispatchOutcome::simulated_confirmed(job_id, "filled".to_string(), 1)
+    }
+
+    struct Offline;
+
+    #[async_trait::async_trait]
+    impl OriginPort<PlaceOrder> for Offline {
+        async fn deliver(
+            &self,
+            _: &u64,
+            _: DispatchOutcome<PlaceOrder>,
+        ) -> Result<(), OriginDeliveryError> {
+            Err(OriginDeliveryError::Transport("origin offline".into()))
+        }
+    }
+
+    async fn wait_for_version(pool: &sqlx::SqlitePool, expected: i64) -> std::io::Result<()> {
+        loop {
+            let version: i64 = sqlx::query_scalar("SELECT version FROM job_queue_projection")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+
+            if version == expected {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
+        use DispatchFailure::{DeadLettered, Rejected};
+        use std::time::SystemTime;
+
+        for amount in [0, 1] {
+            let pool = create_test_pool().await.unwrap();
+            let backend = SqliteBackend { pool: pool.clone() };
+            let origin = StoreBuilder::<Desk, _>::with_backend(backend.clone())
+                .build()
+                .await
+                .unwrap();
+            origin
+                .send(&7, DeskCommand::Place(PlaceOrder { amount, ..place() }))
+                .await
+                .unwrap();
+
+            let now = SystemTime::now();
+            let config = JobWorkerConfig {
+                max_attempts: 1,
+                max_claims: 1,
+                ..JobWorkerConfig::default()
+            };
+            let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+            let worker = build_supervised_worker!(runtime, config.clone(), Clock::from_fn(move || now.into()), {
+                PlaceOrder => JobInput::<PlaceOrder>::new((), Arc::new(Offline))
+            });
+
+            timeout(
+                Duration::from_secs(5),
+                worker.run_with_signal(wait_for_version(&pool, 5)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            let runtime = JobRuntime::build(backend).await.unwrap();
+            let later = now + config.delivery.retry_delay;
+            let worker = build_supervised_worker!(runtime, config, Clock::from_fn(move || later.into()), {
+                PlaceOrder => JobInput::<PlaceOrder>::new((), origin.clone())
+            });
+
+            timeout(
+                Duration::from_secs(5),
+                worker.run_with_signal(wait_for_version(&pool, 7)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            let DispatchedJob::Failed(settled) = origin.load(&7).await.unwrap().unwrap().order
+            else {
+                panic!("reconciliation would incorrectly confirm the rejected job");
+            };
+
+            assert_eq!(settled.attempts(), 1);
+            match (amount, settled.failure()) {
+                (0, Rejected(error)) => assert_eq!(error.reason, "unavailable"),
+                (1, DeadLettered { reason, detail }) => {
+                    assert_eq!(*reason, DeadReason::RetriesExhausted);
+                    assert!(detail.contains("unavailable"), "{detail}");
+                }
+                other => panic!("unexpected verdict: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -196,8 +299,19 @@ mod tests {
 
         // Interrupt after the first successful claim. The second worker must deliver
         // the original output, not the distinct value returned by reconciliation.
-        for _ in 0..2 {
+        for stage in 0..2 {
             let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+            if stage == 1 {
+                let claim = runtime
+                    .claim_job(job_id, "ordinary", 2_000_000_000_000, 100, 1)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(claim, JobClaimResult::Skipped),
+                    "an ordinary adapter cannot deliver a sealed verdict: {claim:?}"
+                );
+            }
+
             let finished = Arc::new(Notify::new());
             let acknowledged = Arc::clone(&finished);
             let monitor = build_supervised_worker!(

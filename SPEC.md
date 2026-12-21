@@ -1016,10 +1016,15 @@ submission; `Indeterminate` requires deferral.
 
 ### Entity-scoped dispatch
 
-The current claim MUST record the verdict before origin delivery, including
-rejection and operational exhaustion. Delivery-only claims may exceed the
+For entity jobs enqueued with a recorded route, the current claim MUST record
+the verdict before origin delivery, including rejection and operational
+exhaustion. Delivery-only claims may exceed the
 execution claim limit. They MUST retry only the sealed verdict, never submit or
 reconcile the operation, and may acknowledge it only under the current fence.
+
+Historical enqueues without a route retain the original protocol. They deliver
+before acknowledgement and reconcile again after interruption. Upgrading a
+worker does not create a verdict for an outstanding historical job.
 
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
 duplicate settlement behavior, and submit/reconcile routing remain normative.

@@ -155,7 +155,7 @@ pub struct JobContext {
     /// Execution or delivery authorized by the current claim.
     pub(crate) route: Option<Route>,
     /// Handler result passed to the fenced acknowledgement layer.
-    pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, serde_json::Error>>>,
+    pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<serde_json::Error>>>>,
 }
 
 impl JobContext {
@@ -175,7 +175,7 @@ impl JobContext {
             Err(Transient(error)) => return Err(Transient(error)),
         };
 
-        if self.verdict.set(encoded).is_err() {
+        if self.verdict.set(encoded.map_err(Arc::new)).is_err() {
             error!(job_id = %self.job_id, "attempted to replace a recorded job verdict");
         }
 
@@ -552,6 +552,9 @@ pub(crate) enum JobError {
     /// rejected before any event is written.
     #[error("job ack fenced: the claim no longer owns the job")]
     Fenced,
+    /// The claim is current but cannot settle this stage with the given command.
+    #[error("unsupported settlement for the current job stage")]
+    UnsupportedSettlement,
     /// No further execution claims fit the persisted counter.
     #[error("job claim counter overflow")]
     ClaimOverflow,
@@ -567,8 +570,8 @@ impl EventSourced for JobState {
     type Jobs = Nil;
 
     const MATERIALIZED_VIEW: Table = Table("job_queue_projection");
-    // Rebuild legacy snapshots and queue rows that omitted the recorded lease.
-    const SCHEMA_VERSION: u64 = 3;
+    // Rebuild legacy checkpoints before routing claims by their persisted delivery stage.
+    const SCHEMA_VERSION: u64 = 4;
     const AGGREGATE_TYPE: &'static str = JOB_AGGREGATE_TYPE;
     const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
     const SNAPSHOT_SIZE: usize = 10;
@@ -857,7 +860,7 @@ impl EventSourced for JobState {
                 attempt,
                 error,
             },
-            _ => return Err(JobError::Fenced),
+            _ => return Err(JobError::UnsupportedSettlement),
         };
 
         Ok(crate::Effect::Events(vec![event]))
@@ -1694,7 +1697,7 @@ mod tests {
             };
             assert!(matches!(
                 current.transition(contradictory).await,
-                Err(JobError::Fenced)
+                Err(JobError::UnsupportedSettlement)
             ));
             payload = checkpoint;
         }

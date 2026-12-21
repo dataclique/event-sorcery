@@ -133,6 +133,12 @@ pub struct ClaimedJob {
     pub payload: serde_json::Value,
 }
 
+/// Only the native worker knows how to deliver a sealed verdict to an origin.
+enum ClaimAdapter {
+    Ordinary,
+    Native,
+}
+
 /// Result of attempting to claim one queue candidate.
 #[derive(Debug)]
 pub enum JobClaimResult {
@@ -291,6 +297,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     /// Claims one existing queue candidate through the canonical claim planner.
     ///
     /// Each call records a fresh worker identity derived from `worker_name`.
+    /// Entity jobs require a registered origin port and are skipped by this adapter.
     pub async fn claim_job(
         &self,
         job_id: JobId,
@@ -303,8 +310,15 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         if !valid_claim_deadline(now_ms, lease_ms) {
             return Err(JobRuntimeError::InvalidClaimPolicy);
         }
-        self.claim_job_as(job_id, &worker, || now_ms, lease_ms, max_claims)
-            .await
+        self.claim_job_as(
+            job_id,
+            &worker,
+            || now_ms,
+            lease_ms,
+            max_claims,
+            ClaimAdapter::Ordinary,
+        )
+        .await
     }
 
     /// The single claim implementation, shared by the language-neutral facade
@@ -317,6 +331,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         claim_time_ms: impl FnOnce() -> i64 + Send,
         lease_ms: i64,
         max_claims: u32,
+        adapter: ClaimAdapter,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
         use ClaimOutcome::{Abandoned, Contended, Skip, Won};
 
@@ -337,7 +352,19 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     return crate::ClaimDecision::Skip;
                 }
 
-                plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims)
+                use crate::ClaimDecision::{Claim, Skip};
+                use Route::{Delivery, Entity};
+
+                let decision = plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims);
+                match &decision {
+                    Claim { won, .. }
+                        if matches!(adapter, ClaimAdapter::Ordinary)
+                            && matches!(won.route, Some(Entity | Delivery(_))) =>
+                    {
+                        Skip
+                    }
+                    _ => decision,
+                }
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
@@ -609,6 +636,7 @@ impl<Backend: EventBackend> JobPoller<Backend> {
                 || self.clock.now().timestamp_millis(),
                 lease_millis(self.config.lease_duration),
                 self.config.max_claims,
+                ClaimAdapter::Native,
             )
             .await?;
         match result {
@@ -1270,6 +1298,14 @@ struct SettlementTimeoutOutOfRange;
 #[error("job settlement deadline elapsed")]
 struct SettlementDeadlineElapsed;
 
+#[derive(Debug, thiserror::Error)]
+#[error("could not encode verdict for job {job_id}")]
+struct VerdictEncodingError {
+    job_id: JobId,
+    #[source]
+    source: Arc<serde_json::Error>,
+}
+
 /// Sends a fenced [`JobCommand`] and retries within the configured settlement
 /// budget. The command's claim ID rejects a replacement claim. A concurrent
 /// renewal can advance the stream without changing ownership, so a version
@@ -1286,7 +1322,13 @@ async fn ack<Backend: EventBackend>(
             claim_id: ctx.claim_id.clone(),
             verdict: verdict.clone(),
         },
-        Some(Err(error)) => return Err(format!("could not encode job verdict: {error}").into()),
+        Some(Err(source)) => {
+            return Err(VerdictEncodingError {
+                job_id: ctx.job_id,
+                source: Arc::clone(source),
+            }
+            .into());
+        }
         None => ack_command(config, clock, ctx, plan)?,
     };
 

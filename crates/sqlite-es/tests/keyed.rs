@@ -159,6 +159,87 @@ mod tests {
         }
     }
 
+    #[derive(Serialize, Deserialize)]
+    enum Candidate {
+        Valid,
+        #[serde(skip_deserializing)]
+        WriteOnly,
+    }
+
+    impl KeyedJob for Candidate {
+        const KIND: &'static str = "candidate";
+        type Key = u64;
+        type Request = Option<Option<u32>>;
+        type Output = ();
+        type Error = InvalidReceipt;
+
+        fn generate(_: &u64, request: &Self::Request, _: JobId) -> Self {
+            use Candidate::{Valid, WriteOnly};
+
+            if matches!(request, Some(Some(_))) {
+                WriteOnly
+            } else {
+                Valid
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_codecs_cannot_reserve_a_key_or_enqueue() {
+        use DispatchError::{InvalidPayload, LossyRequest};
+
+        let pool = create_test_pool().await.unwrap();
+        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            runtime.dispatch::<Candidate>(9, Some(None)).await,
+            Err(LossyRequest)
+        ));
+        assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
+
+        assert!(matches!(
+            runtime.dispatch::<Candidate>(9, Some(Some(1))).await,
+            Err(InvalidPayload(_))
+        ));
+        assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
+
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM job_queue_projection")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn version_three_upgrade_rebuilds_legacy_pending_work() {
+        use event_sorcery::{CompactionPolicy, SchemaTarget};
+
+        let pool = create_test_pool().await.unwrap();
+        let backend = SqliteBackend { pool: pool.clone() };
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let id = JobId::new();
+        runtime
+            .enqueue_job_payload(id, "legacy".to_owned(), serde_json::Value::Null, 1)
+            .await
+            .unwrap();
+
+        sqlite_es::Reconciler::new(pool.clone())
+            .record_target(&SchemaTarget::new("job", 3, CompactionPolicy::Retain))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE job_queue_projection SET payload = json_set(payload, '$.Live.Pending.run_at', 200)")
+            .execute(&pool).await.unwrap();
+
+        let upgraded = JobRuntime::build(backend).await.unwrap();
+        assert_eq!(
+            upgraded.poll_jobs("legacy", 1, 10).await.unwrap(),
+            [id.to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn failed_queue_seed_rolls_back_the_key_and_job() {
         let pool = create_test_pool().await.unwrap();
@@ -225,6 +306,11 @@ mod tests {
         };
 
         assert!(matches!(
+            runtime.acknowledge_job(first.handle.clone()).await,
+            Err(event_sorcery::JobRuntimeError::SettlementRefused { .. })
+        ));
+
+        assert!(matches!(
             runtime
                 .claim_job(job.id, "replacement", now + 2, 1, 1)
                 .await
@@ -248,11 +334,11 @@ mod tests {
             pool: create_test_pool().await.unwrap(),
         };
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
-        assert!(runtime.load::<Receipt>(&9).await.unwrap().is_none());
+        let peer = JobRuntime::build(backend.clone()).await.unwrap();
 
         let (left, right) = tokio::join!(
             runtime.dispatch::<Receipt>(9, 7),
-            runtime.dispatch::<Receipt>(9, 7)
+            peer.dispatch::<Receipt>(9, 7)
         );
 
         let ((Created(original), Existing(retry)) | (Existing(retry), Created(original))) =

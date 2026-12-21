@@ -118,6 +118,12 @@ pub enum LoadError {
 /// Failure to create or recover a dispatch.
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
+    /// Encoding cannot preserve the immutable request.
+    #[error("request changed during serialization")]
+    LossyRequest,
+    /// The candidate cannot be decoded by the registered worker.
+    #[error("generated payload cannot be decoded")]
+    InvalidPayload(#[source] serde_json::Error),
     /// Candidate data could not be persisted as JSON.
     #[error(transparent)]
     Encode(#[from] serde_json::Error),
@@ -233,7 +239,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         request: J::Request,
     ) -> Result<Dispatch<J>, DispatchError> {
         use Dispatch::{Created, Existing};
-        use DispatchError::{Commit, Conflict};
+        use DispatchError::{Commit, Conflict, InvalidPayload, LossyRequest};
 
         let index = dispatch_key::<J>(&key)?;
         if let Some((job, terms)) = self.recover::<J>(&index).await? {
@@ -244,13 +250,21 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
             };
         }
 
+        let terms = serde_json::to_value(&request)?;
+        if serde_json::from_value::<J::Request>(terms.clone())? != request {
+            return Err(LossyRequest);
+        }
+
         let id = JobId::new();
+        let payload = serde_json::to_value(J::generate(&key, &request, id))?;
+        serde_json::from_value::<J>(payload.clone()).map_err(InvalidPayload)?;
+
         let candidate = Candidate {
             id,
             key: index.clone(),
             kind: JobKind::new(J::KIND),
-            request: serde_json::to_value(&request)?,
-            payload: serde_json::to_value(J::generate(&key, &request, id))?,
+            request: terms,
+            payload,
         };
 
         match self
@@ -291,9 +305,16 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         let store = self
             .reservations
             .get_or_try_init(|| async {
-                StoreBuilder::<Reservation, _>::with_backend(self.backend.clone())
-                    .build()
-                    .await
+                let open =
+                    || StoreBuilder::<Reservation, _>::with_backend(self.backend.clone()).build();
+
+                // A competing runtime may have registered the same schema after our read.
+                match open().await {
+                    Err(ReconcileError::Aggregate(AggregateError::AggregateConflict)) => {
+                        open().await
+                    }
+                    result => result,
+                }
             })
             .await?;
 
