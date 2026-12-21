@@ -11,7 +11,6 @@ use cqrs_es::{AggregateError, DomainEvent};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::JobRuntime;
 use crate::job::{
     DispatchKey, ErasedJob, JobEvent, JobKind, JobState, PendingPush, Route, Verdict,
 };
@@ -20,8 +19,8 @@ use crate::{
     ReconcileError, StandaloneJob, Store, StoreBuilder,
 };
 use crate::{
-    DeadReason, EventBackend, JobContext, JobFailure, JobId, JobOutcome, Reconciliation,
-    UnmaterializedStoreBackend,
+    DeadReason, EventBackend, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
+    Reconciliation, UnmaterializedStoreBackend,
 };
 
 /// An immutable payload generated for a caller-owned operation key.

@@ -96,6 +96,7 @@ mod engine;
 mod job;
 mod job_backend;
 mod job_store;
+mod keyed;
 mod lifecycle;
 mod persistence;
 mod projection;
@@ -154,15 +155,15 @@ pub use job::{
     DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
     JobStoreError, Label, PreparedJobRenewal, PreparedPendingJobs, StandaloneJob, plan_job_renewal,
 };
-pub use job_backend::keyed::{
-    Dispatch, DispatchError, JobHandler, JobStatus, KeyedJob, LoadError, RecoveredJob, Registered,
-};
 pub use job_backend::{
     Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,
     JobLeaseResult, JobRuntime, JobRuntimeError, JobScheduleError, JobSettlementResult,
     JobWorkerConfig, run_job,
 };
 pub use job_store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseRenewal};
+pub use keyed::{
+    Dispatch, DispatchError, JobHandler, JobStatus, KeyedJob, LoadError, RecoveredJob, Registered,
+};
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};
 pub use persistence::{

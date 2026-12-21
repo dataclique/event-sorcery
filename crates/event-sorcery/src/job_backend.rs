@@ -48,6 +48,7 @@ use crate::job::{
     enqueued_event, pending_seed_payload, plan_claim,
 };
 use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
+use crate::keyed::Reservation;
 use crate::projection::MaterializedView;
 use crate::view_backend::ViewBackend;
 use crate::{
@@ -55,18 +56,16 @@ use crate::{
     Store,
 };
 
-pub(crate) mod keyed;
-
 /// The durable-jobs runtime over one [`EventBackend`].
 ///
 /// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`], built
 /// once per process. Cheap to clone (the store and projection are `Arc`); one
 /// runtime is shared by every job type's worker.
 pub struct JobRuntime<Backend: EventBackend> {
-    backend: Backend,
+    pub(crate) backend: Backend,
     jobs: Arc<Store<JobState, Backend>>,
     queue: Arc<dyn JobQueueIndex>,
-    reservations: Arc<tokio::sync::OnceCell<Arc<Store<keyed::Reservation, Backend>>>>,
+    pub(crate) reservations: Arc<tokio::sync::OnceCell<Arc<Store<Reservation, Backend>>>>,
 }
 
 impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
