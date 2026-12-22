@@ -5,9 +5,9 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use sqlx::PgPool;
 
+    use event_sorcery::DispatchResult::{Created, Existing};
     use event_sorcery::{
-        DispatchError, DispatchResult, DispatchStatus, JobId, JobRuntime, KeyedJob, Never,
-        PersistenceBackend,
+        DispatchError, DispatchStatus, JobId, JobRuntime, KeyedJob, Never, PersistenceBackend,
     };
     use postgr_es::PostgresBackend;
 
@@ -41,11 +41,15 @@ mod tests {
         }
     }
 
+    async fn runtime(pool: PgPool) -> JobRuntime<PostgresBackend> {
+        let backend = PostgresBackend { pool };
+        backend.bootstrap_persistence().await.unwrap();
+        JobRuntime::build(backend).await.unwrap()
+    }
+
     #[sqlx::test(migrations = false)]
     async fn jsonb_numeric_normalization_cannot_reserve_an_unrecoverable_request(pool: PgPool) {
-        let backend = PostgresBackend { pool: pool.clone() };
-        backend.bootstrap_persistence().await.unwrap();
-        let runtime = JobRuntime::build(backend).await.unwrap();
+        let runtime = runtime(pool.clone()).await;
         let request = serde_json::json!({"samples": [1e18]});
 
         assert!(matches!(
@@ -63,11 +67,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn finite_measurements_round_trip_through_json_text_and_jsonb(pool: PgPool) {
-        use DispatchResult::{Created, Existing};
-
-        let backend = PostgresBackend { pool };
-        backend.bootstrap_persistence().await.unwrap();
-        let runtime = JobRuntime::build(backend).await.unwrap();
+        let runtime = runtime(pool).await;
         let request = serde_json::json!([0.845_512_408_225_570_1_f64, f64::MIN_POSITIVE]);
         let Created(first) = runtime
             .dispatch::<Measurement>(1, request.clone())
@@ -92,11 +92,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn different_kinds_recover_independently_under_the_same_key(pool: PgPool) {
-        use DispatchResult::Created;
-
-        let backend = PostgresBackend { pool };
-        backend.bootstrap_persistence().await.unwrap();
-        let runtime = JobRuntime::build(backend).await.unwrap();
+        let runtime = runtime(pool).await;
         let Created(first) = runtime.dispatch::<Report>(1, 10).await.unwrap() else {
             panic!("expected a new report");
         };
@@ -122,8 +118,6 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn independent_runtimes_share_one_dispatch(pool: PgPool) {
-        use DispatchResult::{Created, Existing};
-
         let backend = PostgresBackend { pool: pool.clone() };
         backend.bootstrap_persistence().await.unwrap();
         let left = JobRuntime::build(backend.clone()).await.unwrap();
