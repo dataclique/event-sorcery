@@ -1217,12 +1217,7 @@ mod tests {
         use Route::{Entity, Independent};
 
         for stage in [Entity, Independent] {
-            let mut state = claimed("worker", 1);
-            let JobState::Claimed { route, .. } = &mut state else {
-                panic!("expected a claim");
-            };
-
-            *route = Some(stage);
+            let state = routed_claim(stage, 0);
             let record = JobCommand::Record {
                 claim_id: ClaimId("worker".to_owned()),
                 verdict: Verdict::Success(deep_value()),
@@ -1238,7 +1233,7 @@ mod tests {
     #[test]
     fn replay_rejects_dead_letters_without_a_matching_execution() {
         use DeadReason::{Abandoned, Rejected, RetriesExhausted};
-        use JobState::{Claimed, Pending};
+        use JobState::Pending;
         use Route::{Delivery, Independent};
 
         let pending = Pending {
@@ -1250,12 +1245,8 @@ mod tests {
             claims: 0,
         };
 
-        let mut delivery = claimed("worker", 1);
-        let Claimed { route, .. } = &mut delivery else {
-            panic!("expected a claim");
-        };
+        let delivery = routed_claim(Delivery(Verdict::Success(serde_json::Value::Null)), 0);
 
-        *route = Some(Delivery(Verdict::Success(serde_json::Value::Null)));
         for (state, reason) in [
             (&pending, Abandoned),
             (&pending, RetriesExhausted),
@@ -1314,15 +1305,25 @@ mod tests {
     }
 
     fn claimed(claim_id: &str, claims: u32) -> JobState {
+        claim_state(claim_id, claims, None)
+    }
+
+    fn routed_claim(route: Route, attempt: u32) -> JobState {
+        claim_state("worker", 1, Some((route, attempt)))
+    }
+
+    fn claim_state(claim_id: &str, claims: u32, execution: Option<(Route, u32)>) -> JobState {
+        let (route, attempt) = execution.unzip();
+
         JobState::Claimed {
-            route: None,
+            route,
             kind: JobKind::new("send-email"),
             payload: serde_json::json!({}),
             worker: WorkerId::new(WorkerName::new("w")),
             claim_id: ClaimId(claim_id.to_string()),
             lease_until: at(100),
             run_at: at(0),
-            attempt: 0,
+            attempt: attempt.unwrap_or_default(),
             claims,
         }
     }
@@ -1465,15 +1466,9 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_entity_claims_only_deliver_the_same_abandonment() {
-        use JobState::Claimed;
         use Route::{Delivery, Entity};
 
-        let mut state = claimed("first", 1);
-        let Claimed { route, .. } = &mut state else {
-            panic!("expected active claim")
-        };
-
-        *route = Some(Entity);
+        let state = routed_claim(Entity, 0);
 
         let id = JobId::new();
         let mut payload = serde_json::to_string(&Lifecycle::Live(state)).unwrap();
@@ -1618,7 +1613,7 @@ mod tests {
 
     #[test]
     fn routed_retries_require_one_more_failed_attempt() {
-        use JobState::{Claimed, Pending};
+        use JobState::Pending;
         use Route::{Entity, Independent};
 
         for execution in [Entity, Independent] {
@@ -1637,13 +1632,7 @@ mod tests {
                 (u32::MAX, 0, None),
                 (1, 2, Some(pending)),
             ] {
-                let mut state = claimed("worker", 1);
-                let Claimed { route, attempt, .. } = &mut state else {
-                    panic!("expected a claim");
-                };
-
-                *route = Some(execution.clone());
-                *attempt = previous;
+                let state = routed_claim(execution.clone(), previous);
                 let event = JobEvent::RetryScheduled {
                     run_at: at(50),
                     attempt: recorded,

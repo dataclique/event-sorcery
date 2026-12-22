@@ -486,17 +486,21 @@ impl<'events> CommitRequest<'events> {
             .map(|request| request.for_stream(&stream))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut request = Self::new(stream, events).with_jobs(jobs);
-        if let Some(first) = events.first() {
-            let expected = first
-                .sequence
-                .checked_sub(1)
-                .ok_or(EngineError::OptimisticLock)?;
-            request = request.at_expected_version(expected);
-        }
-        if let Some((_, snapshot)) = snapshot_update {
-            request = request.with_snapshot(snapshot)?;
-        }
+        let request = Self::new(stream, events).with_jobs(jobs);
+        let request = match events.first() {
+            Some(first) => request.at_expected_version(
+                first
+                    .sequence
+                    .checked_sub(1)
+                    .ok_or(EngineError::OptimisticLock)?,
+            ),
+            None => request,
+        };
+
+        let request = match snapshot_update {
+            Some((_, snapshot)) => request.with_snapshot(snapshot)?,
+            None => request,
+        };
 
         Ok((request, pending_jobs))
     }
