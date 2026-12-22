@@ -148,7 +148,7 @@ pub use engine::{
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
 pub use job::recovery::{
-    Dispatch, DispatchError, DispatchStatus, JobHandler, KeyedJob, LoadError, RecoveredJob,
+    Dispatch, DispatchError, DispatchResult, DispatchStatus, JobHandler, KeyedJob, LoadError,
     Registered,
 };
 pub use job::runtime::{

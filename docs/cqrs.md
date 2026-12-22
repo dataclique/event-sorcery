@@ -120,7 +120,7 @@ returns a successful verdict to the origin store.
 For standalone work whose result must survive a lost response, implement
 `KeyedJob`. Pass the same key and immutable request to
 `runtime.dispatch::<Receipt>(key, request)` on every retry. Both
-`Dispatch::Created` and `Dispatch::Existing` carry the committed `RecoveredJob`.
+`DispatchResult::Created` and `DispatchResult::Existing` carry the committed `Dispatch`.
 `runtime.load::<Receipt>(&key)` returns `Ok(None)` only for an unknown key.
 `DispatchStatus` distinguishes pending work, success, rejection and exhaustion.
 

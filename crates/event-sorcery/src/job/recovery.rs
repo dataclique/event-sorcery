@@ -76,20 +76,20 @@ pub trait JobHandler<J: KeyedJob>: Send + Sync + 'static {
 pub struct Registered<Payload, Handler>(Payload, #[serde(skip)] PhantomData<fn() -> Handler>);
 
 /// The committed job, regardless of which caller won the reservation.
-pub enum Dispatch<J: KeyedJob> {
+pub enum DispatchResult<J: KeyedJob> {
     /// This request created the job.
-    Created(RecoveredJob<J>),
+    Created(Dispatch<J>),
     /// A previous or competing request created the job.
-    Existing(RecoveredJob<J>),
+    Existing(Dispatch<J>),
 }
 
 /// One dispatch reconstructed from retained events.
 #[derive(Debug)]
-pub struct RecoveredJob<J: KeyedJob> {
+pub struct Dispatch<J: KeyedJob> {
     /// Durable identity shared by all retries.
     pub id: JobId,
     /// Original generated arguments.
-    pub payload: J,
+    pub job: J,
     /// Latest recorded state.
     pub status: DispatchStatus<J::Output, J::Error>,
 }
@@ -305,11 +305,11 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
         &self,
         key: J::Key,
         request: J::Request,
-    ) -> Result<Dispatch<J>, DispatchError> {
-        use Dispatch::{Created, Existing};
+    ) -> Result<DispatchResult<J>, DispatchError> {
         use DispatchError::{
             Commit, Conflict, InvalidPayload, InvalidRequest, LossyPayload, LossyRequest,
         };
+        use DispatchResult::{Created, Existing};
 
         let index = dispatch_key::<J>(&key)?;
         if let Some((job, terms)) = self.recover::<J>(&index).await? {
@@ -366,10 +366,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
     }
 
     /// Recover the committed payload and result without consulting the polling row.
-    pub async fn load<J: KeyedJob>(
-        &self,
-        key: &J::Key,
-    ) -> Result<Option<RecoveredJob<J>>, LoadError> {
+    pub async fn load<J: KeyedJob>(&self, key: &J::Key) -> Result<Option<Dispatch<J>>, LoadError> {
         let index = dispatch_key::<J>(key)?;
         Ok(self.recover::<J>(&index).await?.map(|(job, _)| job))
     }
@@ -397,7 +394,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
     async fn recover<J: KeyedJob>(
         &self,
         key: &DispatchKey,
-    ) -> Result<Option<(RecoveredJob<J>, J::Request)>, LoadError> {
+    ) -> Result<Option<(Dispatch<J>, J::Request)>, LoadError> {
         let Some(Reservation(id)) = self
             .reservation_store()
             .await?
@@ -451,7 +448,7 @@ fn decode_history<J: KeyedJob>(
     key: &DispatchKey,
     id: JobId,
     events: Vec<SerializedEvent>,
-) -> Result<(RecoveredJob<J>, J::Request), LoadError> {
+) -> Result<(Dispatch<J>, J::Request), LoadError> {
     use LoadError::{
         Apply, DecodePayload, DecodeRequest, InvalidOrigin, InvalidTransition, MissingEvents,
         ReservationMismatch,
@@ -494,9 +491,9 @@ fn decode_history<J: KeyedJob>(
     };
 
     Ok((
-        RecoveredJob {
+        Dispatch {
             id,
-            payload: serde_json::from_value(payload).map_err(|source| DecodePayload(id, source))?,
+            job: serde_json::from_value(payload).map_err(|source| DecodePayload(id, source))?,
             status,
         },
         serde_json::from_value(request).map_err(|source| DecodeRequest(id, source))?,
@@ -646,10 +643,7 @@ mod tests {
 
         assert_eq!(pending.status, DispatchStatus::Pending);
         assert_eq!(complete.status, DispatchStatus::Succeeded(String::new()));
-        assert_eq!(
-            (complete.id, complete.payload, request),
-            (id, Export(23), 7)
-        );
+        assert_eq!((complete.id, complete.job, request), (id, Export(23), 7));
     }
 
     #[test]

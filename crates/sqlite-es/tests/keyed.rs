@@ -10,9 +10,9 @@ mod tests {
     use tokio::{sync::Notify, time::timeout};
 
     use event_sorcery::{
-        Clock, CompactionPolicy, DeadReason, Dispatch, DispatchError, DispatchStatus, EventBackend,
-        JobClaimResult, JobContext, JobFailure, JobHandler, JobId, JobOutcome, JobRuntime,
-        JobStatus, JobWorkerConfig, KeyedJob, LoadError, Registered, SchemaTarget,
+        Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus,
+        EventBackend, JobClaimResult, JobContext, JobFailure, JobHandler, JobId, JobOutcome,
+        JobRuntime, JobStatus, JobWorkerConfig, KeyedJob, LoadError, Registered, SchemaTarget,
         WorkerSettlementError, build_supervised_worker, plan_test_claim,
     };
     use sqlite_es::{SqliteBackend, testing::create_test_pool};
@@ -174,7 +174,8 @@ mod tests {
             let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
                 .await
                 .unwrap();
-            let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+            let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap()
+            else {
                 panic!("expected a new dispatch");
             };
 
@@ -211,7 +212,7 @@ mod tests {
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
-        let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+        let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
             panic!("expected a new dispatch");
         };
         run_claim(runtime.clone(), Submit, SystemTime::now()).await;
@@ -236,7 +237,7 @@ mod tests {
             (Ok(42), Succeeded(42)),
             (Err(InvalidReceipt), Rejected(InvalidReceipt)),
         ] {
-            use Dispatch::{Created, Existing};
+            use DispatchResult::{Created, Existing};
 
             let pool = create_test_pool().await.unwrap();
             let backend = SqliteBackend { pool: pool.clone() };
@@ -269,7 +270,7 @@ mod tests {
             };
 
             assert_eq!(replay.id, original.id);
-            assert_eq!(replay.payload, original.payload);
+            assert_eq!(replay.job, original.job);
             assert_eq!(replay.status, expected);
         }
     }
@@ -381,7 +382,8 @@ mod tests {
         .await
         .unwrap();
 
-        let Dispatch::Created(job) = runtime.dispatch::<Candidate>(9, None).await.unwrap() else {
+        let DispatchResult::Created(job) = runtime.dispatch::<Candidate>(9, None).await.unwrap()
+        else {
             panic!("expected a new dispatch");
         };
 
@@ -528,7 +530,7 @@ mod tests {
 
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
 
-        let Dispatch::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+        let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
             panic!("expected a new dispatch");
         };
 
@@ -573,7 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn different_kinds_recover_independently_under_the_same_key() {
-        use Dispatch::Created;
+        use DispatchResult::Created;
 
         let backend = SqliteBackend {
             pool: create_test_pool().await.unwrap(),
@@ -600,7 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_retries_recover_the_committed_identifiers() {
-        use Dispatch::{Created, Existing};
+        use DispatchResult::{Created, Existing};
 
         let backend = SqliteBackend {
             pool: create_test_pool().await.unwrap(),
@@ -620,7 +622,7 @@ mod tests {
         };
 
         assert_eq!(original.id, retry.id);
-        assert_eq!(original.payload, retry.payload);
+        assert_eq!(original.job, retry.job);
         let counts: (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'job_key'), \
                     (SELECT count(*) FROM events WHERE aggregate_type = 'job'), \
@@ -634,7 +636,7 @@ mod tests {
         let restarted = JobRuntime::build(backend).await.unwrap();
         let loaded = restarted.load::<Receipt>(&9).await.unwrap().unwrap();
         assert_eq!(loaded.id, original.id);
-        assert_eq!(loaded.payload, original.payload);
+        assert_eq!(loaded.job, original.job);
         assert_eq!(loaded.status, DispatchStatus::Pending);
 
         assert!(matches!(

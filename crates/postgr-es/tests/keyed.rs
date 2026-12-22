@@ -6,7 +6,7 @@ mod tests {
     use sqlx::PgPool;
 
     use event_sorcery::{
-        Dispatch, DispatchError, DispatchStatus, JobId, JobRuntime, KeyedJob, Never,
+        DispatchError, DispatchResult, DispatchStatus, JobId, JobRuntime, KeyedJob, Never,
         PersistenceBackend,
     };
     use postgr_es::PostgresBackend;
@@ -63,7 +63,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn finite_measurements_round_trip_through_json_text_and_jsonb(pool: PgPool) {
-        use Dispatch::{Created, Existing};
+        use DispatchResult::{Created, Existing};
 
         let backend = PostgresBackend { pool };
         backend.bootstrap_persistence().await.unwrap();
@@ -85,14 +85,14 @@ mod tests {
             panic!("expected the committed measurement");
         };
 
-        assert_eq!(first.payload.0, request);
+        assert_eq!(first.job.0, request);
         assert_eq!(retry.id, first.id);
-        assert_eq!(retry.payload, first.payload);
+        assert_eq!(retry.job, first.job);
     }
 
     #[sqlx::test(migrations = false)]
     async fn different_kinds_recover_independently_under_the_same_key(pool: PgPool) {
-        use Dispatch::Created;
+        use DispatchResult::Created;
 
         let backend = PostgresBackend { pool };
         backend.bootstrap_persistence().await.unwrap();
@@ -122,7 +122,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn independent_runtimes_share_one_dispatch(pool: PgPool) {
-        use Dispatch::{Created, Existing};
+        use DispatchResult::{Created, Existing};
 
         let backend = PostgresBackend { pool: pool.clone() };
         backend.bootstrap_persistence().await.unwrap();
@@ -143,7 +143,7 @@ mod tests {
         };
 
         assert_eq!(winner.id, retry.id);
-        assert_eq!(winner.payload, retry.payload);
+        assert_eq!(winner.job, retry.job);
         assert_eq!(retry.status, DispatchStatus::Pending);
         let counts: (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'job_key'), \
