@@ -143,19 +143,15 @@ pub(super) fn poll_jobs<J: Job, Backend: EventBackend>(
             }
         };
 
-        let candidates = match backend
-            .runtime
-            .queue
-            .find(&predicate, Some(&order), backend.config.scan_limit)
-            .await
-        {
-            Ok(ids) => ids,
-            Err(error) => {
-                warn!(?error, kind = J::KIND, "job poll failed; idling");
-                sleep(backend.config.poll_interval).await;
-                return Some((None, (backend, page)));
-            }
-        };
+        let candidates =
+            match (backend.runtime.scan)(predicate, order, backend.config.scan_limit).await {
+                Ok(ids) => ids,
+                Err(error) => {
+                    warn!(?error, kind = J::KIND, "job poll failed; idling");
+                    sleep(backend.config.poll_interval).await;
+                    return Some((None, (backend, page)));
+                }
+            };
 
         let next = if !candidates.is_empty()
             && i64::try_from(candidates.len()) == Ok(backend.config.scan_limit)

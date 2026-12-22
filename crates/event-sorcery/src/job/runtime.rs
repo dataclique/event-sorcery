@@ -18,19 +18,19 @@ use super::{
     WorkerId, enqueue_request, enqueued_event, pending_seed_payload, plan_claim,
 };
 use crate::{
-    ClaimOutcome, EventBackend, LeaseRenewal, MaterializedStoreBackend, MaterializedView,
-    MaterializedViewError, Never, ReconcileError, SendError, Store, ViewBackend,
+    ClaimOutcome, EventBackend, LeaseRenewal, MaterializedStoreBackend, MaterializedViewError,
+    Never, ReconcileError, SendError, Store,
 };
+
+type QueueScan = BoxFuture<'static, Result<Vec<String>, MaterializedViewError<JobState>>>;
 
 /// The durable-jobs runtime over one [`EventBackend`].
 ///
-/// Holds the job [`Store`] (cqrs/es) and the `job_queue_projection` [`MaterializedView`], built
-/// once per process. Cheap to clone (the store and projection are `Arc`); one
-/// runtime is shared by every job type's worker.
+/// Workers share the job store and the recovered queue projection across job types.
 pub struct JobRuntime<Backend: EventBackend> {
     pub(super) backend: Backend,
     pub(super) jobs: Arc<Store<JobState, Backend>>,
-    pub(super) queue: Arc<dyn JobQueueIndex>,
+    pub(super) scan: Arc<dyn Fn(Predicate, Order, i64) -> QueueScan + Send + Sync>,
     pub(super) recipients: Arc<super::delivery::Recipients>,
 }
 
@@ -45,7 +45,10 @@ impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
         Ok(Self {
             backend,
             jobs,
-            queue,
+            scan: Arc::new(move |predicate, order, limit| {
+                let queue = queue.clone();
+                Box::pin(async move { queue.find(&predicate, Some(&order), limit).await })
+            }),
             recipients: Arc::default(),
         })
     }
@@ -197,26 +200,6 @@ pub enum JobRuntimeError<BackendError> {
     InvalidClaimPolicy,
 }
 
-pub(super) trait JobQueueIndex: Send + Sync {
-    fn find<'query>(
-        &'query self,
-        predicate: &'query Predicate,
-        order: Option<&'query Order>,
-        limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>>;
-}
-
-impl<Backend: ViewBackend> JobQueueIndex for MaterializedView<JobState, Backend> {
-    fn find<'query>(
-        &'query self,
-        predicate: &'query Predicate,
-        order: Option<&'query Order>,
-        limit: i64,
-    ) -> BoxFuture<'query, Result<Vec<String>, MaterializedViewError<JobState>>> {
-        Box::pin(Self::find(self, predicate, order, limit))
-    }
-}
-
 fn runtime_job_error<BackendError>(error: JobStoreError) -> JobRuntimeError<BackendError> {
     match error {
         JobStoreError::InvalidInstant(millis) => JobRuntimeError::InvalidInstant(millis),
@@ -229,7 +212,7 @@ impl<Backend: EventBackend> Clone for JobRuntime<Backend> {
         Self {
             backend: self.backend.clone(),
             jobs: self.jobs.clone(),
-            queue: self.queue.clone(),
+            scan: self.scan.clone(),
             recipients: self.recipients.clone(),
         }
     }
@@ -267,12 +250,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         now_ms: i64,
         limit: u32,
     ) -> Result<Vec<String>, JobRuntimeError<Backend::Error>> {
-        self.queue
-            .find(
-                &poll_predicate(kind, now_ms),
-                Some(&poll_order()),
-                i64::from(limit),
-            )
+        (self.scan)(poll_predicate(kind, now_ms), poll_order(), i64::from(limit))
             .await
             .map_err(|error| JobRuntimeError::MaterializedView(Box::new(error)))
     }
