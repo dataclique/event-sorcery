@@ -386,7 +386,13 @@ async fn dispatched_job_settles_through_a_real_store() {
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         if stage == 1 {
             let claim = runtime
-                .claim_job(job_id.clone(), "ordinary", 2_000_000_000_000, 100, 1)
+                .claim_job(
+                    job_id.clone(),
+                    WorkerName::new("ordinary"),
+                    2_000_000_000_000,
+                    100,
+                    1,
+                )
                 .await
                 .unwrap();
 

@@ -328,7 +328,7 @@ mod tests {
     use super::*;
     use event_sorcery::{
         CompactionPolicy, JobClaimResult, JobId, JobRuntime, JobSeed, JobStoreError,
-        ReconcileError, SnapshotUpdate,
+        ReconcileError, SnapshotUpdate, WorkerName,
     };
 
     use crate::SqliteBackend;
@@ -926,7 +926,13 @@ mod tests {
         .await
         .unwrap();
         let outcome = jobs
-            .claim_job(id.clone(), "engine-test-worker", 1_000, 30_000, 50)
+            .claim_job(
+                id.clone(),
+                WorkerName::new("engine-test-worker"),
+                1_000,
+                30_000,
+                50,
+            )
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = outcome else {

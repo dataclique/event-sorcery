@@ -322,7 +322,9 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Notify;
 
-    use event_sorcery::{JobClaimResult, JobId, JobKind, JobLeaseResult, JobRuntime, JobSeed};
+    use event_sorcery::{
+        JobClaimResult, JobId, JobKind, JobLeaseResult, JobRuntime, JobSeed, WorkerName,
+    };
 
     use super::{
         ClaimDecision, SqliteJobError, TransactionOutcome, claim_job, enqueue_job,
@@ -351,7 +353,7 @@ mod tests {
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id.clone(), "worker", 1_000, 30_000, 10)
+            .claim_job(job_id.clone(), WorkerName::new("worker"), 1_000, 30_000, 10)
             .await
             .unwrap()
         else {

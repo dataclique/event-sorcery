@@ -28,7 +28,7 @@ use event_sorcery::{
     CompactionPolicy, DeadReason, EngineError, JobClaimHandle, JobClaimResult, JobId, JobKind,
     JobLeaseResult, JobRuntime, JobRuntimeError, JobSeed, JobSettlementResult, JobStoreError,
     OpaqueCommitRequest, OpaqueProposedEvent, OpaqueStoredEvent, ReconcileError,
-    SchemaReconciliation, SchemaTarget, StreamIdentity, decode_opaque_payload,
+    SchemaReconciliation, SchemaTarget, StreamIdentity, WorkerName, decode_opaque_payload,
     encode_opaque_payload,
 };
 use sqlite_es::{Engine, SnapshotWrite, SqliteBackend, SqliteJobError};
@@ -815,7 +815,7 @@ pub unsafe extern "C" fn es_job_claim(
             .runtime
             .block_on(lease.inner.jobs.claim_job(
                 job_id.clone(),
-                &worker_name,
+                WorkerName::new(worker_name),
                 now_ms,
                 lease_ms,
                 max_claims,

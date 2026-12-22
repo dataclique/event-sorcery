@@ -15,7 +15,7 @@ use super::worker::acknowledgement::{
 use super::worker::polling::{poll_order, poll_predicate};
 use super::{
     DeadReason, EnqueueRequest, Job, JobCommand, JobId, JobKind, JobState, JobStoreError, Route,
-    WorkerId, enqueue_request, enqueued_event, pending_seed_payload, plan_claim,
+    WorkerId, WorkerName, enqueue_request, enqueued_event, pending_seed_payload, plan_claim,
 };
 use crate::{
     ClaimOutcome, EventBackend, LeaseRenewal, MaterializedStoreBackend, MaterializedViewError,
@@ -283,17 +283,17 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
 
     /// Claims one existing queue candidate through the canonical claim planner.
     ///
-    /// Each call records a fresh worker identity derived from `worker_name`.
+    /// Each call records a fresh worker identity derived from `name`.
     /// Routed entity and independent jobs require native settlement and are skipped.
     pub async fn claim_job(
         &self,
         job_id: JobId,
-        worker_name: &str,
+        name: WorkerName,
         now_ms: i64,
         lease_ms: i64,
         max_claims: u32,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
-        let worker = WorkerId::new(worker_name);
+        let worker = WorkerId::new(name);
         if !valid_claim_deadline(now_ms, lease_ms) {
             return Err(JobRuntimeError::InvalidClaimPolicy);
         }

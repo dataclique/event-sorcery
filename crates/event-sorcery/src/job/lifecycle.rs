@@ -650,6 +650,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::WorkerName;
 
     fn claimed(route: Route, worker: WorkerId, claim_id: ClaimId, claims: u32) -> JobState {
         JobState::Claimed {
@@ -680,7 +681,7 @@ mod tests {
                     route: Some(route.clone()),
                     kind: JobKind::new("confirm"),
                     payload: json!({"order": 7}),
-                    worker: WorkerId::new("owner"),
+                    worker: WorkerId::new(WorkerName::new("owner")),
                     claim_id: ClaimId::new(),
                     lease_until: DateTime::from_timestamp(60, 0).unwrap(),
                     run_at: DateTime::UNIX_EPOCH,
@@ -719,7 +720,7 @@ mod tests {
         use Route::{Delivery, Entity};
 
         let replacement = ClaimId::new();
-        let worker = WorkerId::new("replacement");
+        let worker = WorkerId::new(WorkerName::new("replacement"));
         let reclaim = JobEvent::Claimed {
             worker: worker.clone(),
             claim_id: replacement.clone(),
@@ -727,7 +728,12 @@ mod tests {
             exhaustion: None,
         };
 
-        let executing = claimed(Entity, WorkerId::new("original"), ClaimId::new(), u32::MAX);
+        let executing = claimed(
+            Entity,
+            WorkerId::new(WorkerName::new("original")),
+            ClaimId::new(),
+            u32::MAX,
+        );
         assert_eq!(
             JobState::evolve(&executing, &reclaim),
             Err(JobError::ClaimOverflow)
@@ -736,7 +742,7 @@ mod tests {
         let route = Delivery(Verdict::Success(serde_json::json!(42)));
         let delivering = claimed(
             route.clone(),
-            WorkerId::new("original"),
+            WorkerId::new(WorkerName::new("original")),
             ClaimId::new(),
             u32::MAX,
         );
@@ -756,7 +762,12 @@ mod tests {
         use Verdict::{Rejected, Success};
 
         let owner = ClaimId::new();
-        let execution = claimed(Entity, WorkerId::new("original"), owner.clone(), 2);
+        let execution = claimed(
+            Entity,
+            WorkerId::new(WorkerName::new("original")),
+            owner.clone(),
+            2,
+        );
         let verdict = Success(serde_json::json!(42));
         let record = |claim_id| Record {
             claim_id,
@@ -781,7 +792,12 @@ mod tests {
             }]
         );
 
-        let delivery = claimed(Delivery(verdict), WorkerId::new("worker"), owner.clone(), 0);
+        let delivery = claimed(
+            Delivery(verdict),
+            WorkerId::new(WorkerName::new("worker")),
+            owner.clone(),
+            0,
+        );
         let replacement = Record {
             claim_id: owner.clone(),
             verdict: Rejected(serde_json::json!("declined")),
@@ -807,7 +823,12 @@ mod tests {
     fn a_worker_cannot_seal_abandonment_or_disguise_a_rejection_as_exhaustion() {
         use DeadReason::{Abandoned, Rejected};
 
-        let state = claimed(Route::Entity, WorkerId::new("worker"), ClaimId::new(), 2);
+        let state = claimed(
+            Route::Entity,
+            WorkerId::new(WorkerName::new("worker")),
+            ClaimId::new(),
+            2,
+        );
         for reason in [Abandoned, Rejected] {
             let event = JobEvent::VerdictSealed {
                 verdict: Verdict::Exhausted {

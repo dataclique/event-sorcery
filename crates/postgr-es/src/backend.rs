@@ -285,6 +285,7 @@ pub(crate) mod tests {
         Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventSourced,
         MaterializedStoreBackend, MaterializedView, MaterializedViewError, Never, Nil, OneOf,
         PersistenceBackend, Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
+        WorkerName,
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
@@ -1245,8 +1246,10 @@ pub(crate) mod tests {
             .enqueue(seed)
             .await
             .unwrap();
-        let event_sorcery::JobClaimResult::Claimed(claim) =
-            jobs.claim_job(job, "fixture", 0, 1000, 3).await.unwrap()
+        let event_sorcery::JobClaimResult::Claimed(claim) = jobs
+            .claim_job(job, WorkerName::new("fixture"), 0, 1000, 3)
+            .await
+            .unwrap()
         else {
             panic!("fixture job must be claimed");
         };

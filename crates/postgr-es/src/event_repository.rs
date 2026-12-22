@@ -849,8 +849,8 @@ mod tests {
     use event_sorcery::{
         CompactionPolicy, Effect, EventBackend, EventSourced, JobClaimResult, JobId, JobKind,
         JobLeaseResult, JobRuntime, JobSeed, JobSettlementResult, Never, Nil, PersistenceBackend,
-        SchemaRegistryWriter, SchemaTarget, StoreBuilder, buffer_pending_job, find_recovered_jobs,
-        plan_test_claim, recover_job_queue_row, with_pending_jobs,
+        SchemaRegistryWriter, SchemaTarget, StoreBuilder, WorkerName, buffer_pending_job,
+        find_recovered_jobs, plan_test_claim, recover_job_queue_row, with_pending_jobs,
     };
     use indexed_query::{Cmp, Predicate, Term, Value as IndexedValue};
 
@@ -2331,7 +2331,7 @@ mod tests {
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id.clone(), "worker", 1_000, 30_000, 10)
+            .claim_job(job_id.clone(), WorkerName::new("worker"), 1_000, 30_000, 10)
             .await
             .unwrap()
         else {
@@ -2785,7 +2785,7 @@ mod tests {
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id.clone(), "worker", 1_000, 30_000, 10)
+            .claim_job(job_id.clone(), WorkerName::new("worker"), 1_000, 30_000, 10)
             .await
             .unwrap()
         else {
@@ -3423,7 +3423,7 @@ mod tests {
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job.clone(), "fixture", 0, 1000, 3)
+            .claim_job(job.clone(), WorkerName::new("fixture"), 0, 1000, 3)
             .await
             .unwrap()
         else {
@@ -3463,7 +3463,7 @@ mod tests {
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id.clone(), "legacy", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), WorkerName::new("legacy"), 1_000, 30_000, 50)
             .await
             .unwrap()
         else {

@@ -363,14 +363,25 @@ impl JobKind {
     }
 }
 
+/// Application name for a worker, distinct from the unique identity of a running instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerName(String);
+
+impl WorkerName {
+    /// Name the worker that will claim a job.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+}
+
 /// Identifier of the worker holding a claim, recorded on `Claimed` for diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WorkerId(String);
 
 impl WorkerId {
     /// A process-run-unique worker id: the name plus a fresh ULID.
-    pub(crate) fn new(name: &str) -> Self {
-        Self(format!("{name}:{}", Ulid::new()))
+    pub(crate) fn new(name: WorkerName) -> Self {
+        Self(format!("{}:{}", name.0, Ulid::new()))
     }
 }
 
@@ -1130,7 +1141,7 @@ mod tests {
         let pending = JobState::originate(&enqueue(Entity)).unwrap();
         let abandonment = Claimed {
             exhaustion: Some(DeadReason::Abandoned),
-            worker: WorkerId::new("worker"),
+            worker: WorkerId::new(WorkerName::new("worker")),
             claim_id: ClaimId::new(),
             lease_until: at(10),
         };
@@ -1236,7 +1247,7 @@ mod tests {
             },
             JobEvent::Claimed {
                 exhaustion: None,
-                worker: WorkerId::new("worker"),
+                worker: WorkerId::new(WorkerName::new("worker")),
                 claim_id: ClaimId::new(),
                 lease_until: instant,
             },
@@ -1271,7 +1282,7 @@ mod tests {
             route: None,
             kind: JobKind::new("send-email"),
             payload: serde_json::json!({}),
-            worker: WorkerId::new("w"),
+            worker: WorkerId::new(WorkerName::new("w")),
             claim_id: ClaimId(claim_id.to_string()),
             lease_until: at(100),
             run_at: at(0),
@@ -1404,7 +1415,7 @@ mod tests {
             plan_claim(
                 &id,
                 Some(read),
-                &WorkerId::new("replacement"),
+                &WorkerId::new(WorkerName::new("replacement")),
                 101_000,
                 1,
                 2,
@@ -1446,7 +1457,7 @@ mod tests {
             } = plan_claim(
                 &id,
                 Some(read),
-                &WorkerId::new("replacement"),
+                &WorkerId::new(WorkerName::new("replacement")),
                 101_000 + version * 10,
                 1,
                 1,
@@ -1496,7 +1507,7 @@ mod tests {
 
         let event = JobEvent::Claimed {
             exhaustion: None,
-            worker: WorkerId::new("w"),
+            worker: WorkerId::new(WorkerName::new("w")),
             claim_id: ClaimId("c".to_string()),
             lease_until: at(100),
         };
@@ -1651,7 +1662,7 @@ mod tests {
 
             let event = JobEvent::Claimed {
                 exhaustion: None,
-                worker: WorkerId::new("property-worker"),
+                worker: WorkerId::new(WorkerName::new("property-worker")),
                 claim_id: ClaimId("property-claim".to_string()),
                 lease_until: at(100),
             };
@@ -1711,7 +1722,7 @@ mod tests {
                 route: None,
                 kind: JobKind::new("property-job"),
                 payload: serde_json::json!({}),
-                worker: WorkerId::new("property-worker"),
+                worker: WorkerId::new(WorkerName::new("property-worker")),
                 claim_id: ClaimId("property-claim".to_string()),
                 lease_until: at(100),
                 run_at: at(0),

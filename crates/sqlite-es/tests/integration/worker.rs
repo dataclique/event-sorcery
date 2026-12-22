@@ -199,7 +199,13 @@ async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
     assert_eq!(candidates, vec![job_id.to_string()]);
 
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id.clone(), "ffi-worker", 1_000, 30_000, 50)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("ffi-worker"),
+            1_000,
+            30_000,
+            50,
+        )
         .await
         .unwrap()
     else {
@@ -373,7 +379,13 @@ async fn runtime_facade_rejects_a_lease_instant_outside_chronos_range() {
     // The sum stays inside i64 but far outside chrono's range, so only the
     // representability check catches it.
     let error = runtime
-        .claim_job(job_id.clone(), "ffi-worker", i64::MAX - 1, 1, 50)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("ffi-worker"),
+            i64::MAX - 1,
+            1,
+            50,
+        )
         .await
         .unwrap_err();
 
@@ -399,7 +411,13 @@ async fn runtime_facade_retries_defers_and_dead_letters_through_job_commands() {
     let job_id = enqueue(&runtime, 1_000).await;
 
     let JobClaimResult::Claimed(first) = runtime
-        .claim_job(job_id.clone(), "ffi-worker", 1_000, 30_000, 50)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("ffi-worker"),
+            1_000,
+            30_000,
+            50,
+        )
         .await
         .unwrap()
     else {
@@ -414,7 +432,13 @@ async fn runtime_facade_retries_defers_and_dead_letters_through_job_commands() {
     );
 
     let JobClaimResult::Claimed(second) = runtime
-        .claim_job(job_id.clone(), "ffi-worker", 2_000, 30_000, 50)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("ffi-worker"),
+            2_000,
+            30_000,
+            50,
+        )
         .await
         .unwrap()
     else {
@@ -427,7 +451,13 @@ async fn runtime_facade_retries_defers_and_dead_letters_through_job_commands() {
     );
 
     let JobClaimResult::Claimed(third) = runtime
-        .claim_job(job_id.clone(), "ffi-worker", 3_000, 30_000, 50)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("ffi-worker"),
+            3_000,
+            30_000,
+            50,
+        )
         .await
         .unwrap()
     else {
@@ -465,14 +495,20 @@ async fn facade_fences_the_previous_owner_after_the_reclaimer_renews() {
     let job_id = enqueue(&runtime, 1_000).await;
 
     let outcome = runtime
-        .claim_job(job_id.clone(), "w1", 1_000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 1_000, 30_000, 50)
         .await
         .unwrap();
     let JobClaimResult::Claimed(stale) = outcome else {
         panic!("expected the first claim to win");
     };
     let JobClaimResult::Claimed(current) = runtime
-        .claim_job(job_id.clone(), "w2", 1_000 + 31_000, 30_000, 50)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("w2"),
+            1_000 + 31_000,
+            30_000,
+            50,
+        )
         .await
         .unwrap()
     else {
@@ -735,7 +771,7 @@ async fn claim_appends_claimed_and_marks_the_row() {
     let job_id = enqueue(&runtime, 1000).await;
 
     let outcome = runtime
-        .claim_job(job_id.clone(), "w1", 1000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 1000, 30_000, 50)
         .await
         .unwrap();
 
@@ -762,7 +798,13 @@ async fn runtime_facade_reports_a_refused_settlement_as_terminal() {
     let job_id = enqueue(&runtime, 1_000).await;
 
     let JobClaimResult::Claimed(claimed) = runtime
-        .claim_job(job_id.clone(), "ffi-worker", 1_000, 30_000, 50)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("ffi-worker"),
+            1_000,
+            30_000,
+            50,
+        )
         .await
         .unwrap()
     else {
@@ -818,7 +860,7 @@ async fn standalone_enqueue_seeds_a_claimable_pending_job() {
 
     let now_ms = Utc::now().timestamp_millis() + 1_000;
     let outcome = runtime
-        .claim_job(job_id.clone(), "w1", now_ms, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), now_ms, 30_000, 50)
         .await
         .unwrap();
     assert!(matches!(outcome, JobClaimResult::Claimed(_)));
@@ -837,7 +879,7 @@ async fn upgrade_rebuilds_a_current_version_legacy_queue_row() {
     let job_id = enqueue(&runtime, 1_000).await;
 
     let JobClaimResult::Claimed(claimed) = runtime
-        .claim_job(job_id.clone(), "legacy", 1_000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("legacy"), 1_000, 30_000, 50)
         .await
         .unwrap()
     else {
@@ -1003,11 +1045,11 @@ async fn second_sequential_claim_is_not_runnable() {
     let job_id = enqueue(&runtime, 1000).await;
 
     let first = runtime
-        .claim_job(job_id.clone(), "w1", 1000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 1000, 30_000, 50)
         .await
         .unwrap();
     let second = runtime
-        .claim_job(job_id.clone(), "w2", 1000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w2"), 1000, 30_000, 50)
         .await
         .unwrap();
 
@@ -1029,7 +1071,7 @@ async fn claimed_job_is_not_runnable_before_its_lease_expires() {
         .unwrap();
     let job_id = enqueue(&runtime, 1000).await;
     runtime
-        .claim_job(job_id, "w1", 1000, 30_000, 50)
+        .claim_job(job_id, WorkerName::new("w1"), 1000, 30_000, 50)
         .await
         .unwrap();
 
@@ -1048,13 +1090,13 @@ async fn expired_lease_is_reclaimable_without_counting_an_attempt() {
         .unwrap();
     let job_id = enqueue(&runtime, 1000).await;
     runtime
-        .claim_job(job_id.clone(), "w1", 1000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 1000, 30_000, 50)
         .await
         .unwrap();
 
     let later = 1000 + 31_000;
     let outcome = runtime
-        .claim_job(job_id, "w2", later, 30_000, 50)
+        .claim_job(job_id, WorkerName::new("w2"), later, 30_000, 50)
         .await
         .unwrap();
 
@@ -1110,7 +1152,13 @@ async fn a_task_reclaimed_after_polling_does_not_run_on_its_old_lease() {
     let task = poll_task(&runtime, 1_000).await;
     let reclaimed_at = 31_001;
     let JobClaimResult::Claimed(_) = runtime
-        .claim_job(job_id.clone(), "replacement", reclaimed_at, 30_000, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("replacement"),
+            reclaimed_at,
+            30_000,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -1392,7 +1440,7 @@ async fn ack_retry_then_kill_via_commands() {
         .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let JobClaimResult::Claimed(first) = runtime
-        .claim_job(job_id.clone(), "w1", 1_000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 1_000, 30_000, 50)
         .await
         .unwrap()
     else {
@@ -1415,7 +1463,7 @@ async fn ack_retry_then_kill_via_commands() {
     );
 
     let JobClaimResult::Claimed(second) = runtime
-        .claim_job(job_id.clone(), "w1", 2_000, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 2_000, 30_000, 50)
         .await
         .unwrap()
     else {
@@ -1462,7 +1510,7 @@ async fn ack_is_fenced_when_a_reclaimer_holds_the_job() {
             let job_id = job_id.clone();
             async move {
                 let JobClaimResult::Claimed(_) = runtime
-                    .claim_job(job_id, "w2", 32_000, 30_000, 50)
+                    .claim_job(job_id, WorkerName::new("w2"), 32_000, 30_000, 50)
                     .await
                     .unwrap()
                 else {
@@ -1531,7 +1579,7 @@ async fn claim_budget_dead_letters_a_crash_loop() {
     let mut now = 1000;
     for _ in 0..2 {
         let outcome = runtime
-            .claim_job(job_id.clone(), "w1", now, 30_000, 2)
+            .claim_job(job_id.clone(), WorkerName::new("w1"), now, 30_000, 2)
             .await
             .unwrap();
         assert!(matches!(outcome, JobClaimResult::Claimed(_)));
@@ -1539,7 +1587,7 @@ async fn claim_budget_dead_letters_a_crash_loop() {
     }
 
     let outcome = runtime
-        .claim_job(job_id.clone(), "w1", now, 30_000, 2)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), now, 30_000, 2)
         .await
         .unwrap();
     assert!(matches!(outcome, JobClaimResult::Abandoned));

@@ -9,7 +9,7 @@ use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::time::timeout;
 
-use event_sorcery::{CommittedHead, EventBackend, JobId, JobSeed, plan_test_claim};
+use event_sorcery::{CommittedHead, EventBackend, JobId, JobSeed, WorkerName, plan_test_claim};
 
 use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresEventRepository};
 
@@ -176,7 +176,7 @@ async fn lost_settlement_acknowledgement_is_not_a_refusal(pool: PgPool) {
         .await
         .unwrap();
     let event_sorcery::JobClaimResult::Claimed(claim) = jobs
-        .claim_job(job.clone(), "ack-lost", 0, 1000, 2)
+        .claim_job(job.clone(), WorkerName::new("ack-lost"), 0, 1000, 2)
         .await
         .unwrap()
     else {

@@ -18,7 +18,7 @@ use std::time::Duration;
 use tower::limit::ConcurrencyLimitLayer;
 use tower_layer::Stack;
 
-use super::WorkerId;
+use super::{WorkerId, WorkerName};
 use crate::Job;
 use crate::{DeliveryPolicy, EventBackend, JobRuntime};
 use acknowledgement::{AckService, SETTLEMENT_TIMEOUT};
@@ -38,7 +38,7 @@ struct EventStoreBackend<J: Job, Backend: EventBackend> {
 impl<J: Job, Backend: EventBackend> EventStoreBackend<J, Backend> {
     fn configured(
         runtime: JobRuntime<Backend>,
-        worker_name: &str,
+        name: WorkerName,
         config: JobWorkerConfig,
         clock: Clock,
         accepts: fn(Option<&crate::job::Route>) -> bool,
@@ -46,7 +46,7 @@ impl<J: Job, Backend: EventBackend> EventStoreBackend<J, Backend> {
         let poller = JobPoller {
             accepts,
             runtime: runtime.clone(),
-            worker_id: WorkerId::new(worker_name),
+            worker_id: WorkerId::new(name),
             config: config.clone(),
             clock: clock.clone(),
         };
@@ -123,7 +123,7 @@ pub mod conformance {
         JobScheduleError, JobWorkerConfig, Task, WorkerContext,
     };
     use crate::job::Route;
-    use crate::{JobOutcome, Never};
+    use crate::{JobOutcome, Never, WorkerName};
 
     /// Poll and close an ordinary worker in adapter conformance tests.
     pub fn test_job_poller<J: Job<Id = Never>, Backend: EventBackend>(
@@ -131,7 +131,13 @@ pub mod conformance {
         config: JobWorkerConfig,
         clock: Clock,
     ) -> impl ApalisBackend<Task = Task<J>, Error = JobScheduleError> {
-        EventStoreBackend::configured(runtime, J::KIND, config, clock, Route::for_standalone)
+        EventStoreBackend::configured(
+            runtime,
+            WorkerName::new(J::KIND),
+            config,
+            clock,
+            Route::for_standalone,
+        )
     }
 
     /// Run a previously polled task through the real lease and settlement middleware.
@@ -149,7 +155,7 @@ pub mod conformance {
     ) -> Result<JobOutcome<()>, BoxDynError> {
         let mut worker = EventStoreBackend::<J, _>::configured(
             runtime.clone(),
-            J::KIND,
+            WorkerName::new(J::KIND),
             config,
             clock,
             Route::for_standalone,

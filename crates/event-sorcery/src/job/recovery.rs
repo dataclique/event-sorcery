@@ -333,7 +333,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::job::{ClaimId, WorkerId};
+    use crate::job::{ClaimId, WorkerId, WorkerName};
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     struct Export(u64);
@@ -409,7 +409,7 @@ mod tests {
                 run_at: DateTime::UNIX_EPOCH,
             },
             JobEvent::Claimed {
-                worker: WorkerId::new("export"),
+                worker: WorkerId::new(WorkerName::new("export")),
                 claim_id: ClaimId::new(),
                 lease_until: DateTime::from_timestamp(60, 0).unwrap(),
                 exhaustion: None,

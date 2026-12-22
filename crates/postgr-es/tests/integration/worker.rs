@@ -20,7 +20,7 @@ use tokio::{
 use event_sorcery::{
     Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
     JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig, Never,
-    PersistenceBackend, build_supervised_worker,
+    PersistenceBackend, WorkerName, build_supervised_worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -143,7 +143,13 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
         .await
         .unwrap();
     let JobClaimResult::Claimed(first) = original
-        .claim_job(job_id.clone(), "original", run_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("original"),
+            run_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -185,7 +191,13 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
         [job_id.to_string()]
     );
     let JobClaimResult::Claimed(retry) = restarted
-        .claim_job(job_id.clone(), "retry", retry_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("retry"),
+            retry_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -209,7 +221,13 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
         Vec::<String>::new()
     );
     let JobClaimResult::Claimed(stale) = restarted
-        .claim_job(job_id.clone(), "deferred", defer_until, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("deferred"),
+            defer_until,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -228,7 +246,13 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     );
     let reclaim_at = defer_until + lease_ms + 1;
     let JobClaimResult::Claimed(current) = reclaimer
-        .claim_job(job_id.clone(), "reclaimer", reclaim_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("reclaimer"),
+            reclaim_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -299,7 +323,13 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id.clone(), "interrupted", run_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("interrupted"),
+            run_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -363,7 +393,7 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
     let JobClaimResult::Claimed(reclaimed) = restarted
         .claim_job(
             job_id.clone(),
-            "recovered",
+            WorkerName::new("recovered"),
             run_at + lease_ms + 1,
             lease_ms,
             10,
@@ -528,7 +558,13 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id.clone(), "interrupted", run_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("interrupted"),
+            run_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -606,7 +642,13 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
         [job_key]
     );
     let JobClaimResult::Claimed(_) = observer
-        .claim_job(job_id, "recovered", expired_at, lease_ms, 10)
+        .claim_job(
+            job_id,
+            WorkerName::new("recovered"),
+            expired_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -631,7 +673,13 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id.clone(), "settling", run_at, 1_000, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("settling"),
+            run_at,
+            1_000,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -698,7 +746,13 @@ async fn settlement_feed_fence_abort_preserves_the_database_error(pool: PgPool) 
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id.clone(), "settling", run_at, 1_000, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("settling"),
+            run_at,
+            1_000,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -757,7 +811,7 @@ async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) 
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id.clone(), "worker", 1, 30_000, 10)
+        .claim_job(job_id.clone(), WorkerName::new("worker"), 1, 30_000, 10)
         .await
         .unwrap()
     else {

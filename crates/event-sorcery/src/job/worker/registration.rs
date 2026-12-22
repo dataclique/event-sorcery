@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::{Clock, EventStoreBackend, Job, JobWorkerConfig};
 use crate::job::delivery::Recipients;
-use crate::{EventBackend, JobContext, JobRuntime, Never};
+use crate::{EventBackend, JobContext, JobRuntime, Never, WorkerName};
 
 /// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
 /// receives the job's durable identity alongside its input.
@@ -48,7 +48,7 @@ pub fn register<J: Job, Backend: EventBackend + Unpin>(
         let name = format!("{}-{index}", J::KIND);
         let backend = EventStoreBackend::<J, _>::configured(
             runtime.clone(),
-            &name,
+            WorkerName::new(&name),
             config.clone(),
             clock.clone(),
             |route| route.is_some() || TypeId::of::<J::Id>() == TypeId::of::<Never>(),

@@ -10,8 +10,8 @@ use tokio::{sync::Notify, time::timeout};
 use event_sorcery::{
     Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus,
     EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
-    JobRuntime, JobStatus, JobWorkerConfig, LoadError, SchemaTarget, WorkerSettlementError,
-    build_supervised_worker, plan_test_claim,
+    JobRuntime, JobStatus, JobWorkerConfig, LoadError, SchemaTarget, WorkerName,
+    WorkerSettlementError, build_supervised_worker, plan_test_claim,
 };
 use sqlite_es::{SqliteBackend, testing::create_test_pool};
 
@@ -118,7 +118,13 @@ async fn independent_workers_leave_unrouted_jobs_for_ordinary_claims() {
     runtime.dispatch::<Receipt>(9, receipt()).await.unwrap();
     run_claim::<Receipt>(runtime.clone(), Submit, SystemTime::now()).await;
     let event_sorcery::JobClaimResult::Claimed(job) = runtime
-        .claim_job(ordinary, "ordinary", 2_000_000_000_000, 1000, 50)
+        .claim_job(
+            ordinary,
+            WorkerName::new("ordinary"),
+            2_000_000_000_000,
+            1000,
+            50,
+        )
         .await
         .unwrap()
     else {
@@ -526,7 +532,7 @@ async fn exhausted_claims_are_not_a_business_rejection() {
 
         assert!(matches!(
             runtime
-                .claim_job(stream.clone(), "ordinary", at, 1, 1)
+                .claim_job(stream.clone(), WorkerName::new("ordinary"), at, 1, 1)
                 .await
                 .unwrap(),
             JobClaimResult::Skipped

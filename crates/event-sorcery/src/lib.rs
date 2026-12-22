@@ -159,7 +159,7 @@ pub use job::worker::{Backoff, Clock, JobScheduleError, JobWorkerConfig, run_job
 pub use job::{
     DeadReason, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobSettlement,
     JobSettlementFoldError, JobStatus, JobStoreError, PreparedJobRenewal, PreparedPendingJobs,
-    plan_job_renewal,
+    WorkerName, plan_job_renewal,
 };
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};
