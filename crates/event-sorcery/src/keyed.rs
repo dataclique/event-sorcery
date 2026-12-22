@@ -422,49 +422,45 @@ fn dispatch_key<J: KeyedJob>(key: &J::Key) -> Result<DispatchKey, serde_json::Er
     serde_json::to_string(&(J::KIND, key.to_string())).map(DispatchKey)
 }
 
+fn decode_event(id: JobId, expected: usize, row: SerializedEvent) -> Result<JobEvent, LoadError> {
+    use LoadError::{DecodeEvent, InvalidMetadata, SequenceGap};
+
+    if row.sequence != expected {
+        return Err(SequenceGap {
+            id,
+            expected,
+            actual: row.sequence,
+        });
+    }
+
+    let event: JobEvent =
+        serde_json::from_value(row.payload).map_err(|source| DecodeEvent(id, expected, source))?;
+
+    if row.aggregate_id != id.to_string()
+        || row.aggregate_type != JobState::AGGREGATE_TYPE
+        || row.event_type != event.event_type()
+        || row.event_version != event.event_version()
+    {
+        return Err(InvalidMetadata(id, expected));
+    }
+
+    Ok(event)
+}
+
 fn decode_history<J: KeyedJob>(
     key: &DispatchKey,
     id: JobId,
     events: Vec<SerializedEvent>,
 ) -> Result<(RecoveredJob<J>, J::Request), LoadError> {
-    use JobEvent::{
-        Claimed, Completed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled,
-        VerdictSealed,
-    };
-    use JobStatus::{Exhausted, Pending, Rejected, Succeeded};
     use LoadError::{
-        Apply, DecodeEvent, DecodePayload, DecodeRejection, DecodeRequest, DecodeSuccess,
-        InvalidMetadata, InvalidOrigin, InvalidTransition, MissingEvents, MissingVerdict,
-        ReservationMismatch, SequenceGap,
+        Apply, DecodePayload, DecodeRequest, InvalidOrigin, InvalidTransition, MissingEvents,
+        ReservationMismatch,
     };
-    use Verdict::Success;
 
-    let mut events = (1..=events.len()).zip(events).map(|(expected, row)| {
-        if row.sequence != expected {
-            return Err(SequenceGap {
-                id,
-                expected,
-                actual: row.sequence,
-            });
-        }
-
-        let event: JobEvent = serde_json::from_value(row.payload)
-            .map_err(|source| DecodeEvent(id, expected, source))?;
-
-        if row.aggregate_id != id.to_string()
-            || row.aggregate_type != JobState::AGGREGATE_TYPE
-            || row.event_type != event.event_type()
-            || row.event_version != event.event_version()
-        {
-            return Err(InvalidMetadata(id, expected));
-        }
-
-        Ok((expected, event))
-    });
-
-    let (_, first) = events.next().ok_or(MissingEvents(id))??;
-    let mut state = JobState::originate(&first).ok_or(InvalidOrigin(id))?;
-    let Enqueued {
+    let mut rows = events.into_iter();
+    let first = decode_event(id, 1, rows.next().ok_or(MissingEvents(id))?)?;
+    let initial = JobState::originate(&first).ok_or(InvalidOrigin(id))?;
+    let JobEvent::Enqueued {
         kind,
         payload,
         route: Some(Route::Keyed {
@@ -481,41 +477,21 @@ fn decode_history<J: KeyedJob>(
         return Err(ReservationMismatch(id));
     }
 
-    let mut status = Pending;
-    for event in events {
-        let (sequence, event) = event?;
-        state = JobState::evolve(&state, &event)
-            .map_err(|source| Apply(id, sequence, Box::new(source)))?
-            .ok_or(InvalidTransition(id, sequence))?;
-        status = match event {
-            Completed {
-                verdict: Success(value),
-            } => Succeeded(
-                serde_json::from_value(value)
-                    .map_err(|source| DecodeSuccess(id, sequence, source))?,
-            ),
-            Completed {
-                verdict: Verdict::Rejected(value),
-            } => Rejected(
-                serde_json::from_value(value)
-                    .map_err(|source| DecodeRejection(id, sequence, source))?,
-            ),
-            Dead {
-                reason: DeadReason::Rejected,
-                ..
-            } => return Err(MissingVerdict(id, sequence)),
-            Dead { reason, .. } => Exhausted(reason),
-            Claimed { .. } | LeaseRenewed { .. } | Rescheduled { .. } | RetryScheduled { .. } => {
-                Pending
-            }
-            Enqueued { .. }
-            | JobEvent::Succeeded
-            | VerdictSealed { .. }
-            | Completed {
-                verdict: Verdict::Exhausted { .. },
-            } => return Err(InvalidTransition(id, sequence)),
-        };
-    }
+    let (_, last) = (2..)
+        .zip(rows)
+        .try_fold((initial, None), |(state, _), (sequence, row)| {
+            let event = decode_event(id, sequence, row)?;
+            let next = JobState::evolve(&state, &event)
+                .map_err(|source| Apply(id, sequence, Box::new(source)))?
+                .ok_or(InvalidTransition(id, sequence))?;
+
+            Ok::<_, LoadError>((next, Some((sequence, event))))
+        })?;
+
+    let status = match last {
+        None => JobStatus::Pending,
+        Some((sequence, event)) => decode_status::<J>(id, sequence, event)?,
+    };
 
     Ok((
         RecoveredJob {
@@ -525,6 +501,48 @@ fn decode_history<J: KeyedJob>(
         },
         serde_json::from_value(request).map_err(|source| DecodeRequest(id, source))?,
     ))
+}
+
+fn decode_status<J: KeyedJob>(
+    id: JobId,
+    sequence: usize,
+    event: JobEvent,
+) -> Result<JobStatus<J::Output, J::Error>, LoadError> {
+    use JobEvent::{
+        Claimed, Completed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled,
+        VerdictSealed,
+    };
+    use JobStatus::{Exhausted, Pending, Rejected, Succeeded};
+    use LoadError::{DecodeRejection, DecodeSuccess, InvalidTransition, MissingVerdict};
+    use Verdict::Success;
+
+    Ok(match event {
+        Completed {
+            verdict: Success(value),
+        } => Succeeded(
+            serde_json::from_value(value).map_err(|source| DecodeSuccess(id, sequence, source))?,
+        ),
+        Completed {
+            verdict: Verdict::Rejected(value),
+        } => Rejected(
+            serde_json::from_value(value)
+                .map_err(|source| DecodeRejection(id, sequence, source))?,
+        ),
+        Dead {
+            reason: DeadReason::Rejected,
+            ..
+        } => return Err(MissingVerdict(id, sequence)),
+        Dead { reason, .. } => Exhausted(reason),
+        Claimed { .. } | LeaseRenewed { .. } | Rescheduled { .. } | RetryScheduled { .. } => {
+            Pending
+        }
+        Enqueued { .. }
+        | JobEvent::Succeeded
+        | VerdictSealed { .. }
+        | Completed {
+            verdict: Verdict::Exhausted { .. },
+        } => return Err(InvalidTransition(id, sequence)),
+    })
 }
 
 impl<Payload: KeyedJob, Handler: JobHandler<Payload>> WorkerJob<Self>
@@ -562,5 +580,92 @@ impl<Payload: KeyedJob, Handler: JobHandler<Payload>> WorkerJob<Self>
         };
 
         ctx.record(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use serde_json::json;
+
+    use super::*;
+    use crate::job::{ClaimId, WorkerId};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Export(u64);
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize, thiserror::Error)]
+    #[error("invalid period")]
+    struct InvalidPeriod;
+
+    impl KeyedJob for Export {
+        const KIND: &'static str = "export";
+        type Key = u64;
+        type Request = u32;
+        type Output = String;
+        type Error = InvalidPeriod;
+
+        fn generate(key: &u64, _: &u32, _: JobId) -> Self {
+            Self(*key)
+        }
+    }
+
+    fn history(id: JobId, verdict: Verdict) -> Vec<SerializedEvent> {
+        let events = [
+            JobEvent::Enqueued {
+                kind: JobKind::new(Export::KIND),
+                payload: json!(23),
+                route: Some(Route::Keyed {
+                    key: dispatch_key::<Export>(&23).unwrap(),
+                    request: json!(7),
+                }),
+                run_at: DateTime::UNIX_EPOCH,
+            },
+            JobEvent::Claimed {
+                worker: WorkerId::new("export"),
+                claim_id: ClaimId::new(),
+                lease_until: DateTime::from_timestamp(60, 0).unwrap(),
+                exhaustion: None,
+            },
+            JobEvent::Completed { verdict },
+        ];
+
+        (1..)
+            .zip(events)
+            .map(|(sequence, event)| event.serialized(id, sequence).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn replay_distinguishes_an_empty_result_from_an_unfinished_export() {
+        let id = JobId::new();
+        let key = dispatch_key::<Export>(&23).unwrap();
+        let events = history(id, Verdict::Success(json!("")));
+        let (pending, _) = decode_history::<Export>(&key, id, events[..2].to_vec()).unwrap();
+        let (complete, request) = decode_history::<Export>(&key, id, events).unwrap();
+
+        assert_eq!(pending.status, JobStatus::Pending);
+        assert_eq!(complete.status, JobStatus::Succeeded(String::new()));
+        assert_eq!(
+            (complete.id, complete.payload, request),
+            (id, Export(23), 7)
+        );
+    }
+
+    #[test]
+    fn replay_rejects_a_different_key_and_identifies_a_malformed_rejection() {
+        let id = JobId::new();
+        let events = history(id, Verdict::Rejected(json!(false)));
+        let other = dispatch_key::<Export>(&24).unwrap();
+        let key = dispatch_key::<Export>(&23).unwrap();
+
+        assert!(matches!(
+            decode_history::<Export>(&other, id, events.clone()),
+            Err(LoadError::ReservationMismatch(found)) if found == id
+        ));
+        assert!(matches!(
+            decode_history::<Export>(&key, id, events),
+            Err(LoadError::DecodeRejection(found, 3, source)) if found == id && source.is_data()
+        ));
     }
 }
