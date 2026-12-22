@@ -239,6 +239,12 @@ pub(crate) enum JobError {
     ClaimOverflow,
 }
 
+impl From<serde_json::Error> for JobError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::InvalidVerdict(error.to_string())
+    }
+}
+
 impl JobState {
     fn accepts_dead_letter(&self, reason: &DeadReason) -> bool {
         use DeadReason::{Abandoned, RetriesExhausted};
@@ -626,12 +632,11 @@ impl EventSourced for JobState {
                 ));
             }
 
-            let invalid = |error: serde_json::Error| JobError::InvalidVerdict(error.to_string());
-            checked_json(&event).map_err(invalid)?;
+            checked_json(&event)?;
 
             if matches!(event, VerdictSealed { .. }) {
                 let next = Self::evolve(self, &event)?.ok_or(JobError::UnsupportedSettlement)?;
-                checked_json(&Lifecycle::Live(next)).map_err(invalid)?;
+                checked_json(&Lifecycle::Live(next))?;
             }
         }
 

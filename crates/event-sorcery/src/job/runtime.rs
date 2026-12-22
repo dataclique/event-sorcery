@@ -9,8 +9,8 @@ use tokio::time::Instant;
 use indexed_query::{Order, Predicate};
 
 use super::worker::acknowledgement::{
-    SETTLEMENT_TIMEOUT, SettlementTimeoutOutOfRange, SettlementVerdict, report_fenced_settlement,
-    settled_outcome, settlement_attempt,
+    SETTLEMENT_TIMEOUT, SettlementDeadlineElapsed, SettlementTimeoutOutOfRange, SettlementVerdict,
+    report_fenced_settlement, settled_outcome, settlement_attempt,
 };
 use super::worker::polling::{poll_order, poll_predicate};
 use super::{
@@ -198,6 +198,12 @@ pub enum JobRuntimeError<BackendError> {
     /// The requested lease or claim budget cannot produce a valid claim.
     #[error("invalid job claim policy")]
     InvalidClaimPolicy,
+}
+
+impl<BackendError> From<SettlementDeadlineElapsed> for JobRuntimeError<BackendError> {
+    fn from(error: SettlementDeadlineElapsed) -> Self {
+        Self::Aggregate(Box::new(error))
+    }
 }
 
 impl<BackendError> From<JobStoreError> for JobRuntimeError<BackendError> {
@@ -457,9 +463,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
             .checked_add(SETTLEMENT_TIMEOUT)
             .ok_or_else(|| JobRuntimeError::Aggregate(Box::new(SettlementTimeoutOutOfRange)))?;
 
-        let verdict = settlement_attempt(&self.jobs, job_id, command, deadline)
-            .await
-            .map_err(|elapsed| JobRuntimeError::Aggregate(Box::new(elapsed)))?;
+        let verdict = settlement_attempt(&self.jobs, job_id, command, deadline).await?;
 
         match verdict {
             Applied => Ok(JobSettlementResult::Applied),

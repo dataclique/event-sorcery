@@ -163,7 +163,7 @@ impl std::str::FromStr for JobId {
             if serde_json::to_string(&pair)? != raw {
                 return Err(InvalidJobId);
             }
-        } else if raw.parse::<Ulid>().map_err(|_| InvalidJobId)?.to_string() != raw {
+        } else if raw.parse::<Ulid>()?.to_string() != raw {
             return Err(InvalidJobId);
         }
 
@@ -653,6 +653,12 @@ pub enum JobSettlementFoldError {
     /// The job transition rejected the outcome.
     #[error("cannot apply job settlement")]
     Apply(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<ulid::DecodeError> for JobSettlementFoldError {
+    fn from(_: ulid::DecodeError) -> Self {
+        Self::InvalidJobId
+    }
 }
 
 impl From<JobError> for JobSettlementFoldError {
