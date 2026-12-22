@@ -10,7 +10,7 @@
 //!     const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
 //! }
 //! job_configuration! {
-//!     type Key = u64;
+//!     type Id = u64;
 //! }
 //! ```
 //!

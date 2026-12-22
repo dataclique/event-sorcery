@@ -19,6 +19,15 @@ pub(crate) async fn execute<J: Job>(
     }
 
     let outcome = run_job(job, ctx.clone(), Data::new(input)).await;
+    if ctx.route.is_none() {
+        use JobOutcome::{Defer, Done};
+
+        return outcome.map(|result| match result {
+            Done(_) => Done(()),
+            Defer(delay) => Defer(delay),
+        });
+    }
+
     ctx.record(outcome)
 }
 
@@ -62,7 +71,7 @@ mod tests {
         type Input = ();
         type Output = u64;
         type Error = Declined;
-        type Key = u64;
+        type Id = u64;
         const KIND: &'static str = "charge";
 
         fn perform(

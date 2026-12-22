@@ -966,22 +966,18 @@ current binding limitation.
 the originating command's events and any snapshot. A failed commit MUST leave
 neither the command nor the job partially published. Standalone
 `JobRuntime::enqueue` and `enqueue_with_delay` commit the job event and row in
-their own transaction. Implementing `Job` alone MUST NOT make a type eligible
-for standalone enqueue, which cannot supply an origin or reserve a key.
+their own transaction. Only jobs with `Job::Id = Never` allow ordinary enqueue.
+Where no caller ID is supplied, the runtime generates a ULID.
 An enqueue cannot make a previous event or external effect atomic with it.
 
 The same `Job` implementation supports independent `JobRuntime::dispatch` and
 entity `Effect::Dispatch`. Both use `worker!` with the operation's dependencies.
 
-`JobRuntime::dispatch` reserves a key within one job kind and commits its
-job ID, complete caller-supplied job and queue seed atomically. Backends MUST
-enforce uniqueness on the encoded kind and key in sequence-one job events.
-`EventBackend::dispatched_job` takes `&DispatchKey`, not a caller string or
-job ID. The runtime constructs this value from `Job::KIND` and the stable
-`Display` representation of `Job::Key`. The backend binds its canonical
-encoding unchanged and reads the matching stream ID from that same history.
-No second aggregate owns the key. Reusing
-that key with an equal job returns the original ID and payload, including after
+`JobRuntime::dispatch` commits the complete job and queue seed atomically.
+`Dispatch::id` is the caller's `Job::Id`. The canonical JSON pair of `Job::KIND`
+and the stable display value of that ID identifies the stream, queue row and
+worker claims directly. No additional ULID or lookup index is required.
+Reusing that ID with an equal job returns the original ID and payload, including after
 restart. Different terms conflict. `JobRuntime::load` reads retained history,
 not the polling row. It distinguishes absence from failure, pending work, typed
 success, definitive rejection and operational exhaustion. Historical success

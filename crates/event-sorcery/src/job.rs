@@ -67,8 +67,9 @@ pub trait Job: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send +
         + Sync
         + 'static;
 
-    /// Caller-defined key within this kind. Its display must be stable and injective.
-    type Key: std::fmt::Display + Sync + Send;
+    /// Caller ID within this kind. Its display must be stable and injective.
+    /// Use [`crate::Never`] for jobs enqueued without a caller ID.
+    type Id: Clone + std::fmt::Display + Sync + Send + 'static;
 
     /// Stable identifier for this job kind, recorded on the `Enqueued` event
     /// and used to route a job to the worker that runs it.

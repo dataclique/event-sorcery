@@ -40,7 +40,7 @@ mod tests {
 
         const KIND: &'static str = "test-job";
 
-        type Key = u64;
+        type Id = Never;
 
         fn check(
             &self,
@@ -72,7 +72,7 @@ mod tests {
 
         const KIND: &'static str = "worker-probe";
 
-        type Key = u64;
+        type Id = Never;
 
         fn check(
             &self,

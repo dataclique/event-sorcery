@@ -4,11 +4,12 @@ use apalis_core::task::Task;
 use apalis_core::task::data::MissingDataError;
 use apalis_core::task::from_request::FromRequest;
 use apalis_core::worker::builder::WorkerBuilder;
+use std::any::TypeId;
 use std::future::{Future, ready};
 use std::sync::Arc;
 
 use super::{Clock, EventStoreBackend, Job, JobWorkerConfig};
-use crate::{EventBackend, JobContext, JobRuntime};
+use crate::{EventBackend, JobContext, JobRuntime, Never};
 
 /// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
 /// receives the job's durable identity alongside its input.
@@ -49,7 +50,7 @@ pub fn register<J: Job, Backend: EventBackend + Unpin>(
             &name,
             config.clone(),
             clock.clone(),
-            |route| route.is_some(),
+            |route| route.is_some() || TypeId::of::<J::Id>() == TypeId::of::<Never>(),
         );
 
         WorkerBuilder::new(name)

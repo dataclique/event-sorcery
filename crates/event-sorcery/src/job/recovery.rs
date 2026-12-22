@@ -141,7 +141,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     /// Atomically reserve a kind-scoped key or return the original dispatch.
     pub async fn dispatch<J: Job>(
         &self,
-        key: J::Key,
+        key: J::Id,
         job: J,
     ) -> Result<DispatchResult<J>, DispatchError> {
         use DispatchError::{Commit, Conflict, InvalidPayload, LossyPayload};
@@ -193,7 +193,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     }
 
     /// Recover the committed payload and result without consulting the polling row.
-    pub async fn load<J: Job>(&self, key: &J::Key) -> Result<Option<Dispatch<J>>, LoadError> {
+    pub async fn load<J: Job>(&self, key: &J::Id) -> Result<Option<Dispatch<J>>, LoadError> {
         let index = dispatch_key::<J>(key)?;
         self.recover::<J>(&index).await
     }
@@ -219,7 +219,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     }
 }
 
-fn dispatch_key<J: Job>(key: &J::Key) -> Result<DispatchKey, serde_json::Error> {
+fn dispatch_key<J: Job>(key: &J::Id) -> Result<DispatchKey, serde_json::Error> {
     DispatchKey::for_kind(J::KIND, key)
 }
 
@@ -357,7 +357,7 @@ mod tests {
 
     impl Job for Export {
         const KIND: &'static str = "export";
-        type Key = u64;
+        type Id = u64;
         type Input = ();
         type Output = String;
         type Error = InvalidPeriod;

@@ -114,7 +114,7 @@ impl Job for BenchJob {
     type Input = ();
     type Output = u64;
     type Error = Never;
-    type Key = u64;
+    type Id = u64;
 
     const KIND: &'static str = "bench-job";
 

@@ -17,7 +17,7 @@ mod tests {
 
     impl Job for Report {
         const KIND: &'static str = "report";
-        type Key = u64;
+        type Id = u64;
         type Input = ();
         type Output = u64;
         type Error = Never;
@@ -46,7 +46,7 @@ mod tests {
 
     impl Job for Measurement {
         const KIND: &'static str = "measurement";
-        type Key = u64;
+        type Id = u64;
         type Input = ();
         type Output = ();
         type Error = Never;

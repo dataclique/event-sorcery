@@ -13,7 +13,7 @@ mod tests {
 
     use event_sorcery::{
         Clock, Job, JobContext, JobFailure, JobId, JobOutcome, JobRuntime, JobStatus,
-        JobWorkerConfig, PersistenceBackend, build_supervised_worker,
+        JobWorkerConfig, Never, PersistenceBackend, build_supervised_worker,
     };
     use postgr_es::PostgresBackend;
 
@@ -31,7 +31,7 @@ mod tests {
 
         const KIND: &'static str = "claim-clock-probe";
 
-        type Key = u64;
+        type Id = Never;
 
         fn check(
             &self,

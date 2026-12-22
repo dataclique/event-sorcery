@@ -803,7 +803,7 @@ mod tests {
         type Input = ();
         type Output = String;
         type Error = OrderRejected;
-        type Key = u64;
+        type Id = u64;
 
         const KIND: &'static str = "place-order";
 
@@ -1045,7 +1045,7 @@ mod tests {
         type Input = Arc<std::sync::Mutex<Vec<&'static str>>>;
         type Output = String;
         type Error = OrderRejected;
-        type Key = u64;
+        type Id = u64;
 
         const KIND: &'static str = "probe";
 

@@ -21,7 +21,7 @@ mod tests {
 
     use event_sorcery::{
         Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome,
-        JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig,
+        JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig, Never,
         PersistenceBackend, build_supervised_worker,
     };
     use postgr_es::PostgresBackend;
@@ -42,7 +42,7 @@ mod tests {
 
         const KIND: &'static str = "postgres-worker-probe";
 
-        type Key = u64;
+        type Id = Never;
 
         fn check(
             &self,

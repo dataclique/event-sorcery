@@ -137,7 +137,7 @@ mod tests {
         type Input = Arc<ExternalProbe>;
         type Output = u32;
         type Error = Rejected;
-        type Key = u64;
+        type Id = u64;
 
         const KIND: &'static str = "submit-request";
 

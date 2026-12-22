@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     ClaimOutcome, EventBackend, LeaseRenewal, MaterializedStoreBackend, MaterializedView,
-    MaterializedViewError, ReconcileError, SendError, Store, ViewBackend,
+    MaterializedViewError, Never, ReconcileError, SendError, Store, ViewBackend,
 };
 
 /// The durable-jobs runtime over one [`EventBackend`].
@@ -499,6 +499,15 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         }
     }
 
+    /// Only jobs without a caller ID can be enqueued directly.
+    ///
+    /// ```compile_fail,E0271
+    /// use event_sorcery::{EventBackend, Job, JobRuntime};
+    /// async fn bypass<B: EventBackend, J: Job<Id = u64>>(runtime: &JobRuntime<B>, job: J) {
+    ///     let _ = runtime.enqueue(job).await;
+    /// }
+    /// ```
+    ///
     /// Standalone durable enqueue (ADR-0007): append `job`'s `Enqueued` event and
     /// seed its pending `job_queue_projection` row in the backend's own transaction. This is
     /// the reactor / poller / job-chain / startup enqueue path -- there is no
@@ -509,13 +518,16 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     /// for entity jobs and [`Self::dispatch`] for keyed jobs. A standalone
     /// enqueue is its own transaction -- NOT atomic with whatever event or poll
     /// prompted it (that has already committed).
-    pub async fn enqueue<J: Job>(&self, job: J) -> Result<JobId, JobEnqueueError<Backend::Error>> {
+    pub async fn enqueue<J: Job<Id = Never>>(
+        &self,
+        job: J,
+    ) -> Result<JobId, JobEnqueueError<Backend::Error>> {
         self.enqueue_resolved(job, None).await
     }
 
     /// Like [`enqueue`](Self::enqueue) but the job becomes runnable only after
     /// `delay` from now -- for self-rescheduling pollers and deferred work.
-    pub async fn enqueue_with_delay<J: Job>(
+    pub async fn enqueue_with_delay<J: Job<Id = Never>>(
         &self,
         job: J,
         delay: std::time::Duration,
@@ -525,7 +537,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
 
     // Takes `job` by value (not `&J`): an owned `Job` is `Send` and so the future
     // is `Send`, whereas a `&J` held across the await would demand `J: Sync`.
-    async fn enqueue_resolved<J: Job>(
+    async fn enqueue_resolved<J: Job<Id = Never>>(
         &self,
         job: J,
         delay: Option<std::time::Duration>,

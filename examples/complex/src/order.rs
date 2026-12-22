@@ -159,7 +159,7 @@ impl Job for SendOrderConfirmation {
     type Input = Confirmer;
     type Output = ();
     type Error = Never;
-    type Key = OrderId;
+    type Id = OrderId;
 
     const KIND: &'static str = "send-order-confirmation";
 

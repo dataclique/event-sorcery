@@ -166,7 +166,7 @@ impl Job for NotifyClosed {
     type Input = Notifier;
     type Output = ();
     type Error = Never;
-    type Key = TicketId;
+    type Id = TicketId;
 
     const KIND: &'static str = "notify-closed";
 
@@ -206,7 +206,7 @@ impl Job for SweepStaleTickets {
 
     const KIND: &'static str = "sweep-stale-tickets";
 
-    type Key = u64;
+    type Id = u64;
 
     fn check(
         &self,

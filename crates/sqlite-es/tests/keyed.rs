@@ -35,7 +35,7 @@ mod tests {
 
     impl Job for Receipt {
         const KIND: &'static str = "receipt";
-        type Key = u64;
+        type Id = u64;
         type Input = Client;
         type Output = u64;
         type Error = InvalidReceipt;
@@ -280,7 +280,7 @@ mod tests {
 
     impl Job for Candidate {
         const KIND: &'static str = "candidate";
-        type Key = u64;
+        type Id = u64;
         type Input = serde_json::Value;
         type Output = serde_json::Value;
         type Error = InvalidReceipt;
@@ -576,6 +576,7 @@ mod tests {
         };
 
         assert_eq!(first.job, original);
+        assert_eq!(first.id.to_string(), "9");
 
         let Existing(retry) = runtime
             .dispatch::<Receipt>(9, original.clone())

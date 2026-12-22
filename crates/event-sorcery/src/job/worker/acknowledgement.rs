@@ -707,7 +707,7 @@ mod tests {
         type Output = ();
         type Error = TestPerformError;
 
-        type Key = u64;
+        type Id = u64;
         const KIND: &'static str = "fallible-job";
 
         fn check(
