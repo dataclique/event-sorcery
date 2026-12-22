@@ -557,7 +557,61 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::job::{ClaimId, JobStatus};
+    use crate::job::{ClaimId, JobStatus, Verdict};
+
+    #[test]
+    fn delivery_failure_keeps_the_claim_fence_and_ignores_the_execution_budget() {
+        use JobCommand::{Kill, Reschedule};
+        use Route::{Delivery, Independent};
+
+        let clock = Clock::from_fn(|| DateTime::UNIX_EPOCH);
+        let config = JobWorkerConfig::default();
+        let mut ctx = JobContext {
+            claim_id: ClaimId::new(),
+            attempt: config.max_attempts - 1,
+            route: Some(Delivery(Verdict::Success(42.into()))),
+            ..JobContext::default()
+        };
+
+        ctx.delivery.retry_delay = Duration::from_secs(17);
+        let failure = || AckPlan::Failed("timeout".to_owned());
+        let command = ack_command(&config, &clock, &ctx, failure()).unwrap();
+
+        let Reschedule { claim_id, run_at } = command else {
+            panic!("delivery must retry without another execution: {command:?}");
+        };
+
+        assert_eq!(claim_id, ctx.claim_id);
+        assert_eq!(run_at, DateTime::UNIX_EPOCH + TimeDelta::seconds(17));
+
+        ctx.route = Some(Independent);
+        assert!(matches!(
+            ack_command(&config, &clock, &ctx, failure()).unwrap(),
+            Kill { claim_id, reason: DeadReason::RetriesExhausted, error }
+                if claim_id == ctx.claim_id && error == "timeout"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conflict_followed_by_a_reclaim_stops_settlement_at_the_fence() {
+        use AggregateError::{AggregateConflict, UserError};
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut attempts = 0;
+        let verdict = retry_settlement_conflicts(deadline, || {
+            attempts += 1;
+            ready(Err(match attempts {
+                1 => AggregateConflict,
+                2 => UserError(LifecycleError::Apply(JobError::Fenced)),
+                _ => panic!("a stale owner must not retry"),
+            }))
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(verdict, SettlementVerdict::Fenced));
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     #[tracing_test::traced_test]

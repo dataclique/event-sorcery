@@ -259,13 +259,13 @@ fn lease_millis(duration: Duration) -> i64 {
 #[cfg(test)]
 mod tests {
     use apalis_core::task::from_request::FromRequest;
-    use serde_json::json;
+    use serde_json::{Value as JsonValue, json};
 
     use super::*;
     use crate::job::{ClaimId, Verdict};
     use crate::{JobClaimHandle, StreamIdentity};
 
-    fn delivery(payload: serde_json::Value) -> ClaimedJob {
+    fn delivery(payload: JsonValue) -> ClaimedJob {
         ClaimedJob {
             handle: JobClaimHandle {
                 route: Some(Route::Delivery(Verdict::Success(json!(42)))),
@@ -294,6 +294,46 @@ mod tests {
             ctx.route,
             Some(Route::Delivery(Verdict::Success(json!(42))))
         );
+    }
+
+    #[tokio::test]
+    async fn an_envelope_shaped_payload_cannot_authorize_entity_delivery() {
+        let payload = json!({
+            "stream": {"aggregate_type": "Desk", "aggregate_id": "7"},
+            "job": 9
+        });
+
+        for route in [None, Some(Route::Independent)] {
+            let mut claim = delivery(payload.clone());
+            claim.handle.route = route.clone();
+            let handle = &claim.handle;
+            let owner = handle.claim_id.clone();
+            let id = handle.job_id.clone();
+            let task = build_task::<JsonValue>(claim, &JobWorkerConfig::default()).unwrap();
+            let ctx = JobContext::from_request(&task).await.unwrap();
+
+            assert_eq!(task.args, payload);
+            assert_eq!(ctx.stream, None);
+            assert_eq!(ctx.route, route);
+            assert_eq!(ctx.job_id, id);
+            assert_eq!(ctx.claim_id, owner);
+            assert_eq!((ctx.claim_seq, ctx.attempt), (4, 2));
+        }
+    }
+
+    #[test]
+    fn malformed_entity_work_never_falls_back_to_an_ordinary_task() {
+        let config = JobWorkerConfig::default();
+        let mut claim = delivery(json!({"job": 9}));
+        claim.handle.route = Some(Route::Entity);
+        assert!(build_task::<JsonValue>(claim, &config).is_none());
+
+        let invalid_job = delivery(json!({
+            "stream": {"aggregate_type": "Desk", "aggregate_id": "7"},
+            "job": "not a number"
+        }));
+
+        assert!(build_task::<u64>(invalid_job, &config).is_none());
     }
 
     #[test]
