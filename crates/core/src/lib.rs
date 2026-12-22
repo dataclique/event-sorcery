@@ -5,7 +5,7 @@ mod job_claim;
 mod projection_recovery;
 mod view_backend;
 
-pub use job_backend::EventBackend;
+pub use job_backend::{DispatchKey, EventBackend};
 pub use job_claim::{ClaimDecision, ClaimOutcome, ClaimRead, JOB_AGGREGATE_TYPE, LeaseRenewal};
 
 pub use projection_recovery::{

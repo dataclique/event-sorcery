@@ -1,10 +1,48 @@
 //! Storage contract for atomic commands and durable job operations.
 
+use cqrs_es::persist::{PersistedEventRepository, SerializedEvent};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt::Display;
 use std::future::Future;
 
-use cqrs_es::persist::{PersistedEventRepository, SerializedEvent};
-
 use crate::{ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, LeaseRenewal};
+
+/// The identity of an independent dispatch, not the ULID of its job stream.
+///
+/// The runtime combines `Job::KIND` and the caller-supplied `Job::Key` once for
+/// both dispatch and recovery. Backends bind [`Self::as_str`] directly to the
+/// lookup on the first job event. Do not serialize it a second time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct DispatchKey(String);
+
+impl DispatchKey {
+    /// Encode the job kind and the stable display value of its caller key as a JSON pair.
+    pub fn for_kind(kind: &str, caller_key: &impl Display) -> serde_json::Result<Self> {
+        serde_json::to_string(&(kind, caller_key.to_string())).map(Self)
+    }
+
+    /// The exact text stored in the dispatch index.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for DispatchKey {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let encoded = String::deserialize(decoder)?;
+        let (kind, caller): (String, String) =
+            serde_json::from_str(&encoded).map_err(D::Error::custom)?;
+        let key = Self::for_kind(&kind, &caller).map_err(D::Error::custom)?;
+        if key.as_str() != encoded {
+            return Err(D::Error::custom("noncanonical dispatch key"));
+        }
+
+        Ok(key)
+    }
+}
 
 /// A complete event-sorcery backend.
 ///
@@ -33,12 +71,19 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
     /// Applies the canonical events + snapshots + `job_queue_projection` schema.
     fn migrate(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Find the stream whose first job event contains this encoded kind and caller key.
+    /// Find the stream whose first job event contains this [`DispatchKey`].
     /// Enqueue must enforce uniqueness in the same transaction as the queue seed.
     /// A missing queue row does not remove a dispatch from this lookup.
+    ///
+    /// ```compile_fail,E0308
+    /// use event_sorcery_core::EventBackend;
+    /// async fn lookup<B: EventBackend>(backend: &B) {
+    ///     let _ = backend.dispatched_job("order-42").await;
+    /// }
+    /// ```
     fn dispatched_job(
         &self,
-        key: &str,
+        key: &DispatchKey,
     ) -> impl Future<Output = Result<Option<String>, Self::Error>> + Send;
 
     /// Claims one job in a single write-locked transaction: re-read the row, hand
@@ -79,4 +124,28 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
         event: SerializedEvent,
         payload: String,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_identity_preserves_kind_and_caller_key_boundaries() {
+        let key = DispatchKey::for_kind("order", &"a:b").unwrap();
+        assert_eq!(key.as_str(), r#"["order","a:b"]"#);
+        assert_ne!(key, DispatchKey::for_kind("order:a", &"b").unwrap());
+        let stored = serde_json::to_value(&key).unwrap();
+        assert_eq!(stored, serde_json::json!(r#"["order","a:b"]"#));
+        assert_eq!(serde_json::from_value::<DispatchKey>(stored).unwrap(), key);
+    }
+
+    #[test]
+    fn a_raw_caller_id_or_noncanonical_pair_is_not_a_dispatch_key() {
+        for invalid in ["42", "not-json", r#"["order",42]"#, r#"["order", "42"]"#] {
+            let error =
+                serde_json::from_value::<DispatchKey>(serde_json::json!(invalid)).unwrap_err();
+            assert!(error.is_data(), "{invalid}: {error}");
+        }
+    }
 }

@@ -118,7 +118,7 @@ use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
 pub use event_sorcery_core::{
-    CompactionPolicy, MaterializedViewCheckpoint, MaterializedViewRecoveryMode,
+    CompactionPolicy, DispatchKey, MaterializedViewCheckpoint, MaterializedViewRecoveryMode,
     MaterializedViewRecoveryStorage, MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 

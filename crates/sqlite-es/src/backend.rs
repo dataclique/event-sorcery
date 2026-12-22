@@ -4,7 +4,8 @@ use cqrs_es::persist::SerializedEvent;
 use sqlx::SqlitePool;
 
 use event_sorcery_core::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, LeaseRenewal,
+    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, DispatchKey, EventBackend,
+    LeaseRenewal,
 };
 
 use crate::{MIGRATOR, NativeRepository, SqliteJobError, claim_job, enqueue_job, renew_job};
@@ -31,12 +32,12 @@ impl EventBackend for SqliteBackend {
         Ok(())
     }
 
-    async fn dispatched_job(&self, key: &str) -> Result<Option<String>, Self::Error> {
+    async fn dispatched_job(&self, key: &DispatchKey) -> Result<Option<String>, Self::Error> {
         Ok(sqlx::query_scalar!(
             "SELECT aggregate_id FROM events
              WHERE aggregate_type = 'job' AND sequence = 1
                AND json_extract(payload, '$.Enqueued.route.Keyed') = ?1",
-            key
+            key.as_str()
         )
         .fetch_optional(&self.pool)
         .await?)

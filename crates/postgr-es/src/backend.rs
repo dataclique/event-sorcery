@@ -9,9 +9,9 @@ use sqlx::PgPool;
 use sqlx::migrate::MigrateError;
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, EventSourced,
-    LeaseRenewal, MaterializedStoreBackend, MaterializedView, Nil, ReconcileError, Table,
-    UnmaterializedStoreBackend, guard_snapshot,
+    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, DispatchKey, EventBackend,
+    EventSourced, LeaseRenewal, MaterializedStoreBackend, MaterializedView, Nil, ReconcileError,
+    Table, UnmaterializedStoreBackend, guard_snapshot,
 };
 
 use crate::committed_feed::{MissingStorageSchema, application_schema};
@@ -118,12 +118,12 @@ impl EventBackend for PostgresBackend {
         Ok(())
     }
 
-    async fn dispatched_job(&self, key: &str) -> Result<Option<String>, Self::Error> {
+    async fn dispatched_job(&self, key: &DispatchKey) -> Result<Option<String>, Self::Error> {
         Ok(sqlx::query_scalar!(
             "SELECT aggregate_id FROM events
              WHERE aggregate_type = 'job' AND sequence = 1
                AND payload #>> '{Enqueued,route,Keyed}' = $1",
-            key
+            key.as_str()
         )
         .fetch_optional(&self.pool)
         .await?)
