@@ -121,6 +121,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     else {
         return Err("expected a new confirmation".into());
     };
+    assert_eq!(dispatch.id, imported);
     assert!(matches!(
         runtime
             .dispatch(

@@ -330,7 +330,7 @@ where
         match send().await? {
             Applied => return Ok(()),
             Fenced => {
-                report_fenced_settlement(job_id, settled);
+                report_fenced_settlement(&job_id, settled);
                 return Ok(());
             }
             Transient(error) => {
@@ -465,7 +465,7 @@ pub(in crate::job) fn settled_outcome(
     }
 }
 
-pub(in crate::job) fn report_fenced_settlement(job_id: JobId, settled: SettledOutcome) {
+pub(in crate::job) fn report_fenced_settlement(job_id: &JobId, settled: SettledOutcome) {
     use SettledOutcome::{Delivery, Succeeded, Unsuccessful};
 
     match settled {
@@ -588,7 +588,7 @@ mod tests {
             (ack, Delivery(rejection), "WARN", "delivery fenced"),
         ] {
             let id = JobId::new();
-            report_fenced_settlement(id.clone(), settled_outcome(&command, Some(&route)));
+            report_fenced_settlement(&id, settled_outcome(&command, Some(&route)));
             logs_assert(|lines| {
                 let field = format!("job_id={id}");
                 if lines.iter().any(|line| {

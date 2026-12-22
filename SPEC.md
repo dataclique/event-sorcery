@@ -1003,7 +1003,7 @@ before the settlement deadline after the retry delay.
 
 - A recorded transient failure consumes an attempt. `RetryScheduled` preserves
   the claim count and schedules another run with backoff. Exhausting the attempt
-  budget or reporting a terminal failure sends standalone and keyed jobs to
+  budget or reporting a terminal failure sends standalone and independent jobs to
   `Dead`. Routed entity jobs remain runnable for delivery and enter `Dead`
   only after origin acceptance.
 - `JobOutcome::Defer` records `Rescheduled`, preserves the attempt count and
@@ -1021,7 +1021,7 @@ execution and the claim budget runs out. A crash can separate an external
 success from its durable acknowledgement. Consumers MUST deduplicate by a stable
 operation key. `JobContext::job_id` is stable across retries of one job, not
 across separate enqueues of the same business operation. On later execution
-claims, keyed and entity workers MUST reconcile before submitting again. Only
+claims, independent and entity workers MUST reconcile before submitting again. Only
 `NotStarted` permits another submission. `Unknown` requires deferral.
 
 ### Routed jobs
@@ -1030,16 +1030,16 @@ All native jobs implement `Job`. The job declares its dependency input, output,
 error and stable kind. `perform` starts the operation and `check` resolves an
 uncertain attempt. Origins belong to the dispatch, not the job type. A command
 uses its own aggregate identity for delivery. An independent caller supplies a
-stable key and job to `dispatch`; `load` returns the committed job and status.
+stable ID and job to `dispatch`; `load` returns the committed job and status.
 
 Build dispatching stores through `runtime.store::<Entity>()`. Building the
 store binds delivery for its declared jobs to that configured store, including
 reactors. A worker takes only the operation dependencies. A missing store MUST
 NOT allow a different entity to accept delivery.
 
-Native entity jobs created by `Effect::Dispatch` and keyed jobs created by
+Native entity jobs created by `Effect::Dispatch` and independent jobs created by
 `JobRuntime::dispatch` record a route. Only a matching native worker can claim
-these jobs. A keyed worker MUST NOT execute an unrouted payload, even when the
+these jobs. A worker registered with a caller ID MUST NOT execute an unrouted payload, even when the
 kind and payload match. `poll_jobs` can list routed candidates, but the
 language-neutral `claim_job` returns `JobClaimResult::Skipped` without consuming
 a claim or abandoning the job.

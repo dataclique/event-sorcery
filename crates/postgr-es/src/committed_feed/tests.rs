@@ -69,9 +69,7 @@ async fn committed_claim_without_acknowledgement_reports_unknown(pool: PgPool) {
 
     let result = without_commit_response(&pool, 0, async |writer_pool| {
         PostgresBackend { pool: writer_pool }
-            .claim(&job_key, |read| {
-                plan_test_claim(job.clone(), read, 0, 1_000, 2)
-            })
+            .claim(&job_key, |read| plan_test_claim(&job, read, 0, 1_000, 2))
             .await
     })
     .await;
@@ -98,7 +96,7 @@ async fn claimed_job(pool: &PgPool) -> JobId {
         .unwrap();
     PostgresBackend { pool: pool.clone() }
         .claim(&job.to_string(), |read| {
-            plan_test_claim(job.clone(), read, 0, 1_000, 2)
+            plan_test_claim(&job, read, 0, 1_000, 2)
         })
         .await
         .unwrap();

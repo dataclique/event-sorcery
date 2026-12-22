@@ -283,7 +283,7 @@ impl PostgresEventRepository {
         };
 
         let Some(PreparedJobRenewal { event, payload }) = plan_job_renewal(
-            event_sorcery::JobId::from_stream_key(job_id)?,
+            &event_sorcery::JobId::from_stream_key(job_id)?,
             &checkpoint,
             new_lease_until_ms,
         )?
@@ -2218,7 +2218,7 @@ mod tests {
 
         let claim = backend
             .claim(&job_key, |read| {
-                plan_test_claim(job_id.clone(), read, run_at, 1_000, 2)
+                plan_test_claim(&job_id, read, run_at, 1_000, 2)
             })
             .await
             .unwrap();
@@ -2385,7 +2385,7 @@ mod tests {
             lease_until_ms: Some(31_000),
         };
 
-        let renewal = super::plan_job_renewal(job_id, &checkpoint, 60_000)
+        let renewal = super::plan_job_renewal(&job_id, &checkpoint, 60_000)
             .unwrap()
             .unwrap();
 
@@ -2563,10 +2563,9 @@ mod tests {
 
         let (outcome, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(
-                Box::pin(
-                    repository
-                        .claim_job(&job_key, |read| { plan_test_claim(job, read, 0, 1_000, 2) })
-                ),
+                Box::pin(repository.claim_job(&job_key, |read| {
+                    plan_test_claim(&job, read, 0, 1_000, 2)
+                })),
                 async {
                     wait_for_blocker(
                         &pool,
@@ -2606,7 +2605,7 @@ mod tests {
             || repository.enqueue_encoded(seed.event().unwrap(), seed.queue_payload().unwrap());
         let claim = || {
             repository.claim_job(&job_key, |read| {
-                plan_test_claim(job.clone(), read, run_at, 1_000, 2)
+                plan_test_claim(&job, read, run_at, 1_000, 2)
             })
         };
 
@@ -3322,7 +3321,7 @@ mod tests {
             let job_id = job_id.clone();
             let job_key = job_key.as_str();
             repository.claim_job(job_key, move |read| {
-                plan_test_claim(job_id, read, now_ms, lease_ms, max_claims)
+                plan_test_claim(&job_id, read, now_ms, lease_ms, max_claims)
             })
         };
         assert!(matches!(claim_at(run_at).await.unwrap(), Won(2)));
@@ -3805,7 +3804,7 @@ mod tests {
         );
         let Won(claim_sequence) = repository
             .claim_job(&job_key, |read| {
-                plan_test_claim(job_id.clone(), read, run_at, lease_ms, 2)
+                plan_test_claim(&job_id, read, run_at, lease_ms, 2)
             })
             .await
             .unwrap()

@@ -841,12 +841,12 @@ pub unsafe extern "C" fn es_job_claim(
                 )
             }
             JobClaimResult::Abandoned => {
-                lease.inner.retire_expired_claims(job_id, now_ms);
+                lease.inner.retire_expired_claims(&job_id, now_ms);
                 (1, 1, None, None, None, None)
             }
             JobClaimResult::Contended => (1, 2, None, None, None, None),
             JobClaimResult::Skipped => {
-                lease.inner.retire_expired_claims(job_id, now_ms);
+                lease.inner.retire_expired_claims(&job_id, now_ms);
                 (1, 3, None, None, None, None)
             }
         };
@@ -1199,12 +1199,12 @@ impl StoreInner {
     /// Drops this job's lapsed tokens once the durable queue has shown that
     /// nothing is executing under them, which a re-claim answering `Abandoned`
     /// or `Skipped` establishes.
-    fn retire_expired_claims(&self, job_id: JobId, now_ms: i64) {
+    fn retire_expired_claims(&self, job_id: &JobId, now_ms: i64) {
         self.claims
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retained
-            .retain(|_, claim| claim.handle.job_id() != job_id || !claim.is_expired(now_ms));
+            .retain(|_, claim| claim.handle.job_id() != *job_id || !claim.is_expired(now_ms));
     }
 
     fn retire_claim(&self, token: ClaimToken) {

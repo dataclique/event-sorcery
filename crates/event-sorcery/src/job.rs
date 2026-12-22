@@ -526,7 +526,7 @@ pub struct PreparedJobRenewal {
 /// Returns no event when the deadline already covers the requested instant.
 #[doc(hidden)]
 pub fn plan_job_renewal(
-    job_id: JobId,
+    job_id: &JobId,
     checkpoint: &ClaimRead,
     deadline_ms: i64,
 ) -> Result<Option<PreparedJobRenewal>, JobSettlementFoldError> {
@@ -663,7 +663,7 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
 ///
 /// The runnable check uses the event-derived deadline in the locked checkpoint.
 pub(crate) fn plan_claim(
-    job_id: JobId,
+    job_id: &JobId,
     read: Option<ClaimRead>,
     worker: &WorkerId,
     now_ms: i64,
@@ -768,7 +768,7 @@ pub(crate) fn plan_claim(
     };
 
     let (Ok(event), Ok(payload_str)) = (
-        claimed.serialized(job_id.clone(), claim_seq_usize),
+        claimed.serialized(job_id, claim_seq_usize),
         serde_json::to_string(&Lifecycle::Live(new_state.clone())),
     ) else {
         error!(%job_id, "failed to encode Claimed");
@@ -800,14 +800,14 @@ pub(crate) fn plan_claim(
     }
 }
 
-fn plan_abandon(job_id: JobId, kind: &JobKind, claim_seq_usize: usize) -> ClaimDecision<WonClaim> {
+fn plan_abandon(job_id: &JobId, kind: &JobKind, claim_seq_usize: usize) -> ClaimDecision<WonClaim> {
     let dead = JobEvent::Dead {
         reason: DeadReason::Abandoned,
         error: "claim budget exhausted".to_string(),
     };
 
     let (Ok(event), Ok(payload_str)) = (
-        dead.serialized(job_id.clone(), claim_seq_usize),
+        dead.serialized(job_id, claim_seq_usize),
         serde_json::to_string(&Lifecycle::<JobState>::Live(JobState::Dead {
             kind: kind.clone(),
             reason: DeadReason::Abandoned,
@@ -835,7 +835,7 @@ pub(crate) fn enqueued_event(request: &EnqueueRequest) -> Result<SerializedEvent
         payload: request.payload.clone(),
         run_at: instant_from_millis(request.run_at_ms)?,
     }
-    .serialized(request.job_id.clone(), 1)?)
+    .serialized(&request.job_id, 1)?)
 }
 
 /// Builds the seed `job_queue_projection` projection payload (version 1) for an enqueue:
@@ -879,7 +879,7 @@ struct PendingBufferEntry {
 /// hold heterogeneous job types; the flush needs only the routing kind and
 /// the encoded payload.
 pub(crate) trait ErasedJob: Send {
-    /// Native dispatches carry an origin unless explicitly keyed.
+    /// Native dispatches carry an origin unless dispatched independently.
     fn route(&self) -> Route {
         Route::Entity
     }
@@ -1228,8 +1228,8 @@ mod tests {
                 lease_until: instant,
             },
         ] {
-            let first = first.serialized(job_id.clone(), 1).unwrap();
-            let outcome = JobEvent::Succeeded.serialized(job_id.clone(), 2).unwrap();
+            let first = first.serialized(&job_id, 1).unwrap();
+            let outcome = JobEvent::Succeeded.serialized(&job_id, 2).unwrap();
             assert!(matches!(
                 JobSettlement::from_events(&[first, outcome]),
                 Err(JobSettlementFoldError::InvalidEvent)
@@ -1389,7 +1389,7 @@ mod tests {
             };
 
             plan_claim(
-                id.clone(),
+                &id,
                 Some(read),
                 &WorkerId::new("replacement"),
                 101_000,
@@ -1431,7 +1431,7 @@ mod tests {
                 payload: checkpoint,
                 ..
             } = plan_claim(
-                id.clone(),
+                &id,
                 Some(read),
                 &WorkerId::new("replacement"),
                 101_000 + version * 10,

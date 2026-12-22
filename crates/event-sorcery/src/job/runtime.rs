@@ -280,7 +280,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     /// Claims one existing queue candidate through the canonical claim planner.
     ///
     /// Each call records a fresh worker identity derived from `worker_name`.
-    /// Routed entity and keyed jobs require native settlement and are skipped.
+    /// Routed entity and independent jobs require native settlement and are skipped.
     pub async fn claim_job(
         &self,
         job_id: JobId,
@@ -335,15 +335,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     return crate::ClaimDecision::Skip;
                 }
 
-                plan_claim(
-                    job_id.clone(),
-                    read,
-                    worker,
-                    now_ms,
-                    lease_ms,
-                    max_claims,
-                    accepts,
-                )
+                plan_claim(&job_id, read, worker, now_ms, lease_ms, max_claims, accepts)
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
@@ -486,7 +478,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         match verdict {
             Applied => Ok(JobSettlementResult::Applied),
             Fenced => {
-                report_fenced_settlement(job_id.clone(), settled);
+                report_fenced_settlement(job_id, settled);
                 Ok(JobSettlementResult::Fenced)
             }
             Transient(error) => Err(JobRuntimeError::Aggregate(error)),
@@ -523,7 +515,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     ///
     /// Contrast the handler-side [`Effect::Dispatch`](crate::Effect), where
     /// the framework enqueues atomically with the `Dispatched` event. Use that
-    /// for entity jobs and [`Self::dispatch`] for keyed jobs. A standalone
+    /// for entity jobs and [`Self::dispatch`] for independent jobs. A standalone
     /// enqueue is its own transaction -- NOT atomic with whatever event or poll
     /// prompted it (that has already committed).
     pub async fn enqueue<J: Job<Id = Never>>(

@@ -321,7 +321,7 @@ mod tests {
     fn placed(order: OrderId, job_id: JobId, quantity: u32) -> Vec<OrderEvent> {
         vec![
             OrderEvent::Dispatch(DispatchEvent::Dispatched {
-                job_id,
+                job_id: job_id.clone(),
                 job: SendOrderConfirmation {
                     order,
                     item: widgets(),
@@ -346,7 +346,7 @@ mod tests {
         let job_id = JobId::new();
         TestHarness::<Order>::new()
             .given(vec![OrderEvent::Dispatch(DispatchEvent::Dispatched {
-                job_id,
+                job_id: job_id.clone(),
                 job: SendOrderConfirmation {
                     order: OrderId(1),
                     item: widgets(),
@@ -354,7 +354,7 @@ mod tests {
                 },
             })])
             .when(OrderCommand::Settle(
-                event_sorcery::DispatchOutcome::simulated_confirmed(job_id, (), 1),
+                event_sorcery::DispatchOutcome::simulated_confirmed(job_id.clone(), (), 1),
             ))
             .await
             .then_expect_events(&[OrderEvent::Dispatch(DispatchEvent::Confirmed(

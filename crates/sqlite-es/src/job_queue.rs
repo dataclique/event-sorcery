@@ -58,7 +58,7 @@ pub async fn renew_job(
         }
 
         let Some(PreparedJobRenewal { event, payload }) = plan_job_renewal(
-            event_sorcery::JobId::from_stream_key(job_id)?,
+            &event_sorcery::JobId::from_stream_key(job_id)?,
             &checkpoint,
             new_lease_until_ms,
         )?

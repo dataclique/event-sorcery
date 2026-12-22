@@ -73,7 +73,7 @@ storage and execution guarantees.
 - **Entity dispatch**: an entity starts a job with `Effect::Dispatch`.
   `DispatchedJob` tracks it on the entity and `DispatchOutcome` carries the
   recorded verdict back to that same entity.
-- **Independent dispatch**: a caller supplies a job and a key scoped to
+- **Independent dispatch**: a caller supplies a job and a `Job::Id` scoped to
   `Job::KIND`. `JobRuntime::load` returns a `Dispatch` with the original job,
   its ID and its `DispatchStatus`.
 - **Delivery-only claim**: authority to deliver a recorded entity verdict, not

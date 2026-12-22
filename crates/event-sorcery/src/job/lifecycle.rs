@@ -20,7 +20,7 @@ const JOB_EVENT_VERSION: &str = "1.0";
 pub(crate) enum JobEvent {
     /// Entity verdict ready for delivery.
     VerdictSealed { verdict: Verdict },
-    /// Terminal keyed result.
+    /// Terminal independent result.
     Completed { verdict: Verdict },
     /// Job created and runnable at `run_at`.
     Enqueued {
@@ -88,7 +88,7 @@ impl JobEvent {
     /// Serializes this event for the given job stream at `sequence`.
     pub(crate) fn serialized(
         &self,
-        job_id: JobId,
+        job_id: &JobId,
         sequence: usize,
     ) -> Result<SerializedEvent, serde_json::Error> {
         Ok(SerializedEvent {

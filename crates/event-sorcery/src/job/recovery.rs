@@ -16,7 +16,7 @@ use crate::{
 pub enum DispatchResult<J: Job> {
     /// This request created the job.
     Created(Dispatch<J>),
-    /// A previous or competing request created the job.
+    /// Recovered a committed job, including after a lost commit acknowledgement.
     Existing(Dispatch<J>),
 }
 
@@ -68,7 +68,7 @@ pub enum LoadError {
     /// The retained stream skipped a required event.
     #[error("job {id} expected event {expected}, found {actual}")]
     SequenceGap {
-        /// Reserved job.
+        /// Job stream.
         id: JobId,
         /// Next contiguous sequence.
         expected: usize,
@@ -79,7 +79,7 @@ pub enum LoadError {
     #[error("no dispatch found after dispatch attempt for job {0}")]
     MissingDispatch(JobId),
     /// The dispatch points to an empty stream.
-    #[error("reserved job {0} has no retained events")]
+    #[error("job {0} has no retained events")]
     MissingEvents(JobId),
     /// The event envelope disagrees with the requested stream or decoded event.
     #[error("job {0} has inconsistent event metadata at sequence {1}")]
@@ -87,7 +87,7 @@ pub enum LoadError {
     /// The initial event does not create a runnable job.
     #[error("job {0} has an invalid initial event at sequence 1")]
     InvalidOrigin(JobId),
-    /// The enqueue route, key or kind disagrees with the dispatch.
+    /// The enqueue route or kind disagrees with the dispatch.
     #[error("job {0} does not match its dispatch at sequence 1")]
     IdentityMismatch(JobId),
     /// The event is not legal in the preceding state.
@@ -124,7 +124,7 @@ pub enum DispatchError {
     #[error("dispatch commit failed")]
     Commit(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// An ID cannot identify two different requests.
-    #[error("dispatch ID already reserved with different terms")]
+    #[error("dispatch ID already used for a different job")]
     Conflict,
     /// Could not establish the committed dispatch.
     #[error(transparent)]
@@ -389,17 +389,17 @@ mod tests {
 
         (1..)
             .zip(events)
-            .map(|(sequence, event)| event.serialized(id.clone(), sequence).unwrap())
+            .map(|(sequence, event)| event.serialized(id, sequence).unwrap())
             .collect()
     }
 
     #[test]
     fn replay_distinguishes_an_empty_result_from_an_unfinished_export() {
         let id = JobId::for_job::<Export>(&23).unwrap();
-        let key = 23;
+        let caller_id = 23;
         let events = history(&id, Verdict::Success(json!("")));
-        let pending = decode_history::<Export>(&key, &id, events[..2].to_vec()).unwrap();
-        let complete = decode_history::<Export>(&key, &id, events).unwrap();
+        let pending = decode_history::<Export>(&caller_id, &id, events[..2].to_vec()).unwrap();
+        let complete = decode_history::<Export>(&caller_id, &id, events).unwrap();
 
         assert_eq!(pending.status, DispatchStatus::Pending);
         assert_eq!(complete.status, DispatchStatus::Succeeded(String::new()));
@@ -407,18 +407,18 @@ mod tests {
     }
 
     #[test]
-    fn replay_rejects_a_different_key_and_identifies_a_malformed_rejection() {
+    fn replay_rejects_a_different_stream_and_identifies_a_malformed_rejection() {
         let id = JobId::for_job::<Export>(&23).unwrap();
         let events = history(&id, Verdict::Rejected(json!(false)));
         let other = JobId::for_job::<Export>(&24).unwrap();
-        let key = 23;
+        let caller_id = 23;
 
         assert!(matches!(
             decode_history::<Export>(&24, &other, events.clone()),
             Err(LoadError::InvalidMetadata(found, 1)) if found == other
         ));
         assert!(matches!(
-            decode_history::<Export>(&key, &id, events),
+            decode_history::<Export>(&caller_id, &id, events),
             Err(LoadError::DecodeRejection(found, 3, source)) if found == id && source.is_data()
         ));
     }

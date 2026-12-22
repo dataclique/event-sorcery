@@ -78,16 +78,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         closing.iter().map(|(id, _)| id).collect::<Vec<_>>()
     );
 
-    let sweep_key = 1;
-    let DispatchResult::Created(sweep) = runtime.dispatch(sweep_key, SweepStaleTickets).await?
+    let sweep_id = 1;
+    let DispatchResult::Created(sweep) = runtime.dispatch(sweep_id, SweepStaleTickets).await?
     else {
         return Err("expected a new sweep".into());
     };
-    let DispatchResult::Existing(retry) = runtime.dispatch(sweep_key, SweepStaleTickets).await?
+    let DispatchResult::Existing(retry) = runtime.dispatch(sweep_id, SweepStaleTickets).await?
     else {
         return Err("duplicate sweep".into());
     };
-    assert_eq!(sweep.id, retry.id);
+    assert_eq!(sweep.id, sweep_id);
+    assert_eq!(retry.id, sweep_id);
 
     let monitor = worker! { NotifyClosed => Notifier, SweepStaleTickets }(runtime.clone());
     let worker = tokio::spawn(monitor.run());
@@ -97,7 +98,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     loop {
         let ticket = store.load(&billing).await?.ok_or("billing missing")?;
         let dispatch = runtime
-            .load::<SweepStaleTickets>(&sweep_key)
+            .load::<SweepStaleTickets>(&sweep_id)
             .await?
             .ok_or("sweep missing")?;
         if ticket.status == Status::Closed && dispatch.status == DispatchStatus::Succeeded(()) {
@@ -112,7 +113,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let restarted = JobRuntime::build(backend).await?;
     let recovered = restarted
-        .load::<SweepStaleTickets>(&sweep_key)
+        .load::<SweepStaleTickets>(&sweep_id)
         .await?
         .ok_or("sweep missing after restart")?;
     assert_eq!(recovered.id, sweep.id);

@@ -116,22 +116,22 @@ returns a successful verdict to the origin store.
 - Implement `Job::perform` and `Job::check`. Register only the dependencies:
   `worker! { NotifyClosed => Notifier, SweepStaleTickets }`.
 
-For independent work, choose and save the key and the complete job before
-calling `runtime.dispatch(key, job)`. Include any external operation ID in
+For independent work, save the caller ID and complete job before
+calling `runtime.dispatch(id, job)`. Include any external operation ID in
 that job. The same implementation can also run on behalf of an entity.
 `DispatchResult::Created` and `DispatchResult::Existing` both carry the
-committed `Dispatch`. `runtime.load::<Receipt>(&key)` returns `Ok(None)` only
-for an unknown key. `DispatchStatus` distinguishes pending work, success,
+committed `Dispatch`. `runtime.load::<Receipt>(&id)` returns `Ok(None)` only
+for an unknown ID. `DispatchStatus` distinguishes pending work, success,
 rejection and exhaustion.
 
-Changing the job for an existing key returns `DispatchError::Conflict`.
+Changing the job for an existing ID returns `DispatchError::Conflict`.
 `DispatchError::Commit` does not prove rollback, and `DispatchError::Load` can
 occur when reading back a committed job. A failed read does not prove absence.
-Keep the original key and job. Retry the same dispatch or load that key
-rather than risk starting a second operation under a new key.
+Keep the original ID and job. Retry the same dispatch or load that ID
+rather than risk starting a second operation under a new ID.
 
 `DispatchStatus::Exhausted` means the worker stopped trying. It does not establish
-rejection or prove that the operation never ran. Reusing the key recovers the
+rejection or prove that the operation never ran. Reusing the ID recovers the
 same job without restarting it. Reconcile the external effect using the saved
 job ID before authorizing replacement work.
 
@@ -142,7 +142,7 @@ the replacement a new job ID and starts with `perform`, not `check`.
 Reconcile the previous job ID first or reuse a business operation key that the
 external service deduplicates across dispatches.
 
-Run a native worker for each routed entity or keyed job kind. Ordinary callers
+Run a native worker for each routed entity or independent job kind. Ordinary callers
 can see these jobs in `poll_jobs`, but `claim_job` skips them because ordinary
 acknowledgement cannot settle a typed result.
 

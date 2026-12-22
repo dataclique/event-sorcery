@@ -426,14 +426,14 @@ mod tests {
     fn replay_settles_to_closed_only_after_the_verdict() {
         let job_id = JobId::new();
         let in_flight: SupportTicket =
-            replay([opened(TicketId(1)), dispatched(TicketId(1), job_id)])
+            replay([opened(TicketId(1)), dispatched(TicketId(1), job_id.clone())])
                 .unwrap()
                 .unwrap();
         assert_eq!(in_flight.status, Status::Closing);
 
         let settled: SupportTicket = replay([
             opened(TicketId(1)),
-            dispatched(TicketId(1), job_id),
+            dispatched(TicketId(1), job_id.clone()),
             SupportTicketEvent::Dispatch(DispatchEvent::Confirmed(Settled::simulated(
                 job_id,
                 (),

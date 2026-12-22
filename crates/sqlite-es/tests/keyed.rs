@@ -510,7 +510,7 @@ mod tests {
             ));
             // The native worker crashes immediately after winning sequence two.
             let outcome = backend
-                .claim(&id, |read| plan_test_claim(stream.clone(), read, at, 1, 1))
+                .claim(&id, |read| plan_test_claim(&stream, read, at, 1, 1))
                 .await
                 .unwrap();
 

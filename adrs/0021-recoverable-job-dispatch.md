@@ -38,7 +38,7 @@ that runtime for each job in the entity declaration. Repeat this setup at
 startup. If the store is missing, defer delivery rather than guessing a target.
 
 Record success or rejection in a versioned job event under the current claim
-fence. For keyed standalone work this ends execution. For entity jobs keep
+fence. For independent work this ends execution. For entity jobs keep
 `Effect::Dispatch` atomic with the originating event. Record the verdict and
 attempt count before sending the typed outcome to the store. This seals the operation but
 leaves delivery outstanding. Carry the sealed verdict through deferral, renewal
@@ -81,7 +81,7 @@ requires operator intervention and continues to incur delivery retries.
 Verdicts consume storage for the lifetime of the job history.
 Upgrade readers and workers before enabling new writes. Old readers cannot
 safely resume streams containing the new events. Deploy native workers for
-routed entity and keyed jobs. The ordinary claim interface skips these jobs
+routed entity and independent jobs. The ordinary claim interface skips these jobs
 even when polling lists them. External calls still need stable idempotency
 keys: a crash can precede the verdict commit.
 
