@@ -142,9 +142,19 @@ the replacement a new job ID and starts with `perform`, not `check`.
 Reconcile the previous job ID first or reuse a business operation key that the
 external service deduplicates across dispatches.
 
-Run a native worker for each routed entity or independent job kind. Ordinary callers
-can see these jobs in `poll_jobs`, but `claim_job` skips them because ordinary
-acknowledgement cannot settle a typed result.
+Match `DispatchFailure::DeadLettered` on `reason` and `detail`, not on the
+rendered message. `FailureDetail::ExecutionTimeout { limit }` retains the
+configured duration. `ClaimBudgetExhausted` means no execution claims remain;
+it does not identify why a worker failed to settle.
+`OperationRejected` marks the queue's dead letter after a rejection reaches the
+origin. Application errors and historical text remain `External(String)` even
+when their wording matches a framework error.
+
+Run a native worker for each routed entity or independent job kind. Ordinary
+callers can see these jobs in `poll_jobs`, but `claim_job` skips them because
+ordinary acknowledgement cannot settle a typed result. Pass a `JobKind` to
+`enqueue_raw`, borrow it in `poll_jobs`, and use `WorkerName::new("sender")`
+when claiming. Reusing a worker name does not reuse the claim identity.
 
 Before upgrading an installation with unrouted entity jobs, stop legacy
 submissions and let the old workers finish delivery. The new entity worker

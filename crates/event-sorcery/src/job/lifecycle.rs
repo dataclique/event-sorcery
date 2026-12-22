@@ -671,6 +671,54 @@ mod tests {
     use super::*;
     use crate::WorkerName;
 
+    #[test]
+    fn replay_distinguishes_framework_failures_from_identical_external_text() {
+        use DeadReason::{Abandoned, Rejected, RetriesExhausted};
+        use FailureDetail::{ClaimBudgetExhausted, ExecutionTimeout, External, OperationRejected};
+
+        for (reason, detail, expected) in [
+            (
+                Abandoned,
+                ClaimBudgetExhausted,
+                json!({"kind": "ClaimBudgetExhausted"}),
+            ),
+            (
+                Rejected,
+                OperationRejected,
+                json!({"kind": "OperationRejected"}),
+            ),
+            (
+                RetriesExhausted,
+                ExecutionTimeout {
+                    limit: std::time::Duration::from_millis(125),
+                },
+                json!({"kind": "ExecutionTimeout", "limit": {"secs": 0, "nanos": 125000000}}),
+            ),
+        ] {
+            let text = detail.to_string();
+            let historical: JobEvent = serde_json::from_value(json!({
+                "Dead": {"reason": reason, "error": text}
+            }))
+            .unwrap();
+
+            assert_eq!(historical.event_version(), "1.0");
+            assert!(
+                matches!(historical, JobEvent::Dead { error: External(message), .. } if message == text)
+            );
+
+            let event = JobEvent::Dead {
+                reason,
+                error: detail,
+            };
+
+            let encoded = serde_json::to_value(&event).unwrap();
+
+            assert_eq!(event.event_version(), "2.0");
+            assert_eq!(encoded["Dead"]["error"], expected);
+            assert_eq!(serde_json::from_value::<JobEvent>(encoded).unwrap(), event);
+        }
+    }
+
     fn claimed(route: Route, worker: WorkerId, claim_id: ClaimId, claims: u32) -> JobState {
         JobState::Claimed {
             route: Some(route),

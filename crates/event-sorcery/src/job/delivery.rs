@@ -22,6 +22,27 @@ type SendOutcome<J> = Box<
         + Sync,
 >;
 
+#[derive(Debug, thiserror::Error)]
+enum DestinationError {
+    #[error("dispatching store is unavailable")]
+    Unavailable,
+    #[error("invalid persisted stream identity")]
+    InvalidId,
+    #[error("noncanonical stream identity")]
+    NoncanonicalId,
+}
+
+impl From<DestinationError> for OriginDeliveryError {
+    fn from(error: DestinationError) -> Self {
+        use DestinationError::{InvalidId, NoncanonicalId, Unavailable};
+
+        match error {
+            Unavailable => Self::Transport(Box::new(error)),
+            InvalidId | NoncanonicalId => Self::Refused(Box::new(error)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Recipients {
     stores: RwLock<DestinationMap>,
@@ -63,14 +84,10 @@ impl Recipients {
             .get(&(stream.aggregate_type.as_str(), TypeId::of::<J>()))
             .cloned();
 
-        let Some(port) = destination
+        let port = destination
             .as_deref()
             .and_then(|value| value.downcast_ref::<Delivery<J>>())
-        else {
-            return Err(OriginDeliveryError::Transport(
-                "dispatching store is unavailable".into(),
-            ));
-        };
+            .ok_or(DestinationError::Unavailable)?;
 
         (port.send)(stream, outcome).await
     }
@@ -92,10 +109,10 @@ where
     let id = stream
         .aggregate_id
         .parse::<Entity::Id>()
-        .map_err(|_| Refused("invalid persisted stream identity".into()))?;
+        .map_err(|_| DestinationError::InvalidId)?;
 
     if id.to_string() != stream.aggregate_id {
-        return Err(Refused("noncanonical stream identity".into()));
+        return Err(DestinationError::NoncanonicalId.into());
     }
 
     store

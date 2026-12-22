@@ -19,10 +19,8 @@ struct PlaceOrder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("order rejected: {reason}")]
-struct OrderRejected {
-    reason: String,
-}
+#[error("order rejected: unavailable")]
+struct OrderRejected;
 
 /// Reference embedded-dispatch entity: one `DispatchedJob<PlaceOrder>`
 /// field, events/commands/errors delegating to the machine.
@@ -138,13 +136,9 @@ impl Job for PlaceOrder {
 
         calls.lock().unwrap().push("submit");
 
-        let error = || OrderRejected {
-            reason: "unavailable".to_owned(),
-        };
-
         ready(match self.amount {
-            0 => Err(Terminal(error())),
-            1 => Err(Transient(error())),
+            0 => Err(Terminal(OrderRejected)),
+            1 => Err(Transient(OrderRejected)),
             _ => Ok(JobOutcome::Done("filled".to_string())),
         })
     }
@@ -324,7 +318,7 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
 
         assert_eq!(settled.attempts(), 1);
         match (amount, settled.failure()) {
-            (0, Rejected(error)) => assert_eq!(error.reason, "unavailable"),
+            (0, Rejected(OrderRejected)) => {}
             (
                 1,
                 DeadLettered {

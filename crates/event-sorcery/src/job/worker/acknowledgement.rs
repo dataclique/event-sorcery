@@ -20,7 +20,7 @@ use tracing::{error, warn};
 use super::{Clock, Job, JobScheduleError, JobWorkerConfig};
 use crate::job::{
     DeadReason, FailureDetail, JobCommand, JobContext, JobError, JobFailure, JobId, JobOutcome,
-    JobState, Route,
+    JobState, Route, VerdictCodecError,
 };
 use crate::{EventBackend, LeaseRenewal, LifecycleError, SendError, Store, WorkerSettlementError};
 
@@ -299,7 +299,7 @@ impl From<Elapsed> for SettlementDeadlineElapsed {
 struct VerdictEncodingError {
     job_id: JobId,
     #[source]
-    source: Arc<serde_json::Error>,
+    source: Arc<VerdictCodecError>,
 }
 
 /// Sends a fenced [`JobCommand`] and retries within the configured settlement
@@ -820,13 +820,18 @@ mod tests {
             AckPlan::Failed(_)
         ));
 
-        // An error that carries no classification (the execution timeout, a
-        // middleware failure) must default to the retry path, never to an
-        // immediate dead-letter.
-        let unclassified: Result<JobOutcome<()>, BoxDynError> = Err("execution timed out".into());
+        let limit = Duration::from_secs(1);
+        let timeout = Err(FailureDetail::ExecutionTimeout { limit }.into());
         assert!(matches!(
-            ack_plan::<FallibleJob>(&unclassified),
-            AckPlan::Failed(_)
+            ack_plan::<FallibleJob>(&timeout),
+            AckPlan::Failed(FailureDetail::ExecutionTimeout { limit: actual }) if actual == limit
+        ));
+
+        // Unclassified middleware errors are retryable even when their text looks like a timeout.
+        let external = Err(std::io::Error::other("job execution exceeded 1s").into());
+        assert!(matches!(
+            ack_plan::<FallibleJob>(&external),
+            AckPlan::Failed(FailureDetail::External(message)) if message == "job execution exceeded 1s"
         ));
     }
 }

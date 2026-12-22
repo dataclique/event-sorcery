@@ -201,7 +201,15 @@ pub struct JobContext {
     pub(crate) route: Option<Route>,
     pub(crate) stream: Option<crate::StreamIdentity>,
     /// Handler result passed to the fenced acknowledgement layer.
-    pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<serde_json::Error>>>>,
+    pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<VerdictCodecError>>>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VerdictCodecError {
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("verdict changed during serialization")]
+    Lossy,
 }
 
 /// JSONB prints decimals in fixed notation and preserves explicit fractional zeros.
@@ -259,12 +267,10 @@ impl JobContext {
 
         fn encode<T: PartialEq + Serialize + DeserializeOwned>(
             value: &T,
-        ) -> serde_json::Result<serde_json::Value> {
+        ) -> Result<serde_json::Value, VerdictCodecError> {
             let encoded = serde_json::to_value(value)?;
             if !survives_storage(value, &encoded)? {
-                return Err(serde::ser::Error::custom(
-                    "verdict changed during serialization",
-                ));
+                return Err(VerdictCodecError::Lossy);
             }
             Ok(encoded)
         }
@@ -1125,7 +1131,8 @@ mod tests {
         ] {
             let ctx = JobContext::default();
             ctx.record(outcome).unwrap();
-            assert!(matches!(ctx.verdict.get(), Some(Err(error)) if error.is_data()));
+            assert!(matches!(ctx.verdict.get(), Some(Err(error))
+                if matches!(error.as_ref(), VerdictCodecError::Json(source) if source.is_data())));
         }
     }
 
@@ -1135,7 +1142,8 @@ mod tests {
         let value = serde_json::json!({"samples": [1e18]});
         ctx.record::<_, ()>(Ok(JobOutcome::Done(value))).unwrap();
 
-        assert!(matches!(ctx.verdict.get(), Some(Err(error)) if error.is_data()));
+        assert!(matches!(ctx.verdict.get(), Some(Err(error))
+            if matches!(error.as_ref(), VerdictCodecError::Lossy)));
     }
 
     #[test]

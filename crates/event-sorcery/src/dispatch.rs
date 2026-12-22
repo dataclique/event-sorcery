@@ -689,6 +689,7 @@ macro_rules! jobs {
 mod tests {
     use serde::{Deserialize, Serialize};
     use std::future::{Future, poll_fn, ready};
+    use std::io::{self, ErrorKind};
     use std::sync::Arc;
     use std::task::Poll;
 
@@ -707,9 +708,13 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-    #[error("order rejected: {reason}")]
-    struct OrderRejected {
-        reason: String,
+    enum OrderRejected {
+        #[error("no funds")]
+        NoFunds,
+        #[error("outer failure")]
+        OuterFailure,
+        #[error("timeout")]
+        Timeout,
     }
 
     /// Reference embedded-dispatch entity: one `DispatchedJob<PlaceOrder>`
@@ -887,9 +892,7 @@ mod tests {
     fn dispatch_after_failure_starts_a_fresh_job() {
         let state = DispatchedJob::<PlaceOrder>::Failed(SettledFailure {
             job_id: JobId::new(),
-            failure: DispatchFailure::Rejected(OrderRejected {
-                reason: "no funds".to_string(),
-            }),
+            failure: DispatchFailure::Rejected(OrderRejected::NoFunds),
             attempts: 1,
         });
 
@@ -1060,6 +1063,8 @@ mod tests {
             ctx: &JobContext,
             input: &Self::Input,
         ) -> Result<JobOutcome<String>, JobFailure<OrderRejected>> {
+            use JobFailure::{Terminal, Transient};
+            use OrderRejected::{NoFunds, OuterFailure, Timeout};
             use ProbeSubmit::{FailTransient, NestedThenFail, RejectTerminal, Succeed};
 
             input.lock().unwrap().push("submit");
@@ -1069,17 +1074,11 @@ mod tests {
                         execute(place(), ctx.clone(), Arc::new(()), Arc::default()).await?;
 
                     assert!(matches!(nested, JobOutcome::Done(())));
-                    Err(JobFailure::Transient(OrderRejected {
-                        reason: "outer failure".to_owned(),
-                    }))
+                    Err(Transient(OuterFailure))
                 }
                 Succeed => Ok(JobOutcome::Done("submitted".to_string())),
-                RejectTerminal => Err(JobFailure::Terminal(OrderRejected {
-                    reason: "no funds".to_string(),
-                })),
-                FailTransient => Err(JobFailure::Transient(OrderRejected {
-                    reason: "timeout".to_string(),
-                })),
+                RejectTerminal => Err(Terminal(NoFunds)),
+                FailTransient => Err(Transient(Timeout)),
             }
         }
 
@@ -1122,7 +1121,9 @@ mod tests {
                 .unavailable
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                return Err(OriginDeliveryError::Transport("origin unavailable".into()));
+                return Err(OriginDeliveryError::Transport(
+                    io::Error::from(ErrorKind::NotConnected).into(),
+                ));
             }
 
             receiver
@@ -1187,9 +1188,10 @@ mod tests {
         let ctx = ctx_with_claim_seq(2);
         let result = execute_entity(&job, &ctx, &run).await;
 
-        assert!(
-            matches!(result, Err(JobFailure::Transient(error)) if error.reason == "outer failure")
-        );
+        assert!(matches!(
+            result,
+            Err(JobFailure::Transient(OrderRejected::OuterFailure))
+        ));
         assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
         assert!(ctx.verdict.get().is_none());
     }
@@ -1272,8 +1274,7 @@ mod tests {
         assert!(matches!(
             run.port.delivered.lock().unwrap().as_slice(),
             [(1, DispatchOutcome(Verdict::Failed(settled)))]
-                if matches!(&settled.failure, DispatchFailure::Rejected(error)
-                    if error.reason == "no funds")
+                if matches!(&settled.failure, DispatchFailure::Rejected(OrderRejected::NoFunds))
         ));
     }
 
@@ -1314,11 +1315,17 @@ mod tests {
         };
 
         assert_eq!(
-            delivery_deferral(&ctx, &OriginDeliveryError::Transport("down".into())),
+            delivery_deferral(
+                &ctx,
+                &OriginDeliveryError::Transport(io::Error::from(ErrorKind::NotConnected).into())
+            ),
             retry_delay
         );
         assert_eq!(
-            delivery_deferral(&ctx, &OriginDeliveryError::Refused("mismatch".into())),
+            delivery_deferral(
+                &ctx,
+                &OriginDeliveryError::Refused(DispatchRefused::OutcomeMismatch.into())
+            ),
             refused_backoff
         );
     }
