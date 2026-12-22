@@ -294,7 +294,7 @@ async fn ack<Backend: EventBackend>(
         },
         Some(Err(source)) => {
             return Err(VerdictEncodingError {
-                job_id: ctx.job_id,
+                job_id: ctx.job_id.clone(),
                 source: Arc::clone(source),
             }
             .into());
@@ -308,7 +308,7 @@ async fn ack<Backend: EventBackend>(
         .checked_add(config.settlement_timeout)
         .ok_or(SettlementTimeoutOutOfRange)?;
 
-    retry_settlement(deadline, ctx.job_id, settled, || {
+    retry_settlement(deadline, ctx.job_id.clone(), settled, || {
         let command = command.clone();
         settlement_attempt(jobs, &ctx.job_id, command, deadline)
     })
@@ -588,7 +588,7 @@ mod tests {
             (ack, Delivery(rejection), "WARN", "delivery fenced"),
         ] {
             let id = JobId::new();
-            report_fenced_settlement(id, settled_outcome(&command, Some(&route)));
+            report_fenced_settlement(id.clone(), settled_outcome(&command, Some(&route)));
             logs_assert(|lines| {
                 let field = format!("job_id={id}");
                 if lines.iter().any(|line| {

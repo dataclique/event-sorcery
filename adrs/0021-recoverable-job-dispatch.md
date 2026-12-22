@@ -13,22 +13,19 @@ system for the verdict again.
 
 ## Decision
 
-Keep one `job` stream per operation. SQLite and PostgreSQL index the encoded
-pair of kind and caller key in the first event. A unique expression index
-prevents two streams from owning the same key. The initial event contains the
-complete caller-supplied job and commits with the queue seed. The backend
-looks up the stream ID in retained events, not a separate aggregate or table.
+Use the canonical JSON pair of job kind and caller ID as the `job` stream ID.
+The event primary key prevents competing first appends. The initial event
+contains the complete caller-supplied job and commits with the queue seed.
+Only operations without a caller ID need a generated ULID.
 
 On contention, compare the whole decoded job with the caller-supplied job.
 Return the original dispatch on equality and a conflict otherwise. The caller
 chooses and saves external identifiers before dispatch.
 
-`JobRuntime::load` looks up the kind and key and reads the job stream. It
-returns the committed payload, job ID and status: pending, typed success,
-definitive rejection or operational exhaustion. Only an absent mapping in a
-healthy index means not found. An empty referenced stream, a sequence gap or
-an invalid event is a read error. The index does not record the last
-job sequence. If a restore loses the final events, a valid prefix can look
+`JobRuntime::load` reads that stream directly and returns the committed job,
+caller ID and status: pending, typed success, definitive rejection or operational
+exhaustion. An empty history means not found. A sequence gap or an invalid
+event is a read error. If a restore loses the final events, a valid prefix can look
 like pending work. Replay never invents a missing result.
 
 Use one `Job` implementation for both dispatch paths. Workers receive only
@@ -81,7 +78,7 @@ requires operator intervention and continues to incur delivery retries.
 
 ## Consequences
 
-The index and verdicts consume storage for the lifetime of the job history.
+Verdicts consume storage for the lifetime of the job history.
 Upgrade readers and workers before enabling new writes. Old readers cannot
 safely resume streams containing the new events. Deploy native workers for
 routed entity and keyed jobs. The ordinary claim interface skips these jobs

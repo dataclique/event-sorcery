@@ -206,7 +206,7 @@ async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
         CommittedHead::Empty { generation }
     );
     let job = JobId::new();
-    let seed = JobSeed::new(job, "fixture", json!({}), 0);
+    let seed = JobSeed::new(job.clone(), "fixture", json!({}), 0);
     backend
         .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
         .await
@@ -437,7 +437,7 @@ async fn migrated_non_feed_store_accepts_existing_application_writer(pool: PgPoo
     };
     let job = JobId::new();
     let result = repository
-        .enqueue(JobSeed::new(job, "legacy-writer", json!({}), 0))
+        .enqueue(JobSeed::new(job.clone(), "legacy-writer", json!({}), 0))
         .await;
     result.unwrap();
     let count: i64 =

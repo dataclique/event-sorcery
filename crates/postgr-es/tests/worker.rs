@@ -114,7 +114,7 @@ mod tests {
         .expect("native worker must durably acknowledge the job")
         .unwrap();
 
-        assert_eq!(received.try_recv().unwrap(), (job_id, 7));
+        assert_eq!(received.try_recv().unwrap(), (job_id.clone(), 7));
         assert_eq!(
             event_types(&pool, job_id).await.unwrap(),
             ["JobEnqueued", "JobClaimed", "JobSucceeded"]
@@ -142,7 +142,7 @@ mod tests {
         let job_id = JobId::new();
         original
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_owned(),
                 serde_json::json!({"value": 7}),
                 run_at,
@@ -150,7 +150,7 @@ mod tests {
             .await
             .unwrap();
         let JobClaimResult::Claimed(first) = original
-            .claim_job(job_id, "original", run_at, lease_ms, 10)
+            .claim_job(job_id.clone(), "original", run_at, lease_ms, 10)
             .await
             .unwrap()
         else {
@@ -192,7 +192,7 @@ mod tests {
             [job_id.to_string()]
         );
         let JobClaimResult::Claimed(retry) = restarted
-            .claim_job(job_id, "retry", retry_at, lease_ms, 10)
+            .claim_job(job_id.clone(), "retry", retry_at, lease_ms, 10)
             .await
             .unwrap()
         else {
@@ -216,7 +216,7 @@ mod tests {
             Vec::<String>::new()
         );
         let JobClaimResult::Claimed(stale) = restarted
-            .claim_job(job_id, "deferred", defer_until, lease_ms, 10)
+            .claim_job(job_id.clone(), "deferred", defer_until, lease_ms, 10)
             .await
             .unwrap()
         else {
@@ -235,7 +235,7 @@ mod tests {
         );
         let reclaim_at = defer_until + lease_ms + 1;
         let JobClaimResult::Claimed(current) = reclaimer
-            .claim_job(job_id, "reclaimer", reclaim_at, lease_ms, 10)
+            .claim_job(job_id.clone(), "reclaimer", reclaim_at, lease_ms, 10)
             .await
             .unwrap()
         else {
@@ -294,7 +294,7 @@ mod tests {
         let lease_ms = 1_000;
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_owned(),
                 serde_json::json!({"value": 7}),
                 run_at,
@@ -302,14 +302,14 @@ mod tests {
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "interrupted", run_at, lease_ms, 10)
+            .claim_job(job_id.clone(), "interrupted", run_at, lease_ms, 10)
             .await
             .unwrap()
         else {
             panic!("expected initial claim");
         };
 
-        let canonical_before = event_types(&pool, job_id).await.unwrap();
+        let canonical_before = event_types(&pool, job_id.clone()).await.unwrap();
         assert_eq!(canonical_before, ["JobEnqueued", "JobClaimed"]);
         let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&writer_pool)
@@ -357,11 +357,20 @@ mod tests {
         .unwrap();
 
         assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
-        assert_eq!(event_types(&pool, job_id).await.unwrap(), canonical_before);
+        assert_eq!(
+            event_types(&pool, job_id.clone()).await.unwrap(),
+            canonical_before
+        );
 
         let restarted = JobRuntime::build(backend).await.unwrap();
         let JobClaimResult::Claimed(reclaimed) = restarted
-            .claim_job(job_id, "recovered", run_at + lease_ms + 1, lease_ms, 10)
+            .claim_job(
+                job_id.clone(),
+                "recovered",
+                run_at + lease_ms + 1,
+                lease_ms,
+                10,
+            )
             .await
             .unwrap()
         else {
@@ -407,7 +416,7 @@ mod tests {
         let job_id = JobId::new();
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_owned(),
                 serde_json::json!({"value": 7}),
                 run_at,
@@ -465,7 +474,7 @@ mod tests {
             },
             result = &mut worker => panic!("worker exited before acknowledgement blocked: {result:?}"),
         }
-        assert_eq!(received.try_recv().unwrap(), (job_id, 7));
+        assert_eq!(received.try_recv().unwrap(), (job_id.clone(), 7));
         // Only the spawned renewer is polled now. The only writer connection is
         // still occupied by acknowledgement, so the renewal cannot send SQL.
         advance_clock.store(true, Ordering::Relaxed);
@@ -514,7 +523,7 @@ mod tests {
         let job_key = job_id.to_string();
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_owned(),
                 serde_json::json!({"value": 7}),
                 run_at,
@@ -522,7 +531,7 @@ mod tests {
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "interrupted", run_at, lease_ms, 10)
+            .claim_job(job_id.clone(), "interrupted", run_at, lease_ms, 10)
             .await
             .unwrap()
         else {
@@ -567,7 +576,7 @@ mod tests {
             },
             result = &mut pending => panic!("settlement returned before blocking: {result:?}"),
         }
-        let events_while_blocked = event_types(&pool, job_id).await.unwrap();
+        let events_while_blocked = event_types(&pool, job_id.clone()).await.unwrap();
         pending.abort();
         assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
         blocker.rollback().await.unwrap();
@@ -583,7 +592,7 @@ mod tests {
 
         assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
         assert_eq!(
-            event_types(&pool, job_id).await.unwrap(),
+            event_types(&pool, job_id.clone()).await.unwrap(),
             events_while_blocked
         );
 
@@ -617,7 +626,7 @@ mod tests {
         let job_id = JobId::new();
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_owned(),
                 serde_json::json!({"value": 7}),
                 run_at,
@@ -625,7 +634,7 @@ mod tests {
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "settling", run_at, 1_000, 10)
+            .claim_job(job_id.clone(), "settling", run_at, 1_000, 10)
             .await
             .unwrap()
         else {
@@ -684,7 +693,7 @@ mod tests {
         let job_id = JobId::new();
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_owned(),
                 serde_json::json!({"value": 7}),
                 run_at,
@@ -692,7 +701,7 @@ mod tests {
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "settling", run_at, 1_000, 10)
+            .claim_job(job_id.clone(), "settling", run_at, 1_000, 10)
             .await
             .unwrap()
         else {
@@ -743,7 +752,7 @@ mod tests {
         let job_id = JobId::new();
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_owned(),
                 serde_json::json!({"value": 7}),
                 1,
@@ -751,7 +760,7 @@ mod tests {
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "worker", 1, 30_000, 10)
+            .claim_job(job_id.clone(), "worker", 1, 30_000, 10)
             .await
             .unwrap()
         else {
@@ -844,7 +853,7 @@ mod tests {
             }
         };
 
-        for (job_id, run_at) in [(rejected, 1), (next, 2)] {
+        for (job_id, run_at) in [(rejected.clone(), 1), (next.clone(), 2)] {
             runtime
                 .enqueue_job_payload(
                     job_id,
@@ -865,7 +874,7 @@ mod tests {
             build_supervised_worker!(runtime, config, Clock::system(), { WorkerProbe => sender });
 
         let completed_bodies = async {
-            assert_eq!(received.recv().await, Some((rejected, 7)));
+            assert_eq!(received.recv().await, Some((rejected.clone(), 7)));
             assert_eq!(received.recv().await, Some((next, 7)));
             Ok(())
         };

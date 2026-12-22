@@ -31,7 +31,7 @@ async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool)
     let job = JobId::new();
     let result = without_commit_response(&pool, 0, async |writer_pool| {
         PostgresEventRepository { pool: writer_pool }
-            .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+            .enqueue(JobSeed::new(job.clone(), "ack-lost", json!({}), 0))
             .await
     })
     .await;
@@ -43,7 +43,7 @@ async fn committed_enqueue_without_acknowledgement_reports_unknown(pool: PgPool)
 async fn committed_encoded_enqueue_without_acknowledgement_reports_unknown(pool: PgPool) {
     provision_committed_job_feed(&pool).await;
     let job = JobId::new();
-    let seed = JobSeed::new(job, "ack-lost", json!({}), 0);
+    let seed = JobSeed::new(job.clone(), "ack-lost", json!({}), 0);
     let result = without_commit_response(&pool, 0, async |writer_pool| {
         PostgresBackend { pool: writer_pool }
             .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
@@ -63,13 +63,15 @@ async fn committed_claim_without_acknowledgement_reports_unknown(pool: PgPool) {
     let job = JobId::new();
     let job_key = job.to_string();
     PostgresEventRepository { pool: pool.clone() }
-        .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+        .enqueue(JobSeed::new(job.clone(), "ack-lost", json!({}), 0))
         .await
         .unwrap();
 
     let result = without_commit_response(&pool, 0, async |writer_pool| {
         PostgresBackend { pool: writer_pool }
-            .claim(&job_key, |read| plan_test_claim(job, read, 0, 1_000, 2))
+            .claim(&job_key, |read| {
+                plan_test_claim(job.clone(), read, 0, 1_000, 2)
+            })
             .await
     })
     .await;
@@ -91,12 +93,12 @@ async fn claimed_job(pool: &PgPool) -> JobId {
     let job = JobId::new();
     let repository = PostgresEventRepository { pool: pool.clone() };
     repository
-        .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+        .enqueue(JobSeed::new(job.clone(), "ack-lost", json!({}), 0))
         .await
         .unwrap();
     PostgresBackend { pool: pool.clone() }
         .claim(&job.to_string(), |read| {
-            plan_test_claim(job, read, 0, 1_000, 2)
+            plan_test_claim(job.clone(), read, 0, 1_000, 2)
         })
         .await
         .unwrap();
@@ -172,11 +174,13 @@ async fn lost_settlement_acknowledgement_is_not_a_refusal(pool: PgPool) {
         .unwrap();
     let job = JobId::new();
     PostgresEventRepository { pool: pool.clone() }
-        .enqueue(JobSeed::new(job, "ack-lost", json!({}), 0))
+        .enqueue(JobSeed::new(job.clone(), "ack-lost", json!({}), 0))
         .await
         .unwrap();
-    let event_sorcery::JobClaimResult::Claimed(claim) =
-        jobs.claim_job(job, "ack-lost", 0, 1000, 2).await.unwrap()
+    let event_sorcery::JobClaimResult::Claimed(claim) = jobs
+        .claim_job(job.clone(), "ack-lost", 0, 1000, 2)
+        .await
+        .unwrap()
     else {
         panic!("fixture must be claimed");
     };

@@ -61,7 +61,7 @@ async fn head_uses_the_anchor_and_rejects_a_later_reference(pool: PgPool) {
     let repository = PostgresEventRepository { pool: pool.clone() };
     let first = JobId::new();
     let second = JobId::new();
-    for job in [first, second] {
+    for job in [first.clone(), second.clone()] {
         repository
             .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
             .await
@@ -330,7 +330,7 @@ async fn enqueue_advances_the_feed_only_when_the_queue_write_commits(pool: PgPoo
     let repository = PostgresEventRepository { pool: pool.clone() };
     let job = JobId::new();
     repository
-        .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
+        .enqueue(JobSeed::new(job.clone(), "fixture", json!({}), 0))
         .await
         .unwrap();
     let CommittedHead::At(committed) = repository.committed_head().await.unwrap() else {
@@ -349,7 +349,7 @@ async fn enqueue_advances_the_feed_only_when_the_queue_write_commits(pool: PgPoo
         .unwrap();
     let rejected = JobId::new();
     let error = repository
-        .enqueue(JobSeed::new(rejected, "rejected", json!({}), 0))
+        .enqueue(JobSeed::new(rejected.clone(), "rejected", json!({}), 0))
         .await
         .unwrap_err();
     assert!(matches!(

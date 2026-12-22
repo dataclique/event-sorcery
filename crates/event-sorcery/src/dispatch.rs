@@ -188,7 +188,7 @@ where
 {
     let job_id = JobId::new();
     let event = DispatchEvent::Dispatched {
-        job_id,
+        job_id: job_id.clone(),
         job: job.clone(),
     };
 
@@ -264,7 +264,7 @@ pub struct Settled<Output> {
 
 impl<Output> Settled<Output> {
     pub fn job_id(&self) -> JobId {
-        self.job_id
+        self.job_id.clone()
     }
 
     pub fn output(&self) -> &Output {
@@ -299,7 +299,7 @@ pub struct SettledFailure<DomainError> {
 
 impl<DomainError> SettledFailure<DomainError> {
     pub fn job_id(&self) -> JobId {
-        self.job_id
+        self.job_id.clone()
     }
 
     pub fn failure(&self) -> &DispatchFailure<DomainError> {
@@ -488,7 +488,9 @@ impl<J: Job> DispatchedJob<J> {
     pub fn evolve(&self, event: &DispatchEvent<J>) -> Result<Self, DispatchReplay> {
         match (self, event) {
             (Self::Idle | Self::Failed(_), DispatchEvent::Dispatched { job_id, .. }) => {
-                Ok(Self::InFlight { job_id: *job_id })
+                Ok(Self::InFlight {
+                    job_id: job_id.clone(),
+                })
             }
             (Self::InFlight { job_id }, DispatchEvent::Confirmed(settled))
                 if *job_id == settled.job_id =>
@@ -621,13 +623,13 @@ pub(crate) async fn deliver_recorded<J: Job>(
     let outcome = match decoded {
         Ok(outcome) => outcome,
         Err(error) => {
-            error!(%id, ?error, "sealed verdict could not be decoded");
+            error!(id = %ctx.job_id, ?error, "sealed verdict could not be decoded");
             return Defer(ctx.delivery.refused_backoff);
         }
     };
 
     let Some(stream) = ctx.stream.clone() else {
-        error!(%id, "sealed verdict has no dispatching stream");
+        error!(id = %ctx.job_id, "sealed verdict has no dispatching stream");
         return Defer(ctx.delivery.refused_backoff);
     };
 
@@ -899,9 +901,11 @@ mod tests {
     #[test]
     fn matching_confirm_settles_and_evolves_to_confirmed() {
         let job_id = JobId::new();
-        let state = DispatchedJob::<PlaceOrder>::InFlight { job_id };
+        let state = DispatchedJob::<PlaceOrder>::InFlight {
+            job_id: job_id.clone(),
+        };
 
-        let events = state.settle(confirmed(job_id)).unwrap();
+        let events = state.settle(confirmed(job_id.clone())).unwrap();
         let [event] = events.as_slice() else {
             panic!("expected exactly one settle event, got {events:?}");
         };
@@ -920,7 +924,7 @@ mod tests {
     fn duplicate_verdict_delivery_is_absorbed_without_events() {
         let job_id = JobId::new();
         let state = DispatchedJob::<PlaceOrder>::Confirmed(Settled {
-            job_id,
+            job_id: job_id.clone(),
             output: "filled".to_string(),
             attempts: 1,
         });

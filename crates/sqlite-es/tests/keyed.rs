@@ -113,9 +113,9 @@ mod tests {
         let ordinary = JobId::new();
         runtime
             .enqueue_job_payload(
-                ordinary,
+                ordinary.clone(),
                 Receipt::KIND.to_owned(),
-                serde_json::to_value(Receipt(ordinary)).unwrap(),
+                serde_json::to_value(Receipt(ordinary.clone())).unwrap(),
                 0,
             )
             .await
@@ -184,7 +184,7 @@ mod tests {
                 (_, other) => panic!("unexpected {stage} error: {other:?}"),
             };
 
-            assert_eq!(id, job.id);
+            assert_eq!(id, JobId::for_job::<Receipt>(&job.id).unwrap());
             assert!(source.is_data(), "{source}");
         }
     }
@@ -211,7 +211,7 @@ mod tests {
 
         assert!(matches!(
             runtime.load::<Receipt>(&9).await,
-            Err(LoadError::SequenceGap { id, expected: 2, actual: 3 }) if id == job.id
+            Err(LoadError::SequenceGap { id, expected: 2, actual: 3 }) if id == JobId::for_job::<Receipt>(&job.id).unwrap()
         ));
     }
 
@@ -244,7 +244,7 @@ mod tests {
             .await;
 
             let removed = sqlx::query("DELETE FROM job_queue_projection WHERE view_id = ?")
-                .bind(original.id.to_string())
+                .bind(JobId::for_job::<Receipt>(&original.id).unwrap().to_string())
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -359,7 +359,7 @@ mod tests {
                 let error = result.expect("worker reported success");
                 assert!(matches!(
                     error.downcast_ref::<WorkerSettlementError>(),
-                    Some(WorkerSettlementError::InvalidVerdict { job_id, .. }) if *job_id == job.id
+                    Some(WorkerSettlementError::InvalidVerdict { job_id, .. }) if *job_id == JobId::for_job::<Candidate>(&job.id).unwrap()
                 ), "{error:?}");
             } else {
                 assert!(result.is_none(), "worker failed: {result:?}");
@@ -414,7 +414,7 @@ mod tests {
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let id = JobId::new();
         runtime
-            .enqueue_job_payload(id, "legacy".to_owned(), serde_json::Value::Null, 1)
+            .enqueue_job_payload(id.clone(), "legacy".to_owned(), serde_json::Value::Null, 1)
             .await
             .unwrap();
 
@@ -496,20 +496,21 @@ mod tests {
         )
         .unwrap();
 
-        let id = job.id.to_string();
+        let stream = JobId::for_job::<Receipt>(&job.id).unwrap();
+        let id = stream.to_string();
         for at in [now, now + 2] {
             use event_sorcery::ClaimOutcome::{Abandoned, Won};
 
             assert!(matches!(
                 runtime
-                    .claim_job(job.id, "ordinary", at, 1, 1)
+                    .claim_job(stream.clone(), "ordinary", at, 1, 1)
                     .await
                     .unwrap(),
                 JobClaimResult::Skipped
             ));
             // The native worker crashes immediately after winning sequence two.
             let outcome = backend
-                .claim(&id, |read| plan_test_claim(job.id, read, at, 1, 1))
+                .claim(&id, |read| plan_test_claim(stream.clone(), read, at, 1, 1))
                 .await
                 .unwrap();
 
@@ -544,7 +545,11 @@ mod tests {
             panic!("distinct kinds must reserve independently");
         };
 
-        assert_ne!(first.id, second.id);
+        assert_eq!((first.id, second.id), (9, 9));
+        assert_ne!(
+            JobId::for_job::<Receipt>(&first.id).unwrap(),
+            JobId::for_job::<Candidate>(&second.id).unwrap()
+        );
         assert_eq!(
             runtime.load::<Receipt>(&9).await.unwrap().unwrap().id,
             first.id
@@ -576,7 +581,7 @@ mod tests {
         };
 
         assert_eq!(first.job, original);
-        assert_eq!(first.id.to_string(), "9");
+        assert_eq!(first.id, 9);
 
         let Existing(retry) = runtime
             .dispatch::<Receipt>(9, original.clone())

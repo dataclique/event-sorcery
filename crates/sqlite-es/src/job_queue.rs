@@ -341,12 +341,17 @@ mod tests {
         let job_id = JobId::new();
 
         runtime
-            .enqueue_job_payload(job_id, "fixture".to_owned(), serde_json::json!({}), 1_000)
+            .enqueue_job_payload(
+                job_id.clone(),
+                "fixture".to_owned(),
+                serde_json::json!({}),
+                1_000,
+            )
             .await
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "worker", 1_000, 30_000, 10)
+            .claim_job(job_id.clone(), "worker", 1_000, 30_000, 10)
             .await
             .unwrap()
         else {
@@ -358,7 +363,7 @@ mod tests {
             JobLeaseResult::Held
         );
 
-        let baseline = fence_vm_steps(&pool, job_id, 3).await;
+        let baseline = fence_vm_steps(&pool, job_id.clone(), 3).await;
 
         for deadline in 40_001..40_129 {
             assert_eq!(
@@ -413,7 +418,7 @@ mod tests {
         let job_id = JobId::new();
         let id = job_id.to_string();
         let existing = JobSeed::new(
-            job_id,
+            job_id.clone(),
             "fixture",
             serde_json::json!({"value": "existing"}),
             0,
@@ -463,7 +468,7 @@ mod tests {
         let pool = create_test_pool().await.unwrap();
         let target = JobId::new();
         let other = JobId::new();
-        let seed = JobSeed::new(target, "fixture", serde_json::json!({}), 0);
+        let seed = JobSeed::new(target.clone(), "fixture", serde_json::json!({}), 0);
         let initial_event = seed.event().unwrap();
         let initial_payload = seed.queue_payload().unwrap();
         enqueue_job(&pool, initial_event.clone(), initial_payload.clone())

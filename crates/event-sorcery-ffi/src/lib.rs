@@ -703,12 +703,12 @@ pub unsafe extern "C" fn es_job_enqueue(
         lease
             .inner
             .runtime
-            .block_on(
-                lease
-                    .inner
-                    .jobs
-                    .enqueue_job_payload(job_id, kind, payload, run_at_ms),
-            )
+            .block_on(lease.inner.jobs.enqueue_job_payload(
+                job_id.clone(),
+                kind,
+                payload,
+                run_at_ms,
+            ))
             .map_err(|error| job_runtime_error(job_id, error))
     })
 }
@@ -809,13 +809,13 @@ pub unsafe extern "C" fn es_job_claim(
             .inner
             .runtime
             .block_on(lease.inner.jobs.claim_job(
-                job_id,
+                job_id.clone(),
                 &worker_name,
                 now_ms,
                 lease_ms,
                 max_claims,
             ))
-            .map_err(|error| job_runtime_error(job_id, error))?;
+            .map_err(|error| job_runtime_error(job_id.clone(), error))?;
         let wire: JobClaimWire = match result {
             JobClaimResult::Claimed(claimed) => {
                 let attempt = claimed.handle.attempt();
@@ -4663,12 +4663,12 @@ mod tests {
     fn unknown_settlement_preserves_job_identity_without_exposing_the_driver_error() {
         let job_id = JobId::new();
         let failure = JobRuntimeError::<std::io::Error>::SettlementUnknown {
-            job_id,
+            job_id: job_id.clone(),
             source: Box::new(std::io::Error::other("private driver detail")),
         };
         let mut error = empty_buffer();
         assert_eq!(
-            write_error(&raw mut error, job_runtime_error(job_id, failure)),
+            write_error(&raw mut error, job_runtime_error(job_id.clone(), failure)),
             8
         );
         assert_eq!(

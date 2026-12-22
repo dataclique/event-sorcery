@@ -161,11 +161,15 @@ fn bench_dispatch_machine(criterion: &mut Criterion) {
 
     group.bench_function("settle_confirmed", |bencher| {
         let job_id = JobId::new();
-        let in_flight = DispatchedJob::<BenchJob>::InFlight { job_id };
+        let in_flight = DispatchedJob::<BenchJob>::InFlight {
+            job_id: job_id.clone(),
+        };
         bencher.iter(|| {
             ok(
                 in_flight.settle(black_box(DispatchOutcome::simulated_confirmed(
-                    job_id, 100, 1,
+                    job_id.clone(),
+                    100,
+                    1,
                 ))),
             )
         });

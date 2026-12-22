@@ -9,10 +9,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use event_sorcery::{
-        ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, CompactionPolicy, DispatchKey,
-        DomainEvent, Effect, EventBackend, EventSourced, JobId, LeaseRenewal, Never, Nil,
-        PersistenceBackend, ReconcileError, SchemaRegistry, Store, StoreBuilder, StreamIdentity,
-        buffer_pending_job, register_schema, with_pending_jobs,
+        ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, CompactionPolicy, DomainEvent,
+        Effect, EventBackend, EventSourced, JobId, LeaseRenewal, Never, Nil, PersistenceBackend,
+        ReconcileError, SchemaRegistry, Store, StoreBuilder, StreamIdentity, buffer_pending_job,
+        register_schema, with_pending_jobs,
     };
     use sqlite_es::{Engine, SqliteBackend, SqliteJobError};
 
@@ -121,10 +121,6 @@ mod tests {
 
         async fn migrate(&self) -> Result<(), Self::Error> {
             self.backend.migrate().await
-        }
-
-        async fn dispatched_job(&self, key: &DispatchKey) -> Result<Option<String>, Self::Error> {
-            self.backend.dispatched_job(key).await
         }
 
         async fn claim<Decide, Won>(
@@ -352,7 +348,7 @@ mod tests {
 
         with_pending_jobs(async {
             buffer_pending_job(
-                job_id,
+                job_id.clone(),
                 "registry-isolation-probe",
                 json!({"probe": "caller-dispatch"}),
             )

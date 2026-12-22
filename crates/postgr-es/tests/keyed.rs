@@ -134,7 +134,11 @@ mod tests {
             panic!("distinct kinds must reserve independently");
         };
 
-        assert_ne!(second.id, first.id);
+        assert_eq!((first.id, second.id), (1, 1));
+        assert_ne!(
+            JobId::for_job::<Report>(&first.id).unwrap(),
+            JobId::for_job::<Measurement>(&second.id).unwrap()
+        );
         assert_eq!(
             runtime.load::<Measurement>(&1).await.unwrap().unwrap().id,
             second.id

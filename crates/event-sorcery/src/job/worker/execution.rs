@@ -58,7 +58,7 @@ mod tests {
     use std::future::ready;
 
     use super::*;
-    use crate::job::{DispatchKey, Verdict};
+    use crate::job::Verdict;
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct Charge;
@@ -94,9 +94,7 @@ mod tests {
     #[tokio::test]
     async fn a_recovered_rejection_is_recorded_without_repeating_the_charge() {
         let ctx = JobContext {
-            route: Some(Route::Keyed(
-                DispatchKey::for_kind(Charge::KIND, &1).unwrap(),
-            )),
+            route: Some(Route::Independent),
             claim_seq: 3,
             ..JobContext::default()
         };

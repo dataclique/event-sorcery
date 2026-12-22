@@ -72,7 +72,7 @@ impl JobClaimHandle {
     /// Stable identity of the claimed job.
     #[must_use]
     pub fn job_id(&self) -> JobId {
-        self.job_id
+        self.job_id.clone()
     }
 
     /// Recorded failures before this execution.
@@ -335,7 +335,15 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     return crate::ClaimDecision::Skip;
                 }
 
-                plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims, accepts)
+                plan_claim(
+                    job_id.clone(),
+                    read,
+                    worker,
+                    now_ms,
+                    lease_ms,
+                    max_claims,
+                    accepts,
+                )
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
@@ -478,22 +486,22 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         match verdict {
             Applied => Ok(JobSettlementResult::Applied),
             Fenced => {
-                report_fenced_settlement(*job_id, settled);
+                report_fenced_settlement(job_id.clone(), settled);
                 Ok(JobSettlementResult::Fenced)
             }
             Transient(error) => Err(JobRuntimeError::Aggregate(error)),
             Unconfirmed(source) if Backend::settlement_outcome_unknown(source.as_ref()) => {
                 Err(JobRuntimeError::SettlementUnknown {
-                    job_id: *job_id,
+                    job_id: job_id.clone(),
                     source,
                 })
             }
             Unconfirmed(error) => Err(JobRuntimeError::SettlementRefused {
-                job_id: *job_id,
+                job_id: job_id.clone(),
                 source: Box::new(SendError::<JobState>::UnexpectedError(error)),
             }),
             Rejected(error) => Err(JobRuntimeError::SettlementRefused {
-                job_id: *job_id,
+                job_id: job_id.clone(),
                 source: Box::new(error),
             }),
         }

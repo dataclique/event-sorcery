@@ -37,7 +37,7 @@ impl<Backend: EventBackend> JobPoller<Backend> {
         let result = self
             .runtime
             .claim_job_as(
-                job_id,
+                job_id.clone(),
                 &self.worker_id,
                 || self.clock.now().timestamp_millis(),
                 lease_millis(self.config.lease_duration),
@@ -93,7 +93,7 @@ fn build_task<J: DeserializeOwned>(
             route: handle.route,
             stream,
             verdict: Arc::default(),
-            job_id,
+            job_id: job_id.clone(),
             claim_seq: handle.claim_seq,
             claim_id: handle.claim_id,
             attempt: handle.attempt,

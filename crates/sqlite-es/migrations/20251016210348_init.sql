@@ -15,10 +15,6 @@ CREATE INDEX IF NOT EXISTS idx_events_type
 CREATE INDEX IF NOT EXISTS idx_events_aggregate
     ON events(aggregate_id);
 
-CREATE UNIQUE INDEX IF NOT EXISTS job_dispatch_key
-    ON events(json_extract(payload, '$.Enqueued.route.Keyed'))
-    WHERE aggregate_type = 'job' AND sequence = 1;
-
 -- Snapshots table: aggregate state cache for performance
 CREATE TABLE IF NOT EXISTS snapshots (
     aggregate_type TEXT NOT NULL,

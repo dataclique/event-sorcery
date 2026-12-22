@@ -38,9 +38,9 @@ use ulid::Ulid;
 
 use event_sorcery_core::JOB_AGGREGATE_TYPE;
 
+use crate::EventSourced;
 use crate::dispatch::DeliveryPolicy;
 use crate::lifecycle::Lifecycle;
-use crate::{DispatchKey, EventSourced};
 use store::{ClaimDecision, ClaimRead};
 
 pub(crate) use lifecycle::{JobCommand, JobError, JobEvent, JobState};
@@ -114,49 +114,66 @@ pub enum JobStatus<Output> {
     Unknown(Duration),
 }
 
-/// Identity of a durable job -- a ULID minted at enqueue time.
-///
-/// Stable across every retry and re-claim of the job, so it is the correct
-/// root for external-boundary idempotency keys. Converted to a string only at
-/// the storage boundary (the job's aggregate id and `job_queue_projection` view id).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct JobId(Ulid);
+/// Canonical job stream identity: a kind and caller ID, or a generated ULID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct JobId(Arc<str>);
 
 impl JobId {
-    /// Reads an exact stream key without redirecting writes to a normalized spelling.
-    #[doc(hidden)]
-    pub fn from_stream_key(key: &str) -> Result<Self, JobSettlementFoldError> {
-        let id: Self = key
-            .parse()
-            .map_err(|_| JobSettlementFoldError::InvalidJobId)?;
-
-        if id.to_string() != key {
-            return Err(JobSettlementFoldError::InvalidJobId);
-        }
-
-        Ok(id)
+    /// Encode a caller ID in the namespace of its job kind.
+    pub fn for_job<J: Job>(id: &J::Id) -> serde_json::Result<Self> {
+        serde_json::to_string(&(J::KIND, id.to_string())).map(|text| Self(text.into()))
     }
 
-    /// Mints a fresh job id. The framework mints one per dispatch/enqueue;
-    /// public so tests and interop code can fabricate identities.
+    /// Reject noncanonical stream names rather than redirecting a write.
+    #[doc(hidden)]
+    pub fn from_stream_key(key: &str) -> Result<Self, JobSettlementFoldError> {
+        key.parse()
+    }
+
+    /// Mint an identity for work without a caller-supplied ID.
     #[must_use]
     pub fn new() -> Self {
-        Self(Ulid::new())
+        Self(Ulid::new().to_string().into())
+    }
+}
+
+impl Default for JobId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl std::fmt::Display for JobId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self(ulid) = self;
-        std::fmt::Display::fmt(ulid, formatter)
+        formatter.write_str(&self.0)
     }
 }
 
 impl std::str::FromStr for JobId {
-    type Err = ulid::DecodeError;
+    type Err = JobSettlementFoldError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        raw.parse().map(Self)
+        use JobSettlementFoldError::InvalidJobId;
+
+        if raw.starts_with('[') {
+            let pair: (String, String) = serde_json::from_str(raw).map_err(|_| InvalidJobId)?;
+            if serde_json::to_string(&pair)? != raw {
+                return Err(InvalidJobId);
+            }
+        } else if raw.parse::<Ulid>().map_err(|_| InvalidJobId)?.to_string() != raw {
+            return Err(InvalidJobId);
+        }
+
+        Ok(Self(raw.into()))
+    }
+}
+
+impl<'de> Deserialize<'de> for JobId {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        String::deserialize(decoder)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -268,7 +285,7 @@ impl JobContext {
     /// retry and re-claim of this job, so it is the correct root for
     /// external-boundary idempotency keys.
     pub fn job_id(&self) -> JobId {
-        self.job_id
+        self.job_id.clone()
     }
 
     /// Durably recorded failures before this run: `0` on the first execution,
@@ -384,7 +401,7 @@ pub enum DeadReason {
 /// Persisted worker authorization, absent for historical and lightweight jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Route {
-    Keyed(DispatchKey),
+    Independent,
     Entity,
     Delivery(Verdict),
 }
@@ -716,14 +733,14 @@ pub(crate) fn plan_claim(
         return ClaimDecision::Skip;
     };
 
-    use Route::{Delivery, Entity, Keyed};
+    use Route::{Delivery, Entity, Independent};
 
     let exhaustion = match route {
         Some(Entity) if claims >= max_claims => Some(DeadReason::Abandoned),
-        None | Some(Keyed(_)) if claims >= max_claims => {
+        None | Some(Independent) if claims >= max_claims => {
             return plan_abandon(job_id, kind, claim_seq_usize);
         }
-        None | Some(Entity | Keyed(_) | Delivery(_)) => None,
+        None | Some(Entity | Independent | Delivery(_)) => None,
     };
 
     let Some(lease_until_ms) = now_ms.checked_add(lease_ms) else {
@@ -751,7 +768,7 @@ pub(crate) fn plan_claim(
     };
 
     let (Ok(event), Ok(payload_str)) = (
-        claimed.serialized(job_id, claim_seq_usize),
+        claimed.serialized(job_id.clone(), claim_seq_usize),
         serde_json::to_string(&Lifecycle::Live(new_state.clone())),
     ) else {
         error!(%job_id, "failed to encode Claimed");
@@ -790,7 +807,7 @@ fn plan_abandon(job_id: JobId, kind: &JobKind, claim_seq_usize: usize) -> ClaimD
     };
 
     let (Ok(event), Ok(payload_str)) = (
-        dead.serialized(job_id, claim_seq_usize),
+        dead.serialized(job_id.clone(), claim_seq_usize),
         serde_json::to_string(&Lifecycle::<JobState>::Live(JobState::Dead {
             kind: kind.clone(),
             reason: DeadReason::Abandoned,
@@ -818,7 +835,7 @@ pub(crate) fn enqueued_event(request: &EnqueueRequest) -> Result<SerializedEvent
         payload: request.payload.clone(),
         run_at: instant_from_millis(request.run_at_ms)?,
     }
-    .serialized(request.job_id, 1)?)
+    .serialized(request.job_id.clone(), 1)?)
 }
 
 /// Builds the seed `job_queue_projection` projection payload (version 1) for an enqueue:
@@ -948,7 +965,7 @@ pub(crate) fn prepare_pending() -> Result<PreparedPendingJobs, JobStoreError> {
                 let push = &entry.push;
                 Ok(EnqueueRequest {
                     route: Some(push.job.route()),
-                    job_id: push.job_id,
+                    job_id: push.job_id.clone(),
                     kind: push.job.kind(),
                     payload: push.job.encode()?,
                     run_at_ms: resolve_run_at_ms(push.delay)?,
@@ -1121,7 +1138,7 @@ mod tests {
         let payload = deep_value();
         {
             let seed = EnqueueRequest {
-                route: Some(Route::Keyed(DispatchKey::for_kind("receipt", &1).unwrap())),
+                route: Some(Route::Independent),
                 job_id: JobId::new(),
                 kind: JobKind::new("receipt"),
                 payload,
@@ -1137,9 +1154,9 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_verdict_envelopes_cannot_settle_a_claim() {
-        use Route::{Entity, Keyed};
+        use Route::{Entity, Independent};
 
-        for stage in [Entity, Keyed(DispatchKey::for_kind("receipt", &1).unwrap())] {
+        for stage in [Entity, Independent] {
             let mut state = claimed("worker", 1);
             let JobState::Claimed { route, .. } = &mut state else {
                 panic!("expected a claim");
@@ -1162,10 +1179,10 @@ mod tests {
     fn replay_rejects_dead_letters_without_a_matching_execution() {
         use DeadReason::{Abandoned, Rejected, RetriesExhausted};
         use JobState::{Claimed, Pending};
-        use Route::{Delivery, Keyed};
+        use Route::{Delivery, Independent};
 
         let pending = Pending {
-            route: Some(Keyed(DispatchKey::for_kind("receipt", &1).unwrap())),
+            route: Some(Independent),
             kind: JobKind::new("receipt"),
             payload: serde_json::Value::Null,
             run_at: at(0),
@@ -1211,8 +1228,8 @@ mod tests {
                 lease_until: instant,
             },
         ] {
-            let first = first.serialized(job_id, 1).unwrap();
-            let outcome = JobEvent::Succeeded.serialized(job_id, 2).unwrap();
+            let first = first.serialized(job_id.clone(), 1).unwrap();
+            let outcome = JobEvent::Succeeded.serialized(job_id.clone(), 2).unwrap();
             assert!(matches!(
                 JobSettlement::from_events(&[first, outcome]),
                 Err(JobSettlementFoldError::InvalidEvent)
@@ -1255,7 +1272,7 @@ mod tests {
         with_pending_scope(async {
             let committed_job_id = JobId::new();
             buffer(PendingPush {
-                job_id: committed_job_id,
+                job_id: committed_job_id.clone(),
                 job: Box::new(TestPendingJob),
                 delay: None,
             })
@@ -1269,7 +1286,7 @@ mod tests {
             let later_job_id = JobId::new();
             tokio::task::yield_now().await;
             buffer(PendingPush {
-                job_id: later_job_id,
+                job_id: later_job_id.clone(),
                 job: Box::new(TestPendingJob),
                 delay: None,
             })
@@ -1298,7 +1315,7 @@ mod tests {
 
             with_pending_scope(async {
                 buffer(PendingPush {
-                    job_id: inner_id,
+                    job_id: inner_id.clone(),
                     job: Box::new(TestPendingJob),
                     delay: None,
                 })
@@ -1372,7 +1389,7 @@ mod tests {
             };
 
             plan_claim(
-                id,
+                id.clone(),
                 Some(read),
                 &WorkerId::new("replacement"),
                 101_000,
@@ -1414,7 +1431,7 @@ mod tests {
                 payload: checkpoint,
                 ..
             } = plan_claim(
-                id,
+                id.clone(),
                 Some(read),
                 &WorkerId::new("replacement"),
                 101_000 + version * 10,
@@ -1542,9 +1559,9 @@ mod tests {
     #[test]
     fn routed_retries_require_one_more_failed_attempt() {
         use JobState::{Claimed, Pending};
-        use Route::{Entity, Keyed};
+        use Route::{Entity, Independent};
 
-        for execution in [Entity, Keyed(DispatchKey::for_kind("receipt", &1).unwrap())] {
+        for execution in [Entity, Independent] {
             let pending = Pending {
                 route: Some(execution.clone()),
                 kind: JobKind::new("send-email"),

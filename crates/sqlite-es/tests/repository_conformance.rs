@@ -491,7 +491,7 @@ mod tests {
         let pool = create_test_pool().await.unwrap();
         let job_id = JobId::new();
 
-        persist_with_pending_job(pool.clone(), "atomic-success", job_id)
+        persist_with_pending_job(pool.clone(), "atomic-success", job_id.clone())
             .await
             .unwrap();
 
@@ -541,7 +541,7 @@ mod tests {
         let pool = create_test_pool().await.unwrap();
         let job_id = JobId::new();
         let seed = JobSeed::new(
-            job_id,
+            job_id.clone(),
             "existing-job",
             serde_json::json!({"payload": "existing"}),
             0,
@@ -576,7 +576,7 @@ mod tests {
 
         with_pending_jobs(async {
             buffer_pending_job(
-                job_id,
+                job_id.clone(),
                 "test-pending",
                 serde_json::json!({"test": "pending"}),
             )

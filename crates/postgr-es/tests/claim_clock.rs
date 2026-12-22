@@ -100,7 +100,7 @@ mod tests {
         let lease_ms = 30_000_i64;
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 ClaimClockProbe::KIND.to_owned(),
                 serde_json::Value::Null,
                 start_ms - 1,
@@ -112,7 +112,7 @@ mod tests {
                 let sentinel = JobId::new();
                 runtime
                     .enqueue_job_payload(
-                        sentinel,
+                        sentinel.clone(),
                         ClaimClockProbe::KIND.to_owned(),
                         serde_json::Value::Null,
                         start_ms,

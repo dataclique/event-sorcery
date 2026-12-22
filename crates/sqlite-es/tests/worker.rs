@@ -104,7 +104,7 @@ mod tests {
         let id = JobId::new();
         runtime
             .enqueue_job_payload(
-                id,
+                id.clone(),
                 TestJob::KIND.to_owned(),
                 serde_json::json!({"n": 1}),
                 run_at_ms,
@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(candidates, vec![job_id.to_string()]);
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "ffi-worker", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), "ffi-worker", 1_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -294,7 +294,7 @@ mod tests {
 
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 TestJob::KIND.to_string(),
                 serde_json::json!([0, 1, 255]),
                 1_000,
@@ -319,7 +319,7 @@ mod tests {
 
         let error = runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 TestJob::KIND.to_string(),
                 serde_json::json!({ "n": 1 }),
                 i64::MAX,
@@ -349,7 +349,7 @@ mod tests {
         // The sum stays inside i64 but far outside chrono's range, so only the
         // representability check catches it.
         let error = runtime
-            .claim_job(job_id, "ffi-worker", i64::MAX - 1, 1, 50)
+            .claim_job(job_id.clone(), "ffi-worker", i64::MAX - 1, 1, 50)
             .await
             .unwrap_err();
 
@@ -372,7 +372,7 @@ mod tests {
         let job_id = enqueue(&runtime, 1_000).await;
 
         let JobClaimResult::Claimed(first) = runtime
-            .claim_job(job_id, "ffi-worker", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), "ffi-worker", 1_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -387,7 +387,7 @@ mod tests {
         );
 
         let JobClaimResult::Claimed(second) = runtime
-            .claim_job(job_id, "ffi-worker", 2_000, 30_000, 50)
+            .claim_job(job_id.clone(), "ffi-worker", 2_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -400,7 +400,7 @@ mod tests {
         );
 
         let JobClaimResult::Claimed(third) = runtime
-            .claim_job(job_id, "ffi-worker", 3_000, 30_000, 50)
+            .claim_job(job_id.clone(), "ffi-worker", 3_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -438,14 +438,14 @@ mod tests {
         let job_id = enqueue(&runtime, 1_000).await;
 
         let outcome = runtime
-            .claim_job(job_id, "w1", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), "w1", 1_000, 30_000, 50)
             .await
             .unwrap();
         let JobClaimResult::Claimed(stale) = outcome else {
             panic!("expected the first claim to win");
         };
         let JobClaimResult::Claimed(current) = runtime
-            .claim_job(job_id, "w2", 1_000 + 31_000, 30_000, 50)
+            .claim_job(job_id.clone(), "w2", 1_000 + 31_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -518,7 +518,7 @@ mod tests {
         let job_id = JobId::new();
         runtime
             .enqueue_job_payload(
-                job_id,
+                job_id.clone(),
                 WorkerProbe::KIND.to_string(),
                 serde_json::json!({"value": 7}),
                 1_000,
@@ -560,7 +560,7 @@ mod tests {
         completion
             .expect("worker must execute and finish its durable acknowledgement")
             .unwrap();
-        assert_eq!(receiver.try_recv().unwrap(), (job_id, 7));
+        assert_eq!(receiver.try_recv().unwrap(), (job_id.clone(), 7));
         assert_eq!(queue_status(&pool, &job_id).await.as_deref(), Some("done"));
     }
 
@@ -603,7 +603,7 @@ mod tests {
             empty_scan.notified().await;
             runtime
                 .enqueue_job_payload(
-                    job_id,
+                    job_id.clone(),
                     WorkerProbe::KIND.to_string(),
                     serde_json::json!({"value": 9}),
                     1_000,
@@ -619,7 +619,7 @@ mod tests {
         .expect("an empty scan must not terminate the worker stream");
 
         completed.unwrap();
-        assert_eq!(receiver.try_recv().unwrap(), (job_id, 9));
+        assert_eq!(receiver.try_recv().unwrap(), (job_id.clone(), 9));
         assert_eq!(
             event_types(&pool, &job_id).await,
             ["JobEnqueued", "JobClaimed", "JobSucceeded"]
@@ -691,7 +691,7 @@ mod tests {
         let job_id = enqueue(&runtime, 1000).await;
 
         let outcome = runtime
-            .claim_job(job_id, "w1", 1000, 30_000, 50)
+            .claim_job(job_id.clone(), "w1", 1000, 30_000, 50)
             .await
             .unwrap();
 
@@ -718,7 +718,7 @@ mod tests {
         let job_id = enqueue(&runtime, 1_000).await;
 
         let JobClaimResult::Claimed(claimed) = runtime
-            .claim_job(job_id, "ffi-worker", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), "ffi-worker", 1_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -728,9 +728,14 @@ mod tests {
         // A stray `Enqueued` on an already-claimed stream is an event the job
         // entity cannot evolve, so replay lands the lifecycle in `Failed` and
         // the aggregate refuses every later command.
-        let mut stray = JobSeed::new(job_id, TestJob::KIND, serde_json::json!({"n": 1}), 1_000)
-            .event()
-            .unwrap();
+        let mut stray = JobSeed::new(
+            job_id.clone(),
+            TestJob::KIND,
+            serde_json::json!({"n": 1}),
+            1_000,
+        )
+        .event()
+        .unwrap();
         stray.sequence = 3;
         let mut connection = pool.acquire().await.unwrap();
         insert_serialized_events_batch(&mut connection, "events", std::slice::from_ref(&stray))
@@ -769,7 +774,7 @@ mod tests {
 
         let now_ms = Utc::now().timestamp_millis() + 1_000;
         let outcome = runtime
-            .claim_job(job_id, "w1", now_ms, 30_000, 50)
+            .claim_job(job_id.clone(), "w1", now_ms, 30_000, 50)
             .await
             .unwrap();
         assert!(matches!(outcome, JobClaimResult::Claimed(_)));
@@ -788,7 +793,7 @@ mod tests {
         let job_id = enqueue(&runtime, 1_000).await;
 
         let JobClaimResult::Claimed(claimed) = runtime
-            .claim_job(job_id, "legacy", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), "legacy", 1_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -891,7 +896,12 @@ mod tests {
 
         let backend = SqliteBackend { pool: pool.clone() };
         let id = JobId::new();
-        let seed = JobSeed::new(id, TestJob::KIND, serde_json::json!({"n": 1}), 1_000);
+        let seed = JobSeed::new(
+            id.clone(),
+            TestJob::KIND,
+            serde_json::json!({"n": 1}),
+            1_000,
+        );
         let payload = seed.queue_payload().unwrap();
 
         backend
@@ -918,11 +928,11 @@ mod tests {
         let job_id = enqueue(&runtime, 1000).await;
 
         let first = runtime
-            .claim_job(job_id, "w1", 1000, 30_000, 50)
+            .claim_job(job_id.clone(), "w1", 1000, 30_000, 50)
             .await
             .unwrap();
         let second = runtime
-            .claim_job(job_id, "w2", 1000, 30_000, 50)
+            .claim_job(job_id.clone(), "w2", 1000, 30_000, 50)
             .await
             .unwrap();
 
@@ -963,7 +973,7 @@ mod tests {
             .unwrap();
         let job_id = enqueue(&runtime, 1000).await;
         runtime
-            .claim_job(job_id, "w1", 1000, 30_000, 50)
+            .claim_job(job_id.clone(), "w1", 1000, 30_000, 50)
             .await
             .unwrap();
 
@@ -1033,7 +1043,7 @@ mod tests {
         let task = poll_task(&runtime, 1_000).await;
         let reclaimed_at = 31_001;
         let JobClaimResult::Claimed(_) = runtime
-            .claim_job(job_id, "replacement", reclaimed_at, 30_000, 10)
+            .claim_job(job_id.clone(), "replacement", reclaimed_at, 30_000, 10)
             .await
             .unwrap()
         else {
@@ -1306,7 +1316,7 @@ mod tests {
             .unwrap();
         let job_id = enqueue(&runtime, 1_000).await;
         let JobClaimResult::Claimed(first) = runtime
-            .claim_job(job_id, "w1", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), "w1", 1_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -1329,7 +1339,7 @@ mod tests {
         );
 
         let JobClaimResult::Claimed(second) = runtime
-            .claim_job(job_id, "w1", 2_000, 30_000, 50)
+            .claim_job(job_id.clone(), "w1", 2_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -1378,8 +1388,10 @@ mod tests {
         let layer = worker.middleware(&mut context);
         let mut service = layer.layer(apalis_core::task::task_fn::task_fn({
             let runtime = runtime.clone();
+            let job_id = job_id.clone();
             move |_: TestJob| {
                 let runtime = runtime.clone();
+                let job_id = job_id.clone();
                 async move {
                     let JobClaimResult::Claimed(_) = runtime
                         .claim_job(job_id, "w2", 32_000, 30_000, 50)
@@ -1443,7 +1455,7 @@ mod tests {
         let mut now = 1000;
         for _ in 0..2 {
             let outcome = runtime
-                .claim_job(job_id, "w1", now, 30_000, 2)
+                .claim_job(job_id.clone(), "w1", now, 30_000, 2)
                 .await
                 .unwrap();
             assert!(matches!(outcome, JobClaimResult::Claimed(_)));
@@ -1451,7 +1463,7 @@ mod tests {
         }
 
         let outcome = runtime
-            .claim_job(job_id, "w1", now, 30_000, 2)
+            .claim_job(job_id.clone(), "w1", now, 30_000, 2)
             .await
             .unwrap();
         assert!(matches!(outcome, JobClaimResult::Abandoned));

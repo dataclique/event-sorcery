@@ -894,7 +894,8 @@ mod tests {
             sink.write(ValueEvent::Recorded { value }, &mut scratch)
                 .await;
             if let Some(job_id) = services {
-                buffer_pending_job(*job_id, "recorded-value", json!({"value": "work"})).unwrap();
+                buffer_pending_job(job_id.clone(), "recorded-value", json!({"value": "work"}))
+                    .unwrap();
             }
             Ok(())
         }
@@ -1109,7 +1110,7 @@ mod tests {
         };
         let job = JobId::new();
         repository
-            .enqueue(JobSeed::new(job, "tenant-job", json!({}), 0))
+            .enqueue(JobSeed::new(job.clone(), "tenant-job", json!({}), 0))
             .await
             .unwrap();
         let version: i64 = sqlx::query_scalar(
@@ -1858,7 +1859,7 @@ mod tests {
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(repository, 1);
-        let framework = CqrsFramework::new(store, vec![], Some(job_id));
+        let framework = CqrsFramework::new(store, vec![], Some(job_id.clone()));
         with_pending_jobs(async {
             framework
                 .execute("stream", "first".to_string())
@@ -1945,7 +1946,7 @@ mod tests {
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(repository, 1);
-        let framework = CqrsFramework::new(store, vec![], Some(job_id));
+        let framework = CqrsFramework::new(store, vec![], Some(job_id.clone()));
         with_pending_jobs(async {
             framework
                 .execute("stream", "first".to_string())
@@ -2001,7 +2002,7 @@ mod tests {
             pool: command_pool.clone(),
         };
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(repository, 1);
-        let framework = CqrsFramework::new(store, vec![], Some(job_id));
+        let framework = CqrsFramework::new(store, vec![], Some(job_id.clone()));
         let command = tokio::spawn(with_pending_jobs(async move {
             framework.execute("cancelled", "before".to_string()).await
         }));
@@ -2103,11 +2104,12 @@ mod tests {
 
         let job_id = JobId::new();
         let writer_pool = singleton.clone();
+        let pending_id = job_id.clone();
         let pending = tokio::spawn(async move {
             let repository = PostgresEventRepository { pool: writer_pool };
             repository
                 .enqueue(JobSeed::new(
-                    job_id,
+                    pending_id,
                     "cancel-probe",
                     json!({"value": "work"}),
                     1_700_000_000_000,
@@ -2171,7 +2173,7 @@ mod tests {
         let repository = PostgresEventRepository { pool: pool.clone() };
         let error = repository
             .enqueue(JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "rollback-probe",
                 json!({"value": "work"}),
                 1_700_000_000_000,
@@ -2208,7 +2210,7 @@ mod tests {
         let job_id = JobId::new();
         let job_key = job_id.to_string();
         let run_at = 1_700_000_000_000;
-        let seed = JobSeed::new(job_id, "standalone", json!({}), run_at);
+        let seed = JobSeed::new(job_id.clone(), "standalone", json!({}), run_at);
         backend
             .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
             .await
@@ -2216,7 +2218,7 @@ mod tests {
 
         let claim = backend
             .claim(&job_key, |read| {
-                plan_test_claim(job_id, read, run_at, 1_000, 2)
+                plan_test_claim(job_id.clone(), read, run_at, 1_000, 2)
             })
             .await
             .unwrap();
@@ -2324,12 +2326,12 @@ mod tests {
         let job_key = job_id.to_string();
 
         runtime
-            .enqueue_job_payload(job_id, "standalone".to_owned(), json!({}), 1_000)
+            .enqueue_job_payload(job_id.clone(), "standalone".to_owned(), json!({}), 1_000)
             .await
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "worker", 1_000, 30_000, 10)
+            .claim_job(job_id.clone(), "worker", 1_000, 30_000, 10)
             .await
             .unwrap()
         else {
@@ -2447,7 +2449,12 @@ mod tests {
         provision_feed_fixture(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job_id = JobId::new();
-        let seed = JobSeed::new(job_id, "standalone", json!({"value": 1}), 1_700_000_000_000);
+        let seed = JobSeed::new(
+            job_id.clone(),
+            "standalone",
+            json!({"value": 1}),
+            1_700_000_000_000,
+        );
 
         sqlx::query(
             "ALTER TABLE job_queue_projection ADD CONSTRAINT reject_encoded_seed CHECK (FALSE)",
@@ -2540,7 +2547,7 @@ mod tests {
         let repository = PostgresEventRepository { pool: claimant };
         let job = JobId::new();
         repository
-            .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
+            .enqueue(JobSeed::new(job.clone(), "fixture", json!({}), 0))
             .await
             .unwrap();
         let job_key = job.to_string();
@@ -2594,12 +2601,12 @@ mod tests {
         let job = JobId::new();
         let job_key = job.to_string();
         let run_at = 1_700_000_000_000;
-        let seed = JobSeed::new(job, "fixture", json!({}), run_at);
+        let seed = JobSeed::new(job.clone(), "fixture", json!({}), run_at);
         let enqueue =
             || repository.enqueue_encoded(seed.event().unwrap(), seed.queue_payload().unwrap());
         let claim = || {
             repository.claim_job(&job_key, |read| {
-                plan_test_claim(job, read, run_at, 1_000, 2)
+                plan_test_claim(job.clone(), read, run_at, 1_000, 2)
             })
         };
 
@@ -2730,7 +2737,7 @@ mod tests {
         let backend = PostgresBackend { pool: pool.clone() };
         repository
             .enqueue(JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "standalone",
                 json!({"value": "first"}),
                 1_700_000_000_000,
@@ -2774,12 +2781,12 @@ mod tests {
         let job_id = JobId::new();
 
         runtime
-            .enqueue_job_payload(job_id, "standalone".to_owned(), json!({}), 1_000)
+            .enqueue_job_payload(job_id.clone(), "standalone".to_owned(), json!({}), 1_000)
             .await
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "worker", 1_000, 30_000, 10)
+            .claim_job(job_id.clone(), "worker", 1_000, 30_000, 10)
             .await
             .unwrap()
         else {
@@ -3302,11 +3309,17 @@ mod tests {
         let lease_ms = 1_000;
         let max_claims = 2;
         repository
-            .enqueue(JobSeed::new(job_id, "standalone", json!({}), run_at))
+            .enqueue(JobSeed::new(
+                job_id.clone(),
+                "standalone",
+                json!({}),
+                run_at,
+            ))
             .await
             .unwrap();
 
         let claim_at = |now_ms| {
+            let job_id = job_id.clone();
             let job_key = job_key.as_str();
             repository.claim_job(job_key, move |read| {
                 plan_test_claim(job_id, read, now_ms, lease_ms, max_claims)
@@ -3407,11 +3420,13 @@ mod tests {
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let job = JobId::new();
         runtime
-            .enqueue_job_payload(job, "fixture".to_owned(), json!({}), 0)
+            .enqueue_job_payload(job.clone(), "fixture".to_owned(), json!({}), 0)
             .await
             .unwrap();
-        let JobClaimResult::Claimed(claim) =
-            runtime.claim_job(job, "fixture", 0, 1000, 3).await.unwrap()
+        let JobClaimResult::Claimed(claim) = runtime
+            .claim_job(job.clone(), "fixture", 0, 1000, 3)
+            .await
+            .unwrap()
         else {
             panic!("expected a live claim");
         };
@@ -3444,12 +3459,12 @@ mod tests {
         let job_id = JobId::new();
 
         runtime
-            .enqueue_job_payload(job_id, "legacy".to_owned(), json!({}), 1_000)
+            .enqueue_job_payload(job_id.clone(), "legacy".to_owned(), json!({}), 1_000)
             .await
             .unwrap();
 
         let JobClaimResult::Claimed(claim) = runtime
-            .claim_job(job_id, "legacy", 1_000, 30_000, 50)
+            .claim_job(job_id.clone(), "legacy", 1_000, 30_000, 50)
             .await
             .unwrap()
         else {
@@ -3505,7 +3520,12 @@ mod tests {
         let renewed_deadline = run_at + 20_000;
         let payload = json!({"value": "first"});
         repository
-            .enqueue(JobSeed::new(job_id, "standalone", payload.clone(), run_at))
+            .enqueue(JobSeed::new(
+                job_id.clone(),
+                "standalone",
+                payload.clone(),
+                run_at,
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -3584,7 +3604,12 @@ mod tests {
         ] {
             let decoy = JobId::new();
             repository
-                .enqueue(JobSeed::new(decoy, "standalone", payload.clone(), schedule))
+                .enqueue(JobSeed::new(
+                    decoy.clone(),
+                    "standalone",
+                    payload.clone(),
+                    schedule,
+                ))
                 .await
                 .unwrap();
             if is_claimed {
@@ -3690,7 +3715,7 @@ mod tests {
             let job_id = JobId::new();
             repository
                 .enqueue(JobSeed::new(
-                    job_id,
+                    job_id.clone(),
                     "standalone",
                     json!({"value": "original"}),
                     run_at,
@@ -3765,7 +3790,12 @@ mod tests {
         let run_at = 1_700_000_000_000_i64;
         let lease_ms = 1_000;
         repository
-            .enqueue(JobSeed::new(job_id, "standalone", json!({}), run_at))
+            .enqueue(JobSeed::new(
+                job_id.clone(),
+                "standalone",
+                json!({}),
+                run_at,
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -3775,7 +3805,7 @@ mod tests {
         );
         let Won(claim_sequence) = repository
             .claim_job(&job_key, |read| {
-                plan_test_claim(job_id, read, run_at, lease_ms, 2)
+                plan_test_claim(job_id.clone(), read, run_at, lease_ms, 2)
             })
             .await
             .unwrap()
@@ -3841,7 +3871,7 @@ mod tests {
         let run_at = 1_700_000_000_000_i64;
         repository
             .enqueue(JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "standalone",
                 json!({"value": 1}),
                 run_at,
@@ -3914,7 +3944,7 @@ mod tests {
         let job_id = JobId::new();
         PostgresEventRepository { pool: pool.clone() }
             .enqueue(JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "standalone",
                 json!({"value": 1}),
                 1_700_000_000_000,
@@ -3963,8 +3993,9 @@ mod tests {
             .unwrap();
         let backend = PostgresBackend { pool: singleton };
         let recovering = backend.pool.clone();
+        let recovering_id = job_id.clone();
         let recovery = tokio::spawn(async move {
-            recover_job_queue_row(&PostgresBackend { pool: recovering }, &job_id).await
+            recover_job_queue_row(&PostgresBackend { pool: recovering }, &recovering_id).await
         });
         timeout(Duration::from_secs(5), async {
             loop {
@@ -4019,7 +4050,7 @@ mod tests {
         let repository = PostgresEventRepository { pool: pool.clone() };
         repository
             .enqueue(JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "standalone",
                 json!({"value": "first"}),
                 1_700_000_000_000,
@@ -4028,7 +4059,7 @@ mod tests {
             .unwrap();
         let error = repository
             .enqueue(JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "standalone",
                 json!({"value": "replacement"}),
                 1_700_000_030_000,
@@ -4328,7 +4359,7 @@ mod tests {
         let rejected = JobId::new();
         repository
             .enqueue(JobSeed::new(
-                retained,
+                retained.clone(),
                 "unique-kind",
                 json!({"value": "retained"}),
                 1_700_000_000_000,
@@ -4342,7 +4373,7 @@ mod tests {
 
         let error = repository
             .enqueue(JobSeed::new(
-                rejected,
+                rejected.clone(),
                 "unique-kind",
                 json!({"value": "rejected"}),
                 1_700_000_000_000,
@@ -4394,7 +4425,7 @@ mod tests {
         let repository = PostgresEventRepository { pool: pool.clone() };
         let error = repository
             .enqueue(JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "standalone",
                 json!({"value": "work"}),
                 i64::MAX,

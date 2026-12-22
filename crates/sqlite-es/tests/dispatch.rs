@@ -391,7 +391,7 @@ mod tests {
             let runtime = JobRuntime::build(backend.clone()).await.unwrap();
             if stage == 1 {
                 let claim = runtime
-                    .claim_job(job_id, "ordinary", 2_000_000_000_000, 100, 1)
+                    .claim_job(job_id.clone(), "ordinary", 2_000_000_000_000, 100, 1)
                     .await
                     .unwrap();
 

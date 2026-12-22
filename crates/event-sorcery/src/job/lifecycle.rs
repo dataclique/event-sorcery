@@ -243,14 +243,14 @@ impl JobState {
     fn accepts_dead_letter(&self, reason: &DeadReason) -> bool {
         use DeadReason::{Abandoned, RetriesExhausted};
         use JobState::{Claimed, Pending};
-        use Route::{Delivery, Keyed};
+        use Route::{Delivery, Independent};
         use Verdict::{Exhausted, Rejected};
 
         match (self, reason) {
             (Pending { route: None, .. } | Claimed { route: None, .. }, _)
             | (
                 Claimed {
-                    route: Some(Keyed(_)),
+                    route: Some(Independent),
                     ..
                 },
                 RetriesExhausted,
@@ -264,12 +264,12 @@ impl JobState {
             ) => true,
             (
                 Pending {
-                    route: Some(Keyed(_)),
+                    route: Some(Independent),
                     claims,
                     ..
                 }
                 | Claimed {
-                    route: Some(Keyed(_)),
+                    route: Some(Independent),
                     claims,
                     ..
                 },
@@ -327,7 +327,7 @@ impl EventSourced for JobState {
             Completed, LeaseRenewed, Rescheduled, RetryScheduled, Succeeded, VerdictSealed,
         };
         use JobState::{Claimed, Dead, Done, Pending};
-        use Route::{Delivery, Entity, Keyed};
+        use Route::{Delivery, Entity, Independent};
         use Verdict::{Exhausted, Rejected, Success};
 
         let next = match (entity, event) {
@@ -437,7 +437,7 @@ impl EventSourced for JobState {
             (
                 Claimed {
                     kind,
-                    route: Some(Keyed(_)),
+                    route: Some(Independent),
                     ..
                 },
                 Completed {
@@ -455,7 +455,7 @@ impl EventSourced for JobState {
             (
                 Claimed {
                     kind,
-                    route: Some(Keyed(_)),
+                    route: Some(Independent),
                     ..
                 },
                 Completed {
@@ -479,7 +479,7 @@ impl EventSourced for JobState {
                 },
             ) if match route {
                 None => true,
-                Some(Entity | Keyed(_)) => previous.checked_add(1) == Some(*attempt),
+                Some(Entity | Independent) => previous.checked_add(1) == Some(*attempt),
                 Some(Delivery(_)) => false,
             } =>
             {
@@ -538,7 +538,7 @@ impl EventSourced for JobState {
         use DeadReason::RetriesExhausted;
         use JobCommand::{Kill, Record, Reschedule, RetrySchedule, Succeed};
         use JobEvent::{Completed, Dead, Rescheduled, RetryScheduled, Succeeded, VerdictSealed};
-        use Route::{Delivery, Entity, Keyed};
+        use Route::{Delivery, Entity, Independent};
         use Verdict::{Exhausted, Rejected, Success};
 
         let Self::Claimed {
@@ -556,7 +556,7 @@ impl EventSourced for JobState {
         let event = match (route, command) {
             (Some(Entity), Record { verdict, .. }) => VerdictSealed { verdict },
             (
-                Some(Keyed(_)),
+                Some(Independent),
                 Record {
                     verdict: verdict @ (Success(_) | Rejected(_)),
                     ..
@@ -586,7 +586,7 @@ impl EventSourced for JobState {
                 },
             },
             (
-                None | Some(Keyed(_)),
+                None | Some(Independent),
                 Kill {
                     reason: RetriesExhausted,
                     error,
@@ -598,7 +598,7 @@ impl EventSourced for JobState {
             },
             (None, Kill { reason, error, .. }) => Dead { reason, error },
             (
-                None | Some(Entity | Keyed(_)),
+                None | Some(Entity | Independent),
                 RetrySchedule {
                     run_at,
                     attempt,

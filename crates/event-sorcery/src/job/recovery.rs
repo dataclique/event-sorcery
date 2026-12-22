@@ -4,15 +4,15 @@ use cqrs_es::DomainEvent;
 use cqrs_es::persist::{PersistedEventRepository, PersistenceError, SerializedEvent};
 
 use super::{
-    DispatchKey, EnqueueRequest, Job, JobEvent, JobKind, JobState, Route, Verdict, enqueued_event,
+    EnqueueRequest, Job, JobEvent, JobKind, JobState, Route, Verdict, enqueued_event,
     pending_seed_payload, resolve_run_at_ms, survives_storage,
 };
 use crate::{
-    CompactionPolicy, DeadReason, EventBackend, EventSourced, JobId, JobRuntime,
-    JobSettlementFoldError, JobStoreError, Lifecycle,
+    CompactionPolicy, DeadReason, EventBackend, EventSourced, JobId, JobRuntime, JobStoreError,
+    Lifecycle,
 };
 
-/// The committed job, regardless of which caller won the reservation.
+/// The committed job, regardless of which caller won the dispatch.
 pub enum DispatchResult<J: Job> {
     /// This request created the job.
     Created(Dispatch<J>),
@@ -24,7 +24,7 @@ pub enum DispatchResult<J: Job> {
 #[derive(Debug)]
 pub struct Dispatch<J: Job> {
     /// Durable identity shared by all retries.
-    pub id: JobId,
+    pub id: J::Id,
     /// Original job arguments.
     pub job: J,
     /// Latest recorded state.
@@ -47,18 +47,12 @@ pub enum DispatchStatus<Output, Error> {
 /// A failed lookup never implies absence.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
-    /// The backend could not look up the first event.
-    #[error("dispatch lookup failed")]
-    Lookup(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The indexed stream has a malformed ID.
-    #[error(transparent)]
-    InvalidId(#[from] JobSettlementFoldError),
     /// Reading the retained job stream failed.
     #[error(transparent)]
     Storage(#[from] PersistenceError),
-    /// The lookup key could not be encoded.
-    #[error("could not encode dispatch key")]
-    EncodeKey(#[from] serde_json::Error),
+    /// The caller ID could not be encoded.
+    #[error("could not encode dispatch ID")]
+    EncodeId(#[from] serde_json::Error),
     /// Unreadable lifecycle envelope.
     #[error("job {0} could not decode event at sequence {1}")]
     DecodeEvent(JobId, usize, #[source] serde_json::Error),
@@ -81,10 +75,10 @@ pub enum LoadError {
         /// Observed sequence.
         actual: usize,
     },
-    /// The reservation was absent after the dispatch transaction.
-    #[error("no reservation found after dispatch attempt for job {0}")]
-    MissingReservation(JobId),
-    /// The reservation points to an empty stream.
+    /// The dispatch was absent after the dispatch transaction.
+    #[error("no dispatch found after dispatch attempt for job {0}")]
+    MissingDispatch(JobId),
+    /// The dispatch points to an empty stream.
     #[error("reserved job {0} has no retained events")]
     MissingEvents(JobId),
     /// The event envelope disagrees with the requested stream or decoded event.
@@ -93,9 +87,9 @@ pub enum LoadError {
     /// The initial event does not create a runnable job.
     #[error("job {0} has an invalid initial event at sequence 1")]
     InvalidOrigin(JobId),
-    /// The enqueue route, key or kind disagrees with the reservation.
-    #[error("job {0} does not match its reservation at sequence 1")]
-    ReservationMismatch(JobId),
+    /// The enqueue route, key or kind disagrees with the dispatch.
+    #[error("job {0} does not match its dispatch at sequence 1")]
+    IdentityMismatch(JobId),
     /// The event is not legal in the preceding state.
     #[error("job {0} has an invalid transition at sequence {1}")]
     InvalidTransition(JobId, usize),
@@ -129,8 +123,8 @@ pub enum DispatchError {
     /// The atomic enqueue could not be confirmed.
     #[error("dispatch commit failed")]
     Commit(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// A key cannot identify two different requests.
-    #[error("dispatch key already reserved with different terms")]
+    /// An ID cannot identify two different requests.
+    #[error("dispatch ID already reserved with different terms")]
     Conflict,
     /// Could not establish the committed dispatch.
     #[error(transparent)]
@@ -138,23 +132,23 @@ pub enum DispatchError {
 }
 
 impl<Backend: EventBackend> JobRuntime<Backend> {
-    /// Atomically reserve a kind-scoped key or return the original dispatch.
+    /// Commit one job per kind and caller ID. Equal retries recover the original job.
     pub async fn dispatch<J: Job>(
         &self,
-        key: J::Id,
+        id: J::Id,
         job: J,
     ) -> Result<DispatchResult<J>, DispatchError> {
         use DispatchError::{Commit, Conflict, InvalidPayload, LossyPayload};
         use DispatchResult::{Created, Existing};
 
-        let index = dispatch_key::<J>(&key)?;
+        let stream = JobId::for_job::<J>(&id)?;
         let payload = serde_json::to_value(&job)?;
 
         if !survives_storage(&job, &payload).map_err(InvalidPayload)? {
             return Err(LossyPayload);
         }
 
-        if let Some(existing) = self.recover::<J>(&index).await? {
+        if let Some(existing) = self.recover::<J>(&id, &stream).await? {
             return if existing.job == job {
                 Ok(Existing(existing))
             } else {
@@ -162,10 +156,9 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
             };
         }
 
-        let id = JobId::new();
         let request = EnqueueRequest {
-            job_id: id,
-            route: Some(Route::Keyed(index.clone())),
+            job_id: stream.clone(),
+            route: Some(Route::Independent),
             kind: JobKind::new(J::KIND),
             run_at_ms: resolve_run_at_ms(None)?,
             payload,
@@ -175,103 +168,97 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         let seed = pending_seed_payload(&request)?;
         let result = self.backend.enqueue(event, seed).await;
 
-        // A competing enqueue or a lost acknowledgement can leave a committed winner.
-        let Some(committed) = self.recover::<J>(&index).await? else {
+        // Both a competing append and a lost acknowledgement can leave a committed job.
+        let Some(committed) = self.recover::<J>(&id, &stream).await? else {
             result.map_err(|error| Commit(Box::new(error)))?;
-            return Err(LoadError::MissingReservation(id).into());
+            return Err(LoadError::MissingDispatch(stream).into());
         };
 
         if committed.job != job {
             return Err(Conflict);
         }
 
-        Ok(if committed.id == id {
+        Ok(if result.is_ok() {
             Created(committed)
         } else {
             Existing(committed)
         })
     }
 
-    /// Recover the committed payload and result without consulting the polling row.
-    pub async fn load<J: Job>(&self, key: &J::Id) -> Result<Option<Dispatch<J>>, LoadError> {
-        let index = dispatch_key::<J>(key)?;
-        self.recover::<J>(&index).await
+    /// Read retained events directly, even after removal of the queue row.
+    pub async fn load<J: Job>(&self, id: &J::Id) -> Result<Option<Dispatch<J>>, LoadError> {
+        let stream = JobId::for_job::<J>(id)?;
+        self.recover::<J>(id, &stream).await
     }
 
-    async fn recover<J: Job>(&self, key: &DispatchKey) -> Result<Option<Dispatch<J>>, LoadError> {
-        let Some(stream) = self
-            .backend
-            .dispatched_job(key)
-            .await
-            .map_err(|error| LoadError::Lookup(Box::new(error)))?
-        else {
-            return Ok(None);
-        };
-
-        let id = JobId::from_stream_key(&stream)?;
+    async fn recover<J: Job>(
+        &self,
+        id: &J::Id,
+        stream: &JobId,
+    ) -> Result<Option<Dispatch<J>>, LoadError> {
         let events = self
             .backend
             .event_repo(CompactionPolicy::Retain)
-            .get_events::<Lifecycle<JobState>>(&stream)
+            .get_events::<Lifecycle<JobState>>(&stream.to_string())
             .await?;
 
-        decode_history::<J>(key, id, events).map(Some)
+        if events.is_empty() {
+            return Ok(None);
+        }
+
+        decode_history::<J>(id, stream, events).map(Some)
     }
 }
 
-fn dispatch_key<J: Job>(key: &J::Id) -> Result<DispatchKey, serde_json::Error> {
-    DispatchKey::for_kind(J::KIND, key)
-}
-
-fn decode_event(id: JobId, expected: usize, row: SerializedEvent) -> Result<JobEvent, LoadError> {
+fn decode_event(id: &JobId, expected: usize, row: SerializedEvent) -> Result<JobEvent, LoadError> {
     use LoadError::{DecodeEvent, InvalidMetadata, SequenceGap};
 
     if row.sequence != expected {
         return Err(SequenceGap {
-            id,
+            id: id.clone(),
             expected,
             actual: row.sequence,
         });
     }
 
-    let event: JobEvent =
-        serde_json::from_value(row.payload).map_err(|source| DecodeEvent(id, expected, source))?;
+    let event: JobEvent = serde_json::from_value(row.payload)
+        .map_err(|source| DecodeEvent(id.clone(), expected, source))?;
 
     if row.aggregate_id != id.to_string()
         || row.aggregate_type != JobState::AGGREGATE_TYPE
         || row.event_type != event.event_type()
         || row.event_version != event.event_version()
     {
-        return Err(InvalidMetadata(id, expected));
+        return Err(InvalidMetadata(id.clone(), expected));
     }
 
     Ok(event)
 }
 
 fn decode_history<J: Job>(
-    key: &DispatchKey,
-    id: JobId,
+    caller_id: &J::Id,
+    id: &JobId,
     events: Vec<SerializedEvent>,
 ) -> Result<Dispatch<J>, LoadError> {
     use LoadError::{
-        Apply, DecodePayload, InvalidOrigin, InvalidTransition, MissingEvents, ReservationMismatch,
+        Apply, DecodePayload, IdentityMismatch, InvalidOrigin, InvalidTransition, MissingEvents,
     };
 
     let mut rows = events.into_iter();
-    let first = decode_event(id, 1, rows.next().ok_or(MissingEvents(id))?)?;
-    let initial = JobState::originate(&first).ok_or(InvalidOrigin(id))?;
+    let first = decode_event(id, 1, rows.next().ok_or(MissingEvents(id.clone()))?)?;
+    let initial = JobState::originate(&first).ok_or(InvalidOrigin(id.clone()))?;
     let JobEvent::Enqueued {
         kind,
         payload,
-        route: Some(Route::Keyed(stored)),
+        route: Some(Route::Independent),
         ..
     } = first
     else {
-        return Err(ReservationMismatch(id));
+        return Err(IdentityMismatch(id.clone()));
     };
 
-    if stored != *key || kind != JobKind::new(J::KIND) {
-        return Err(ReservationMismatch(id));
+    if kind != JobKind::new(J::KIND) {
+        return Err(IdentityMismatch(id.clone()));
     }
 
     let (_, last) = (2..)
@@ -279,20 +266,20 @@ fn decode_history<J: Job>(
         .try_fold((initial, None), |(state, _), (sequence, row)| {
             let event = decode_event(id, sequence, row)?;
             let next = JobState::evolve(&state, &event)
-                .map_err(|source| Apply(id, sequence, Box::new(source)))?
-                .ok_or(InvalidTransition(id, sequence))?;
+                .map_err(|source| Apply(id.clone(), sequence, Box::new(source)))?
+                .ok_or(InvalidTransition(id.clone(), sequence))?;
 
             Ok::<_, LoadError>((next, Some((sequence, event))))
         })?;
 
     let status = match last {
         None => DispatchStatus::Pending,
-        Some((sequence, event)) => decode_status::<J>(id, sequence, event)?,
+        Some((sequence, event)) => decode_status::<J>(id.clone(), sequence, event)?,
     };
 
     Ok(Dispatch {
-        id,
-        job: serde_json::from_value(payload).map_err(|source| DecodePayload(id, source))?,
+        id: caller_id.clone(),
+        job: serde_json::from_value(payload).map_err(|source| DecodePayload(id.clone(), source))?,
         status,
     })
 }
@@ -383,12 +370,12 @@ mod tests {
         }
     }
 
-    fn history(id: JobId, verdict: Verdict) -> Vec<SerializedEvent> {
+    fn history(id: &JobId, verdict: Verdict) -> Vec<SerializedEvent> {
         let events = [
             JobEvent::Enqueued {
                 kind: JobKind::new(Export::KIND),
                 payload: json!(23),
-                route: Some(Route::Keyed(dispatch_key::<Export>(&23).unwrap())),
+                route: Some(Route::Independent),
                 run_at: DateTime::UNIX_EPOCH,
             },
             JobEvent::Claimed {
@@ -402,36 +389,36 @@ mod tests {
 
         (1..)
             .zip(events)
-            .map(|(sequence, event)| event.serialized(id, sequence).unwrap())
+            .map(|(sequence, event)| event.serialized(id.clone(), sequence).unwrap())
             .collect()
     }
 
     #[test]
     fn replay_distinguishes_an_empty_result_from_an_unfinished_export() {
-        let id = JobId::new();
-        let key = dispatch_key::<Export>(&23).unwrap();
-        let events = history(id, Verdict::Success(json!("")));
-        let pending = decode_history::<Export>(&key, id, events[..2].to_vec()).unwrap();
-        let complete = decode_history::<Export>(&key, id, events).unwrap();
+        let id = JobId::for_job::<Export>(&23).unwrap();
+        let key = 23;
+        let events = history(&id, Verdict::Success(json!("")));
+        let pending = decode_history::<Export>(&key, &id, events[..2].to_vec()).unwrap();
+        let complete = decode_history::<Export>(&key, &id, events).unwrap();
 
         assert_eq!(pending.status, DispatchStatus::Pending);
         assert_eq!(complete.status, DispatchStatus::Succeeded(String::new()));
-        assert_eq!((complete.id, complete.job), (id, Export(23)));
+        assert_eq!((complete.id, complete.job), (23, Export(23)));
     }
 
     #[test]
     fn replay_rejects_a_different_key_and_identifies_a_malformed_rejection() {
-        let id = JobId::new();
-        let events = history(id, Verdict::Rejected(json!(false)));
-        let other = dispatch_key::<Export>(&24).unwrap();
-        let key = dispatch_key::<Export>(&23).unwrap();
+        let id = JobId::for_job::<Export>(&23).unwrap();
+        let events = history(&id, Verdict::Rejected(json!(false)));
+        let other = JobId::for_job::<Export>(&24).unwrap();
+        let key = 23;
 
         assert!(matches!(
-            decode_history::<Export>(&other, id, events.clone()),
-            Err(LoadError::ReservationMismatch(found)) if found == id
+            decode_history::<Export>(&24, &other, events.clone()),
+            Err(LoadError::InvalidMetadata(found, 1)) if found == other
         ));
         assert!(matches!(
-            decode_history::<Export>(&key, id, events),
+            decode_history::<Export>(&key, &id, events),
             Err(LoadError::DecodeRejection(found, 3, source)) if found == id && source.is_data()
         ));
     }
