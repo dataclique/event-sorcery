@@ -111,6 +111,19 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_send_only_task_without_a_claim_reports_the_missing_context() {
+        let task = Task::new(Cell::new(1));
+        let Err(error) = JobContext::from_request(&task).await else {
+            panic!("missing claim context must be rejected");
+        };
+
+        assert_eq!(
+            error,
+            MissingDataError::NotFound(std::any::type_name::<JobContext>().to_owned())
+        );
+    }
+
+    #[tokio::test]
     async fn a_send_only_task_without_dependencies_reports_the_missing_input() {
         let task = Task::new(Cell::new(1));
         let Err(input_error) = JobInput::<()>::from_request(&task).await else {
