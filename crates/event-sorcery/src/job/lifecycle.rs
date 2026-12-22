@@ -553,6 +553,7 @@ impl EventSourced for JobState {
         if held != command.claim_id() {
             return Err(JobError::Fenced);
         }
+
         let event = match (route, command) {
             (Some(Entity), Record { verdict, .. }) => VerdictSealed { verdict },
             (
@@ -627,6 +628,7 @@ impl EventSourced for JobState {
 
             let invalid = |error: serde_json::Error| JobError::InvalidVerdict(error.to_string());
             checked_json(&event).map_err(invalid)?;
+
             if matches!(event, VerdictSealed { .. }) {
                 let next = Self::evolve(self, &event)?.ok_or(JobError::UnsupportedSettlement)?;
                 checked_json(&Lifecycle::Live(next)).map_err(invalid)?;

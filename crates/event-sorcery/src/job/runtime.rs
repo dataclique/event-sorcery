@@ -200,10 +200,18 @@ pub enum JobRuntimeError<BackendError> {
     InvalidClaimPolicy,
 }
 
-fn runtime_job_error<BackendError>(error: JobStoreError) -> JobRuntimeError<BackendError> {
-    match error {
-        JobStoreError::InvalidInstant(millis) => JobRuntimeError::InvalidInstant(millis),
-        other => JobRuntimeError::Aggregate(Box::new(other)),
+impl<BackendError> From<JobStoreError> for JobRuntimeError<BackendError> {
+    fn from(error: JobStoreError) -> Self {
+        match error {
+            JobStoreError::InvalidInstant(millis) => Self::InvalidInstant(millis),
+            other => Self::Aggregate(Box::new(other)),
+        }
+    }
+}
+
+impl<BackendError> From<MaterializedViewError<JobState>> for JobRuntimeError<BackendError> {
+    fn from(error: MaterializedViewError<JobState>) -> Self {
+        Self::MaterializedView(Box::new(error))
     }
 }
 
@@ -235,8 +243,9 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
             run_at_ms,
         };
 
-        let event = enqueued_event(&request).map_err(runtime_job_error)?;
-        let projection = pending_seed_payload(&request).map_err(runtime_job_error)?;
+        let event = enqueued_event(&request)?;
+        let projection = pending_seed_payload(&request)?;
+
         self.backend
             .enqueue(event, projection)
             .await
@@ -250,9 +259,8 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         now_ms: i64,
         limit: u32,
     ) -> Result<Vec<String>, JobRuntimeError<Backend::Error>> {
-        (self.scan)(poll_predicate(kind, now_ms), poll_order(), i64::from(limit))
-            .await
-            .map_err(|error| JobRuntimeError::MaterializedView(Box::new(error)))
+        let predicate = poll_predicate(kind, now_ms);
+        Ok((self.scan)(predicate, poll_order(), i64::from(limit)).await?)
     }
 
     /// Claims one existing queue candidate through the canonical claim planner.
@@ -523,10 +531,12 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         let request = enqueue_request(&job, delay)?;
         let event = enqueued_event(&request)?;
         let payload = pending_seed_payload(&request)?;
+
         self.backend
             .enqueue(event, payload)
             .await
             .map_err(JobEnqueueError::Backend)?;
+
         Ok(request.job_id)
     }
 }

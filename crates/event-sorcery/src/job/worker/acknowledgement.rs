@@ -97,6 +97,7 @@ where
             );
             return async move { Err(Box::new(error) as BoxDynError) }.boxed();
         }
+
         let InitialLeaseDeadline(lease_until_ms) = match task.data().get_checked().copied() {
             Ok(deadline) => deadline,
             Err(error) => {
@@ -109,6 +110,7 @@ where
             warn!(job_id = %ctx.job_id, "job lease expired before execution");
             return async { Err(Box::new(LeaseExpiredBeforeExecution) as BoxDynError) }.boxed();
         }
+
         let jobs = self.jobs.clone();
         let backend = self.backend.clone();
         let config = self.config.clone();
@@ -120,6 +122,7 @@ where
                 warn!(job_id = %ctx.job_id, "job lease expired before polling the handler");
                 return Err(Box::new(LeaseExpiredBeforeExecution) as BoxDynError);
             }
+
             let lost = Arc::new(AtomicBool::new(false));
             let cancel = CancellationToken::new();
             // A dropped worker future must not keep its claim alive.
@@ -199,14 +202,16 @@ fn ack_plan<J: Job>(result: &Result<JobOutcome<()>, BoxDynError>) -> AckPlan {
     }
 }
 
-pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
+
     while let Some(cause) = source {
         message.push_str(": ");
         message.push_str(&cause.to_string());
         source = cause.source();
     }
+
     message
 }
 
@@ -528,6 +533,7 @@ fn ack_command(
             error: error_text,
         });
     }
+
     let run_at = schedule_time(clock, config.backoff.delay(ctx.attempt)?)?;
     Ok(JobCommand::RetrySchedule {
         claim_id: ctx.claim_id.clone(),

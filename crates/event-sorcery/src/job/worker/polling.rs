@@ -67,6 +67,7 @@ fn build_task<J: DeserializeOwned>(
 ) -> Option<Task<J>> {
     let ClaimedJob { handle, payload } = claimed;
     let job_id = handle.job_id;
+
     let (stream, payload) = if Route::for_entity(handle.route.as_ref()) {
         match serde_json::from_value::<EntityEnvelope>(payload) {
             Ok(envelope) => (Some(envelope.stream), envelope.job),
@@ -87,20 +88,21 @@ fn build_task<J: DeserializeOwned>(
         }
     };
 
+    let task_id = TaskId::from_string(job_id.to_string());
     let task = TaskBuilder::new(job)
         .data(InitialLeaseDeadline(handle.lease_until_ms))
         .data(JobContext {
             route: handle.route,
             stream,
             verdict: Arc::default(),
-            job_id: job_id.clone(),
+            job_id,
             claim_seq: handle.claim_seq,
             claim_id: handle.claim_id,
             attempt: handle.attempt,
             max_attempts: config.max_attempts,
             delivery: config.delivery,
         })
-        .task_id(TaskId::from_string(job_id.to_string()))
+        .task_id(task_id)
         .build();
 
     Some(task)

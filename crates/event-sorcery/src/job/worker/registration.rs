@@ -9,6 +9,7 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 
 use super::{Clock, EventStoreBackend, Job, JobWorkerConfig};
+use crate::job::delivery::Recipients;
 use crate::{EventBackend, JobContext, JobRuntime, Never};
 
 /// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
@@ -58,10 +59,7 @@ pub fn register<J: Job, Backend: EventBackend + Unpin>(
             .data(input.clone())
             .data(runtime.recipients.clone())
             .build(
-                |job: J,
-                 context,
-                 input: JobInput<J::Input>,
-                 recipients: JobInput<crate::job::delivery::Recipients>| {
+                |job: J, context, input: JobInput<J::Input>, recipients: JobInput<Recipients>| {
                     super::execution::execute(job, context, input.0, recipients.0)
                 },
             )
@@ -126,6 +124,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_only_task_without_dependencies_reports_the_missing_input() {
         let task = Task::new(Cell::new(1));
+
         let Err(input_error) = JobInput::<()>::from_request(&task).await else {
             panic!("missing worker input must be rejected");
         };
@@ -141,7 +140,9 @@ mod tests {
         let input = Arc::new(String::from("exchange"));
         let task = TaskBuilder::new(Cell::new(1)).data(input.clone()).build();
         let extracted = JobInput::<String>::from_request(&task).await.unwrap();
+
         assert!(Arc::ptr_eq(&input, &extracted.0));
+
         let Err(error) = JobInput::<u64>::from_request(&task).await else {
             panic!("a dependency of a different type was accepted");
         };
