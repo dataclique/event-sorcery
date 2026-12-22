@@ -1872,13 +1872,16 @@ mod tests {
             .get_events::<RecordedValues>("stream")
             .await
             .unwrap();
+
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].payload, json!({"Recorded": {"value": "first"}}));
+
         let snapshot = repository
             .get_snapshot::<RecordedValues>("stream")
             .await
             .unwrap()
             .unwrap();
+
         assert_eq!(snapshot.current_sequence, 1);
         assert_eq!(snapshot.current_snapshot, 1);
         assert_eq!(snapshot.aggregate, json!({"values": ["first"]}));
@@ -1890,13 +1893,17 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
+
+        let expected_payload = json!({
+            "stream": {"aggregate_type": "RecordedValues", "aggregate_id": "stream"},
+            "job": {"value": "work"}
+        });
+
         assert_eq!(version, 1);
         assert_eq!(status, "pending");
         assert_eq!(payload["Live"]["Pending"]["kind"], json!("recorded-value"));
-        assert_eq!(
-            payload["Live"]["Pending"]["payload"],
-            json!({"value": "work"})
-        );
+        assert_eq!(payload["Live"]["Pending"]["payload"], expected_payload);
+
         let event_payload: Value = sqlx::query_scalar(
             r"
             SELECT payload FROM events
@@ -1907,6 +1914,14 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
+
+        assert_eq!(event_payload["Enqueued"]["kind"], json!("recorded-value"));
+        assert_eq!(event_payload["Enqueued"]["payload"], expected_payload);
+        assert_eq!(
+            event_payload["Enqueued"]["run_at"],
+            payload["Live"]["Pending"]["run_at"]
+        );
+
         let references: Vec<(String, String, i64, Option<i64>)> = sqlx::query_as(
             "SELECT aggregate_type, aggregate_id, position, predecessor
              FROM committed_events ORDER BY position",
@@ -1914,21 +1929,13 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
+
         assert_eq!(
             references,
             [
                 ("RecordedValues".into(), "stream".into(), 1, None),
                 ("job".into(), job_id.to_string(), 2, Some(1)),
             ]
-        );
-        assert_eq!(event_payload["Enqueued"]["kind"], json!("recorded-value"));
-        assert_eq!(
-            event_payload["Enqueued"]["payload"],
-            json!({"value": "work"})
-        );
-        assert_eq!(
-            event_payload["Enqueued"]["run_at"],
-            payload["Live"]["Pending"]["run_at"]
         );
     }
 
