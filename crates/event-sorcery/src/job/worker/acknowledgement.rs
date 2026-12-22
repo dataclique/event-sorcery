@@ -6,7 +6,6 @@ use cqrs_es::AggregateError;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use std::future::Future;
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
@@ -23,27 +22,38 @@ use crate::job::{
 };
 use crate::{EventBackend, LeaseRenewal, LifecycleError, SendError, Store, WorkerSettlementError};
 
-/// Layer that wraps the worker's execution service to durably record each job's
-/// outcome and hold its lease for the duration of the run.
-pub struct AckLayer<J: Job, Backend: EventBackend> {
-    pub(super) jobs: Arc<Store<JobState, Backend>>,
-    pub(super) backend: Backend,
-    pub(super) config: JobWorkerConfig,
-    pub(super) clock: Clock,
-    pub(super) _job: PhantomData<fn() -> J>,
+/// Holds a job's lease during execution and durably records its outcome.
+/// Before Tower supplies the handler, the middleware has `()` in its place.
+pub struct AckService<Inner, Backend: EventBackend> {
+    inner: Inner,
+    jobs: Arc<Store<JobState, Backend>>,
+    backend: Backend,
+    config: JobWorkerConfig,
+    clock: Clock,
 }
 
-impl<S, J: Job, Backend: EventBackend> Layer<S> for AckLayer<J, Backend> {
-    type Service = AckService<S, J, Backend>;
+impl<Backend: EventBackend> AckService<(), Backend> {
+    pub(super) fn for_worker<J: Job>(worker: &super::EventStoreBackend<J, Backend>) -> Self {
+        Self {
+            inner: (),
+            jobs: worker.runtime.jobs.clone(),
+            backend: worker.runtime.backend.clone(),
+            config: worker.config.clone(),
+            clock: worker.clock.clone(),
+        }
+    }
+}
 
-    fn layer(&self, inner: S) -> Self::Service {
+impl<Inner, Backend: EventBackend> Layer<Inner> for AckService<(), Backend> {
+    type Service = AckService<Inner, Backend>;
+
+    fn layer(&self, inner: Inner) -> Self::Service {
         AckService {
             inner,
             jobs: self.jobs.clone(),
             backend: self.backend.clone(),
             config: self.config.clone(),
             clock: self.clock.clone(),
-            _job: PhantomData,
         }
     }
 }
@@ -55,17 +65,7 @@ pub(super) struct InitialLeaseDeadline(pub(super) i64);
 #[error("job lease expired before execution")]
 struct LeaseExpiredBeforeExecution;
 
-/// See [`AckLayer`].
-pub struct AckService<S, J: Job, Backend: EventBackend> {
-    inner: S,
-    jobs: Arc<Store<JobState, Backend>>,
-    backend: Backend,
-    config: JobWorkerConfig,
-    clock: Clock,
-    _job: PhantomData<fn() -> J>,
-}
-
-impl<S, J, Backend> Service<Task<J>> for AckService<S, J, Backend>
+impl<S, J, Backend> Service<Task<J>> for AckService<S, Backend>
 where
     J: Job,
     Backend: EventBackend,

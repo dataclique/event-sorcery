@@ -12,7 +12,6 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -22,7 +21,7 @@ use tower_layer::Stack;
 use super::WorkerId;
 use crate::Job;
 use crate::{DeliveryPolicy, EventBackend, JobRuntime};
-use acknowledgement::{AckLayer, SETTLEMENT_TIMEOUT};
+use acknowledgement::{AckService, SETTLEMENT_TIMEOUT};
 pub use execution::run_job;
 use polling::{JobPoller, poll_jobs};
 pub use registration::register;
@@ -114,10 +113,10 @@ impl<J: Job, Backend: EventBackend> ApalisBackend for EventStoreBackend<J, Backe
 impl<J: Job, Backend: EventBackend> BackendConfig for EventStoreBackend<J, Backend> {
     type Args = J;
     type Id = String;
-    // Tasks are already decoded; the event store and AckLayer own durability.
+    // Tasks are already decoded; the event store and AckService own durability.
     type Kind = Ephemeral;
     type Config = JobWorkerConfig;
-    type Layer = Stack<AckLayer<J, Backend>, ConcurrencyLimitLayer>;
+    type Layer = Stack<AckService<(), Backend>, ConcurrencyLimitLayer>;
 
     fn config(&self) -> &Self::Config {
         &self.config
@@ -125,13 +124,7 @@ impl<J: Job, Backend: EventBackend> BackendConfig for EventStoreBackend<J, Backe
 
     fn middleware(&mut self, _worker: &mut WorkerContext) -> Self::Layer {
         Stack::new(
-            AckLayer {
-                jobs: self.runtime.jobs.clone(),
-                backend: self.runtime.backend.clone(),
-                config: self.config.clone(),
-                clock: self.clock.clone(),
-                _job: PhantomData,
-            },
+            AckService::for_worker(self),
             ConcurrencyLimitLayer::new(self.config.max_concurrency),
         )
     }
