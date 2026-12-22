@@ -1094,26 +1094,29 @@ async fn second_sequential_claim_is_not_runnable() {
 }
 
 #[tokio::test]
-async fn claimed_job_is_not_runnable_before_its_lease_expires() {
+async fn polling_includes_claims_only_after_the_lease_deadline() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
-    let job_id = enqueue(&runtime, 1000).await;
-    runtime
-        .claim_job(job_id, WorkerName::new("w1"), 1000, 30_000, 50)
+    let runtime = JobRuntime::build(SqliteBackend { pool }).await.unwrap();
+    let job_id = enqueue(&runtime, 1_000).await;
+    let kind = JobKind::new(TestJob::KIND);
+    let claim = runtime
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 1_000, 30_000, 50)
         .await
         .unwrap();
 
-    let found = runtime
-        .poll_jobs(&JobKind::new(TestJob::KIND), 1000 + 5_000, 16)
-        .await
-        .unwrap();
-    assert_eq!(found, Vec::<String>::new());
+    assert!(matches!(claim, JobClaimResult::Claimed(_)));
+    for now in [6_000, 31_000] {
+        assert!(runtime.poll_jobs(&kind, now, 16).await.unwrap().is_empty());
+    }
+
+    assert_eq!(
+        runtime.poll_jobs(&kind, 31_001, 16).await.unwrap(),
+        [job_id.to_string()]
+    );
 }
 
 #[tokio::test]
-async fn expired_lease_is_reclaimable_without_counting_an_attempt() {
+async fn reusing_a_worker_name_mints_a_fresh_identity_without_counting_an_attempt() {
     let pool = create_test_pool().await.unwrap();
     let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
         .await
@@ -1126,7 +1129,7 @@ async fn expired_lease_is_reclaimable_without_counting_an_attempt() {
 
     let later = 1000 + 31_000;
     let outcome = runtime
-        .claim_job(job_id, WorkerName::new("w2"), later, 30_000, 50)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), later, 30_000, 50)
         .await
         .unwrap();
 
@@ -1134,6 +1137,23 @@ async fn expired_lease_is_reclaimable_without_counting_an_attempt() {
         outcome,
         JobClaimResult::Claimed(ref job) if job.handle.attempt() == 0 && !job.handle.is_first_execution()
     ));
+
+    let workers: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.Claimed.worker') FROM events \
+         WHERE aggregate_type = 'job' AND aggregate_id = ?1 AND event_type = 'JobClaimed' \
+         ORDER BY sequence",
+    )
+    .bind(job_id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    let [first, replacement] = workers.as_slice() else {
+        panic!("expected two persisted worker identities: {workers:?}");
+    };
+
+    assert!(first.starts_with("w1:") && replacement.starts_with("w1:"));
+    assert_ne!(first, replacement);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -1606,18 +1626,16 @@ async fn claim_budget_dead_letters_a_crash_loop() {
 
     // max_claims = 2: claim twice (advancing past each lease), the third
     // claim exhausts the budget and dead-letters as abandoned.
-    let mut now = 1000;
-    for _ in 0..2 {
+    for now in [1_000, 32_000] {
         let outcome = runtime
             .claim_job(job_id.clone(), WorkerName::new("w1"), now, 30_000, 2)
             .await
             .unwrap();
         assert!(matches!(outcome, JobClaimResult::Claimed(_)));
-        now += 31_000;
     }
 
     let outcome = runtime
-        .claim_job(job_id.clone(), WorkerName::new("w1"), now, 30_000, 2)
+        .claim_job(job_id.clone(), WorkerName::new("w1"), 63_000, 30_000, 2)
         .await
         .unwrap();
     assert!(matches!(outcome, JobClaimResult::Abandoned));

@@ -153,19 +153,17 @@ pub mod conformance {
             Future: Send + 'static,
         >,
     ) -> Result<JobOutcome<()>, BoxDynError> {
-        let mut worker = EventStoreBackend::<J, _>::configured(
+        EventStoreBackend::<J, _>::configured(
             runtime.clone(),
             WorkerName::new(J::KIND),
             config,
             clock,
             Route::for_standalone,
-        );
-
-        worker
-            .middleware(&mut WorkerContext::new(J::KIND))
-            .layer(handler)
-            .oneshot(task)
-            .await
+        )
+        .middleware(&mut WorkerContext::new(J::KIND))
+        .layer(handler)
+        .oneshot(task)
+        .await
     }
 }
 
@@ -260,17 +258,17 @@ impl Backoff {
             return Ok(());
         }
 
-        let mut delays = self.delays();
-        for _ in 0..Self::MAX_RETRY_INDEX {
-            let current = delays.next().ok_or(JobScheduleError::Exhausted)?;
-            if current >= self.cap {
-                break;
+        for (index, current) in (0..=Self::MAX_RETRY_INDEX).zip(self.delays()) {
+            if current >= self.cap || index == Self::MAX_RETRY_INDEX {
+                return Ok(());
             }
+
             // backon saturates overflow before applying the configured cap.
-            // Check only the multiplications it can actually perform.
+            // Check only the multiplications needed to reach the next retry.
             Duration::try_from_secs_f32(current.as_secs_f32() * self.factor)?;
         }
-        Ok(())
+
+        Err(JobScheduleError::Exhausted)
     }
 
     fn delay(&self, attempt: u32) -> Result<Duration, JobScheduleError> {
