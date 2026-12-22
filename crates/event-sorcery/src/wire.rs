@@ -70,7 +70,7 @@ pub struct StoreBuilder<
 > {
     backend: Backend,
     queries: Vec<Box<dyn Query<Lifecycle<Entity>>>>,
-    pub(crate) bind_jobs: Option<BindJobs<Entity, Backend>>,
+    bind_jobs: Option<BindJobs<Entity, Backend>>,
     _materialized: std::marker::PhantomData<Materialized>,
 }
 
@@ -83,6 +83,29 @@ impl<Entity: EventSourced, Backend: PersistenceBackend> StoreBuilder<Entity, Bac
             bind_jobs: None,
             _materialized: std::marker::PhantomData,
         }
+    }
+
+    pub(crate) fn on_build(self, bind_jobs: BindJobs<Entity, Backend>) -> Self {
+        Self {
+            bind_jobs: Some(bind_jobs),
+            ..self
+        }
+    }
+
+    async fn finish(self) -> Arc<Store<Entity, Backend>> {
+        let event_store = PersistedEventStore::new_snapshot_store(
+            self.backend.persistence_repo(Entity::COMPACTION_POLICY),
+            Entity::SNAPSHOT_SIZE,
+        );
+
+        let cqrs = es_cqrs(event_store, self.queries);
+        let store = Arc::new(Store::new(cqrs, &self.backend));
+
+        if let Some(bind) = self.bind_jobs {
+            bind(store.clone()).await;
+        }
+
+        store
     }
 
     /// Registers a reactor with this CQRS framework.
@@ -152,24 +175,7 @@ where
             projection: projection.clone(),
         }));
 
-        let Self {
-            backend,
-            queries,
-            bind_jobs,
-            ..
-        } = self;
-        let event_store = PersistedEventStore::new_snapshot_store(
-            backend.persistence_repo(Entity::COMPACTION_POLICY),
-            Entity::SNAPSHOT_SIZE,
-        );
-        let cqrs = es_cqrs(event_store, queries);
-        let store = Arc::new(Store::new(cqrs, &backend));
-
-        if let Some(bind) = bind_jobs {
-            bind(store.clone()).await;
-        }
-
-        Ok((store, projection))
+        Ok((self.finish().await, projection))
     }
 }
 
@@ -180,24 +186,7 @@ impl<Entity: EventSourced<Materialized = Nil>, Backend: UnmaterializedStoreBacke
     pub async fn build(self) -> Result<Arc<Store<Entity, Backend>>, ReconcileError> {
         self.backend.reconcile_unmaterialized::<Entity>().await?;
 
-        let Self {
-            backend,
-            queries,
-            bind_jobs,
-            ..
-        } = self;
-        let event_store = PersistedEventStore::new_snapshot_store(
-            backend.persistence_repo(Entity::COMPACTION_POLICY),
-            Entity::SNAPSHOT_SIZE,
-        );
-        let cqrs = es_cqrs(event_store, queries);
-        let store = Arc::new(Store::new(cqrs, &backend));
-
-        if let Some(bind) = bind_jobs {
-            bind(store.clone()).await;
-        }
-
-        Ok(store)
+        Ok(self.finish().await)
     }
 }
 
