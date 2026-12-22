@@ -400,7 +400,7 @@ pub enum DeadReason {
 
 /// Persisted worker authorization, absent for historical and lightweight jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Route {
+pub(crate) enum Route {
     Independent,
     Entity,
     Delivery(Verdict),
@@ -418,7 +418,7 @@ impl Route {
 
 /// A final operation result, independent of origin delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Verdict {
+pub(crate) enum Verdict {
     Success(serde_json::Value),
     Rejected(serde_json::Value),
     Exhausted { reason: DeadReason, detail: String },
@@ -511,6 +511,12 @@ pub enum JobStoreError {
     /// A millisecond instant cannot be represented by the durable job event.
     #[error("job instant is out of range: {0}")]
     InvalidInstant(i64),
+}
+
+impl From<chrono::OutOfRangeError> for JobStoreError {
+    fn from(_: chrono::OutOfRangeError) -> Self {
+        Self::DelayOverflow
+    }
 }
 
 /// Serialized renewal and its derived queue payload for one atomic write.
@@ -1023,10 +1029,9 @@ pub(crate) fn enqueue_request<J: Job>(
 fn resolve_run_at_ms(delay: Option<Duration>) -> Result<i64, JobStoreError> {
     let run_at = match delay {
         None => Utc::now(),
-        Some(delay) => {
-            Utc::now()
-                + chrono::Duration::from_std(delay).map_err(|_| JobStoreError::DelayOverflow)?
-        }
+        Some(delay) => Utc::now()
+            .checked_add_signed(chrono::Duration::from_std(delay)?)
+            .ok_or(JobStoreError::DelayOverflow)?,
     };
 
     Ok(run_at.timestamp_millis())
@@ -1034,7 +1039,6 @@ fn resolve_run_at_ms(delay: Option<Duration>) -> Result<i64, JobStoreError> {
 
 #[cfg(test)]
 mod tests {
-
     use proptest::prelude::*;
     use serde::{Deserialize, Serialize};
 

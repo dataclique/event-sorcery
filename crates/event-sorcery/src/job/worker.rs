@@ -222,8 +222,7 @@ impl Backoff {
             }
             // backon saturates overflow before applying the configured cap.
             // Check only the multiplications it can actually perform.
-            Duration::try_from_secs_f32(current.as_secs_f32() * self.factor)
-                .map_err(JobScheduleError::BackoffScale)?;
+            Duration::try_from_secs_f32(current.as_secs_f32() * self.factor)?;
         }
         Ok(())
     }
@@ -258,7 +257,7 @@ pub enum JobScheduleError {
     },
     /// Scaling a delay would exceed the supported duration range.
     #[error("exponential backoff scaling is outside the duration range")]
-    BackoffScale(#[source] std::time::TryFromFloatSecsError),
+    BackoffScale(#[from] std::time::TryFromFloatSecsError),
     /// A delay cannot be represented by the persisted timestamp arithmetic.
     #[error("job delay is outside the timestamp duration range")]
     DelayOutOfRange(#[from] chrono::OutOfRangeError),

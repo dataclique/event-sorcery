@@ -880,6 +880,31 @@ async fn job_queue_rebuilds_from_the_job_event_stream() {
 }
 
 #[tokio::test]
+async fn an_unrepresentable_enqueue_delay_cannot_create_a_job() {
+    let pool = create_test_pool().await.unwrap();
+    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+        .await
+        .unwrap();
+
+    // The first interval fits TimeDelta but exceeds the calendar when added to today.
+    let beyond_calendar = Duration::from_secs(10_000_000_000_000);
+    for delay in [beyond_calendar, Duration::MAX] {
+        let result = runtime.enqueue_with_delay(TestJob { n: 1 }, delay).await;
+        assert!(matches!(
+            result,
+            Err(JobEnqueueError::Build(JobStoreError::DelayOverflow))
+        ));
+    }
+
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE aggregate_type = 'job'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(jobs, 0);
+}
+
+#[tokio::test]
 async fn standalone_enqueue_with_delay_is_not_runnable_until_run_at() {
     let pool = create_test_pool().await.unwrap();
     let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
