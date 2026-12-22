@@ -177,19 +177,6 @@ mod tests {
         DispatchOutcome::simulated_confirmed(job_id, "filled".to_string(), 1)
     }
 
-    struct Offline;
-
-    #[async_trait::async_trait]
-    impl OriginPort<PlaceOrder> for Offline {
-        async fn deliver(
-            &self,
-            _: &u64,
-            _: DispatchOutcome<PlaceOrder>,
-        ) -> Result<(), OriginDeliveryError> {
-            Err(OriginDeliveryError::Transport("origin offline".into()))
-        }
-    }
-
     async fn wait_for_version(pool: &sqlx::SqlitePool, expected: i64) -> std::io::Result<()> {
         loop {
             let version: i64 = sqlx::query_scalar("SELECT version FROM job_queue_projection")
@@ -302,12 +289,21 @@ mod tests {
                 ..JobWorkerConfig::default()
             };
 
+            sqlx::query(
+                "CREATE TRIGGER offline BEFORE INSERT ON events \
+                 WHEN NEW.aggregate_type = 'Desk' \
+                 BEGIN SELECT RAISE(ABORT, 'offline'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
             let runtime = JobRuntime::build(backend.clone()).await.unwrap();
             let worker = build_supervised_worker!(
                 runtime,
                 config.clone(),
                 Clock::from_fn(move || now.into()),
-                { PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), Arc::new(Offline)) }
+                { PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), origin.clone()) }
             );
 
             timeout(
@@ -317,6 +313,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+
+            sqlx::query("DROP TRIGGER offline")
+                .execute(&pool)
+                .await
+                .unwrap();
 
             let runtime = JobRuntime::build(backend).await.unwrap();
             let later = now + config.delivery.retry_delay;
@@ -369,6 +370,16 @@ mod tests {
         let DispatchedJob::InFlight { job_id } = desk.order else {
             panic!("expected the job in flight, got {:?}", desk.order);
         };
+
+        let target: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.Enqueued.payload.stream.aggregate_id') \
+             FROM events WHERE aggregate_type = 'job' AND sequence = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(target.as_deref(), Some("7"));
 
         // The guard refuses an overlapping dispatch through the full stack.
         let refused = desk_store
