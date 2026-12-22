@@ -1,0 +1,629 @@
+//! Event-sourced job transitions, from enqueue through final settlement.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use cqrs_es::DomainEvent;
+use cqrs_es::persist::SerializedEvent;
+use serde::{Deserialize, Serialize};
+
+use event_sorcery_core::JOB_AGGREGATE_TYPE;
+
+use super::{
+    ClaimId, DeadReason, JobId, JobKind, Route, Verdict, WorkerId, checked_json, contains_nul,
+};
+use crate::{CompactionPolicy, EventSourced, Lifecycle, Nil, Table};
+
+const JOB_EVENT_VERSION: &str = "1.0";
+
+/// A transition in a durable job's lifecycle, appended to the job's event stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum JobEvent {
+    /// Entity verdict ready for delivery.
+    VerdictSealed { verdict: Verdict },
+    /// Terminal keyed result.
+    Completed { verdict: Verdict },
+    /// Job created and runnable at `run_at`.
+    Enqueued {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        route: Option<Route>,
+        kind: JobKind,
+        payload: serde_json::Value,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        run_at: DateTime<Utc>,
+    },
+    /// A worker took the job under claim `claim_id`, leased until `lease_until`.
+    Claimed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exhaustion: Option<DeadReason>,
+        worker: WorkerId,
+        claim_id: ClaimId,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        lease_until: DateTime<Utc>,
+    },
+    /// The current claim extended its deadline.
+    LeaseRenewed {
+        claim_id: ClaimId,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        lease_until: DateTime<Utc>,
+    },
+    /// The job ran to success (terminal).
+    Succeeded,
+    /// An attempt failed with `error`; the job runs again as `attempt` at `run_at`.
+    RetryScheduled {
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        run_at: DateTime<Utc>,
+        attempt: u32,
+        error: String,
+    },
+    /// A successful defer: the job runs again at `run_at` without counting an
+    /// attempt or recording a failure (ADR-0007). The claim budget resets.
+    Rescheduled {
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        run_at: DateTime<Utc>,
+    },
+    /// An attempt failed terminally (terminal).
+    Dead { reason: DeadReason, error: String },
+}
+
+impl JobEvent {
+    pub(super) fn type_name(&self) -> &'static str {
+        use JobEvent::{
+            Claimed, Completed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled,
+            Succeeded, VerdictSealed,
+        };
+
+        match self {
+            VerdictSealed { .. } => "JobVerdictSealed",
+            Completed { .. } => "JobCompleted",
+            Enqueued { .. } => "JobEnqueued",
+            Claimed { .. } => "JobClaimed",
+            LeaseRenewed { .. } => "JobLeaseRenewed",
+            Succeeded => "JobSucceeded",
+            RetryScheduled { .. } => "JobRetryScheduled",
+            Rescheduled { .. } => "JobRescheduled",
+            Dead { .. } => "JobDead",
+        }
+    }
+
+    /// Serializes this event for the given job stream at `sequence`.
+    pub(crate) fn serialized(
+        &self,
+        job_id: JobId,
+        sequence: usize,
+    ) -> Result<SerializedEvent, serde_json::Error> {
+        Ok(SerializedEvent {
+            aggregate_id: job_id.to_string(),
+            sequence,
+            aggregate_type: JOB_AGGREGATE_TYPE.to_string(),
+            event_type: self.type_name().to_string(),
+            event_version: self.event_version(),
+            payload: serde_json::to_value(self)?,
+            metadata: serde_json::Value::Object(serde_json::Map::new()),
+        })
+    }
+}
+
+impl DomainEvent for JobEvent {
+    fn event_type(&self) -> String {
+        self.type_name().to_string()
+    }
+
+    fn event_version(&self) -> String {
+        use JobEvent::{
+            Claimed, Completed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled,
+            Succeeded, VerdictSealed,
+        };
+
+        match self {
+            Enqueued { route: Some(_), .. }
+            | Claimed {
+                exhaustion: Some(_),
+                ..
+            }
+            | VerdictSealed { .. }
+            | Completed { .. } => "2.0",
+            Enqueued { .. }
+            | Claimed { .. }
+            | LeaseRenewed { .. }
+            | Succeeded
+            | RetryScheduled { .. }
+            | Rescheduled { .. }
+            | Dead { .. } => JOB_EVENT_VERSION,
+        }
+        .to_owned()
+    }
+}
+
+/// The folded state of a durable job -- the [`EventSourced`] entity.
+///
+/// A claim deadline comes from the durable job stream. `claims` counts claim
+/// attempts, independently of the number of completed failures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum JobState {
+    /// Runnable at `run_at`; `attempt` counts attempts that have already failed.
+    Pending {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        route: Option<Route>,
+        kind: JobKind,
+        payload: serde_json::Value,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        run_at: DateTime<Utc>,
+        attempt: u32,
+        claims: u32,
+    },
+    /// Held under claim `claim_id` by `worker`.
+    Claimed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        route: Option<Route>,
+        kind: JobKind,
+        payload: serde_json::Value,
+        worker: WorkerId,
+        claim_id: ClaimId,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        lease_until: DateTime<Utc>,
+        #[serde(with = "chrono::serde::ts_milliseconds")]
+        run_at: DateTime<Utc>,
+        attempt: u32,
+        claims: u32,
+    },
+    /// Completed successfully (terminal). Keeps the job's kind so
+    /// terminal queue rows stay attributable -- a board reading the
+    /// projection can say WHICH work finished, not just that something
+    /// did.
+    Done { kind: JobKind },
+    /// Dead-lettered (terminal). Keeps the job's kind so dead rows can
+    /// be explained instead of counted: thousands of unlabeled dead
+    /// jobs are noise, the same thousands labeled by kind are a
+    /// diagnosis.
+    Dead { kind: JobKind, reason: DeadReason },
+}
+
+/// A command against a claimed job: the ack of the claim `claim_id` ran. The
+/// claim itself is not a command -- it is [`crate::EventBackend::claim`].
+#[derive(Debug, Clone)]
+pub(crate) enum JobCommand {
+    /// Persist the handler result before any delivery.
+    Record { claim_id: ClaimId, verdict: Verdict },
+    /// The job ran to success.
+    Succeed { claim_id: ClaimId },
+    /// The attempt failed; reschedule as `attempt` at `run_at`.
+    RetrySchedule {
+        claim_id: ClaimId,
+        run_at: DateTime<Utc>,
+        attempt: u32,
+        error: String,
+    },
+    /// The attempt deferred (success): re-run at `run_at` without counting an
+    /// attempt or recording a failure.
+    Reschedule {
+        claim_id: ClaimId,
+        run_at: DateTime<Utc>,
+    },
+    /// The attempt failed terminally; dead-letter it.
+    Kill {
+        claim_id: ClaimId,
+        reason: DeadReason,
+        error: String,
+    },
+}
+
+impl JobCommand {
+    fn claim_id(&self) -> &ClaimId {
+        use JobCommand::{Kill, Record, Reschedule, RetrySchedule, Succeed};
+
+        match self {
+            Record { claim_id, .. }
+            | Succeed { claim_id }
+            | RetrySchedule { claim_id, .. }
+            | Reschedule { claim_id, .. }
+            | Kill { claim_id, .. } => claim_id,
+        }
+    }
+}
+
+/// Domain error from a [`JobCommand`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub(crate) enum JobError {
+    /// The ack's claim does not own the job -- a re-claimer took it. The ack is
+    /// rejected before any event is written.
+    #[error("job ack fenced: the claim no longer owns the job")]
+    Fenced,
+    /// The claim is current but cannot settle this stage with the given command.
+    #[error("unsupported settlement for the current job stage")]
+    UnsupportedSettlement,
+    /// The verdict cannot be read back from the durable event or queue row.
+    #[error("invalid persisted verdict: {0}")]
+    InvalidVerdict(String),
+    /// No further execution claims fit the persisted counter.
+    #[error("job claim counter overflow")]
+    ClaimOverflow,
+}
+
+impl JobState {
+    fn accepts_dead_letter(&self, reason: &DeadReason) -> bool {
+        use DeadReason::{Abandoned, RetriesExhausted};
+        use JobState::{Claimed, Pending};
+        use Route::{Delivery, Keyed};
+        use Verdict::{Exhausted, Rejected};
+
+        match (self, reason) {
+            (Pending { route: None, .. } | Claimed { route: None, .. }, _)
+            | (
+                Claimed {
+                    route: Some(Keyed { .. }),
+                    ..
+                },
+                RetriesExhausted,
+            )
+            | (
+                Claimed {
+                    route: Some(Delivery(Rejected(_))),
+                    ..
+                },
+                DeadReason::Rejected,
+            ) => true,
+            (
+                Pending {
+                    route: Some(Keyed { .. }),
+                    claims,
+                    ..
+                }
+                | Claimed {
+                    route: Some(Keyed { .. }),
+                    claims,
+                    ..
+                },
+                Abandoned,
+            ) => *claims > 0,
+            (
+                Claimed {
+                    route: Some(Delivery(Exhausted { reason: sealed, .. })),
+                    ..
+                },
+                _,
+            ) => sealed == reason,
+            _ => false,
+        }
+    }
+}
+
+#[async_trait]
+impl EventSourced for JobState {
+    type Id = JobId;
+    type Error = JobError;
+    type Command = JobCommand;
+    type Event = JobEvent;
+    type Materialized = Table;
+    type Jobs = Nil;
+
+    const MATERIALIZED_VIEW: Table = Table("job_queue_projection");
+    // Rebuild legacy checkpoints before routing claims by their persisted delivery stage.
+    const SCHEMA_VERSION: u64 = 4;
+    const AGGREGATE_TYPE: &'static str = JOB_AGGREGATE_TYPE;
+    const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
+    const SNAPSHOT_SIZE: usize = 10;
+
+    fn originate(event: &JobEvent) -> Option<Self> {
+        match event {
+            JobEvent::Enqueued {
+                route,
+                kind,
+                payload,
+                run_at,
+            } if !matches!(route, Some(Route::Delivery(_))) => Some(Self::Pending {
+                route: route.clone(),
+                kind: kind.clone(),
+                payload: payload.clone(),
+                run_at: *run_at,
+                attempt: 0,
+                claims: 0,
+            }),
+            _ => None,
+        }
+    }
+
+    fn evolve(entity: &Self, event: &JobEvent) -> Result<Option<Self>, JobError> {
+        use JobEvent::{
+            Completed, LeaseRenewed, Rescheduled, RetryScheduled, Succeeded, VerdictSealed,
+        };
+        use JobState::{Claimed, Dead, Done, Pending};
+        use Route::{Delivery, Entity, Keyed};
+        use Verdict::{Exhausted, Rejected, Success};
+
+        let next = match (entity, event) {
+            // Claim or lease-expiry re-claim: adopt the new claim, count it, keep
+            // the attempt: a crash is not a failed attempt.
+            (
+                Pending {
+                    route,
+                    kind,
+                    payload,
+                    run_at,
+                    attempt,
+                    claims,
+                }
+                | Claimed {
+                    route,
+                    kind,
+                    payload,
+                    run_at,
+                    attempt,
+                    claims,
+                    ..
+                },
+                JobEvent::Claimed {
+                    exhaustion,
+                    worker,
+                    claim_id,
+                    lease_until,
+                },
+            ) => Claimed {
+                route: match (route, exhaustion) {
+                    (Some(Entity), Some(DeadReason::Abandoned)) if *claims > 0 => {
+                        Some(Delivery(Exhausted {
+                            reason: DeadReason::Abandoned,
+                            detail: "claim budget exhausted".to_owned(),
+                        }))
+                    }
+                    (_, None) => route.clone(),
+                    (_, Some(_)) => return Ok(None),
+                },
+                kind: kind.clone(),
+                payload: payload.clone(),
+                worker: worker.clone(),
+                claim_id: claim_id.clone(),
+                lease_until: *lease_until,
+                run_at: *run_at,
+                attempt: *attempt,
+                claims: if exhaustion.is_some() || matches!(route, Some(Delivery(_))) {
+                    *claims
+                } else {
+                    claims.checked_add(1).ok_or(JobError::ClaimOverflow)?
+                },
+            },
+            (
+                Claimed {
+                    route,
+                    kind,
+                    payload,
+                    worker,
+                    claim_id: owner,
+                    lease_until: current_deadline,
+                    run_at,
+                    attempt,
+                    claims,
+                },
+                LeaseRenewed {
+                    claim_id,
+                    lease_until,
+                },
+            ) if owner == claim_id && current_deadline < lease_until => Claimed {
+                route: route.clone(),
+                kind: kind.clone(),
+                payload: payload.clone(),
+                worker: worker.clone(),
+                claim_id: owner.clone(),
+                lease_until: *lease_until,
+                run_at: *run_at,
+                attempt: *attempt,
+                claims: *claims,
+            },
+            (
+                Claimed {
+                    kind,
+                    payload,
+                    route: Some(Entity),
+                    run_at,
+                    attempt,
+                    ..
+                },
+                VerdictSealed { verdict },
+            ) => Pending {
+                route: Some(Delivery(verdict.clone())),
+                kind: kind.clone(),
+                payload: payload.clone(),
+                run_at: *run_at,
+                attempt: *attempt,
+                claims: 0,
+            },
+            (
+                Claimed {
+                    kind,
+                    route: Some(Keyed { .. }),
+                    ..
+                },
+                Completed {
+                    verdict: Success(_),
+                },
+            )
+            | (
+                Claimed {
+                    kind,
+                    route: None | Some(Delivery(Success(_))),
+                    ..
+                },
+                Succeeded,
+            ) => Done { kind: kind.clone() },
+            (
+                Claimed {
+                    kind,
+                    route: Some(Keyed { .. }),
+                    ..
+                },
+                Completed {
+                    verdict: Rejected(_),
+                },
+            ) => Dead {
+                kind: kind.clone(),
+                reason: DeadReason::Rejected,
+            },
+            (
+                Claimed {
+                    kind,
+                    payload,
+                    route,
+                    claims,
+                    attempt: previous,
+                    ..
+                },
+                RetryScheduled {
+                    run_at, attempt, ..
+                },
+            ) if match route {
+                None => true,
+                Some(Entity | Keyed { .. }) => previous.checked_add(1) == Some(*attempt),
+                Some(Delivery(_)) => false,
+            } =>
+            {
+                Pending {
+                    route: route.clone(),
+                    kind: kind.clone(),
+                    payload: payload.clone(),
+                    run_at: *run_at,
+                    attempt: *attempt,
+                    claims: *claims,
+                }
+            }
+            // A defer is a productive checkpoint, not a failure: keep the attempt,
+            // re-arm run_at, and reset the claim budget so a poller may defer
+            // indefinitely (the budget only catches claims with no outcome).
+            (
+                Claimed {
+                    kind,
+                    payload,
+                    route,
+                    attempt,
+                    ..
+                },
+                Rescheduled { run_at },
+            ) => Pending {
+                route: route.clone(),
+                kind: kind.clone(),
+                payload: payload.clone(),
+                run_at: *run_at,
+                attempt: *attempt,
+                claims: 0,
+            },
+            (Pending { kind, .. } | Claimed { kind, .. }, JobEvent::Dead { reason, .. })
+                if entity.accepts_dead_letter(reason) =>
+            {
+                Dead {
+                    kind: kind.clone(),
+                    reason: reason.clone(),
+                }
+            }
+            // Any other event for this state is a corrupt stream; surface it
+            // loudly rather than silently no-op.
+            _ => return Ok(None),
+        };
+
+        Ok(Some(next))
+    }
+
+    async fn initialize(_command: JobCommand) -> Result<crate::Effect<Self>, JobError> {
+        // Jobs are born from the enqueue flush (a raw `Enqueued` append), never a
+        // command. An ack of a vanished job is a harmless no-op.
+        crate::dispatch::uneventful()
+    }
+
+    async fn transition(&self, command: JobCommand) -> Result<crate::Effect<Self>, JobError> {
+        use DeadReason::RetriesExhausted;
+        use JobCommand::{Kill, Record, Reschedule, RetrySchedule, Succeed};
+        use JobEvent::{Completed, Dead, Rescheduled, RetryScheduled, Succeeded, VerdictSealed};
+        use Route::{Delivery, Entity, Keyed};
+        use Verdict::{Exhausted, Rejected, Success};
+
+        let Self::Claimed {
+            claim_id: held,
+            route,
+            ..
+        } = self
+        else {
+            return Err(JobError::Fenced);
+        };
+        if held != command.claim_id() {
+            return Err(JobError::Fenced);
+        }
+        let event = match (route, command) {
+            (Some(Entity), Record { verdict, .. }) => VerdictSealed { verdict },
+            (
+                Some(Keyed { .. }),
+                Record {
+                    verdict: verdict @ (Success(_) | Rejected(_)),
+                    ..
+                },
+            ) => Completed { verdict },
+            (_, Reschedule { run_at, .. }) => Rescheduled { run_at },
+            (Some(Delivery(Rejected(_))), Succeed { .. }) => Dead {
+                reason: DeadReason::Rejected,
+                error: "operation rejected".to_owned(),
+            },
+            (Some(Delivery(Exhausted { reason, detail })), Succeed { .. }) => Dead {
+                reason: reason.clone(),
+                error: detail.clone(),
+            },
+            (None | Some(Delivery(Success(_))), Succeed { .. }) => Succeeded,
+            (
+                Some(Entity),
+                Kill {
+                    reason: RetriesExhausted,
+                    error,
+                    ..
+                },
+            ) => VerdictSealed {
+                verdict: Exhausted {
+                    reason: RetriesExhausted,
+                    detail: error,
+                },
+            },
+            (
+                None | Some(Keyed { .. }),
+                Kill {
+                    reason: RetriesExhausted,
+                    error,
+                    ..
+                },
+            ) => Dead {
+                reason: RetriesExhausted,
+                error,
+            },
+            (None, Kill { reason, error, .. }) => Dead { reason, error },
+            (
+                None | Some(Entity | Keyed { .. }),
+                RetrySchedule {
+                    run_at,
+                    attempt,
+                    error,
+                    ..
+                },
+            ) => RetryScheduled {
+                run_at,
+                attempt,
+                error,
+            },
+            _ => return Err(JobError::UnsupportedSettlement),
+        };
+
+        if let Completed { verdict } | VerdictSealed { verdict } = &event {
+            let has_nul = match verdict {
+                Success(value) | Rejected(value) => contains_nul(value),
+                Exhausted { detail, .. } => detail.contains('\0'),
+            };
+
+            if has_nul {
+                return Err(JobError::InvalidVerdict(
+                    "PostgreSQL JSONB cannot store U+0000".to_owned(),
+                ));
+            }
+
+            let invalid = |error: serde_json::Error| JobError::InvalidVerdict(error.to_string());
+            checked_json(&event).map_err(invalid)?;
+            if matches!(event, VerdictSealed { .. }) {
+                let next = Self::evolve(self, &event)?.ok_or(JobError::UnsupportedSettlement)?;
+                checked_json(&Lifecycle::Live(next)).map_err(invalid)?;
+            }
+        }
+
+        Ok(crate::Effect::Events(vec![event]))
+    }
+}

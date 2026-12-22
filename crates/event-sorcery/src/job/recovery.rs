@@ -12,11 +12,11 @@ use cqrs_es::{AggregateError, DomainEvent};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::job::worker::WorkerJob;
 use crate::job::{
     DispatchKey, ErasedJob, JobEvent, JobKind, JobState, PendingPush, Route, Verdict,
     survives_storage,
 };
-use crate::job_backend::WorkerJob;
 use crate::{
     CompactionPolicy, Effect, EventSourced, JobDispatch, Lifecycle, Never, Nil, ReconcileError,
     Store, StoreBuilder,

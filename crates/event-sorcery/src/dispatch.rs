@@ -24,11 +24,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
 
+use crate::job::store::EventBackend;
+use crate::job::worker::WorkerJob;
 use crate::job::{
     DeadReason, JobContext, JobFailure, JobId, JobOutcome, Label, PendingPush, Route,
 };
-use crate::job_backend::WorkerJob;
-use crate::job_store::EventBackend;
 use crate::{EventSourced, Store};
 
 /// A durable job an entity kicks off for a worker (ADR-0008/0009).

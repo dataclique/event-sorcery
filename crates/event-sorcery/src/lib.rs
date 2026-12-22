@@ -94,9 +94,6 @@ mod deterministic_projection;
 mod dispatch;
 mod engine;
 mod job;
-mod job_backend;
-mod job_store;
-mod keyed;
 mod lifecycle;
 mod persistence;
 mod projection;
@@ -151,18 +148,20 @@ pub use engine::{
     OpaqueStoredEvent, PreparedCommit, PreparedJob, PreparedSnapshot, SnapshotUpdate,
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
+pub use job::recovery::{
+    Dispatch, DispatchError, JobHandler, JobStatus, KeyedJob, LoadError, RecoveredJob, Registered,
+};
+pub use job::runtime::{
+    ClaimedJob, JobClaimHandle, JobClaimResult, JobEnqueueError, JobLeaseResult, JobRuntime,
+    JobRuntimeError, JobSettlementResult, WorkerSettlementError,
+};
+pub use job::store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseRenewal};
+pub use job::worker::{
+    Backoff, Clock, EventStoreBackend, JobScheduleError, JobWorkerConfig, run_job,
+};
 pub use job::{
     DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
     JobStoreError, Label, PreparedJobRenewal, PreparedPendingJobs, StandaloneJob, plan_job_renewal,
-};
-pub use job_backend::{
-    Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,
-    JobLeaseResult, JobRuntime, JobRuntimeError, JobScheduleError, JobSettlementResult,
-    JobWorkerConfig, WorkerSettlementError, run_job,
-};
-pub use job_store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseRenewal};
-pub use keyed::{
-    Dispatch, DispatchError, JobHandler, JobStatus, KeyedJob, LoadError, RecoveredJob, Registered,
 };
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};
@@ -205,7 +204,7 @@ pub mod __worker {
     pub use apalis_core::task::data::Data;
     pub use apalis_core::worker::builder::WorkerBuilder;
 
-    pub use crate::job_backend::{JobInput, register};
+    pub use crate::job::worker::{JobInput, register};
 }
 
 /// The core abstraction for event-sourced domain entities.
