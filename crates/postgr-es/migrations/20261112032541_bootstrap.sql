@@ -9,6 +9,10 @@ CREATE TABLE events (
     PRIMARY KEY (aggregate_type, aggregate_id, sequence)
 );
 
+CREATE UNIQUE INDEX job_dispatch_key
+    ON events ((payload #>> '{Enqueued,route,Keyed}'))
+    WHERE aggregate_type = 'job' AND sequence = 1;
+
 CREATE TABLE snapshots (
     aggregate_type TEXT NOT NULL,
     aggregate_id TEXT NOT NULL,

@@ -31,6 +31,17 @@ impl EventBackend for SqliteBackend {
         Ok(())
     }
 
+    async fn dispatched_job(&self, key: &str) -> Result<Option<String>, Self::Error> {
+        Ok(sqlx::query_scalar!(
+            "SELECT aggregate_id FROM events
+             WHERE aggregate_type = 'job' AND sequence = 1
+               AND json_extract(payload, '$.Enqueued.route.Keyed') = ?1",
+            key
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn claim<Decide, Won>(
         &self,
         job_id: &str,

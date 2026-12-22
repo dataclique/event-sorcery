@@ -123,6 +123,10 @@ mod tests {
             self.backend.migrate().await
         }
 
+        async fn dispatched_job(&self, key: &str) -> Result<Option<String>, Self::Error> {
+            self.backend.dispatched_job(key).await
+        }
+
         async fn claim<Decide, Won>(
             &self,
             job_id: &str,

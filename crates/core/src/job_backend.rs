@@ -8,7 +8,7 @@ use crate::{ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, LeaseRenew
 
 /// A complete event-sorcery backend.
 ///
-/// Beyond the cqrs-es event repository, it exposes exactly two job-shaped
+/// Beyond the event repository and dispatch lookup, it exposes two job-shaped
 /// primitives that serialize queue ownership decisions with their writes:
 /// [`claim`](Self::claim) and [`renew`](Self::renew). The event stream owns the
 /// claim and its deadline; the queue is derived from that stream.
@@ -32,6 +32,14 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
 
     /// Applies the canonical events + snapshots + `job_queue_projection` schema.
     fn migrate(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Find the stream whose first job event contains this encoded kind and caller key.
+    /// Enqueue must enforce uniqueness in the same transaction as the queue seed.
+    /// A missing queue row does not remove a dispatch from this lookup.
+    fn dispatched_job(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<String>, Self::Error>> + Send;
 
     /// Claims one job in a single write-locked transaction: re-read the row, hand
     /// the RAW row to `decide`, and enact the decision (compare-and-swap-append
