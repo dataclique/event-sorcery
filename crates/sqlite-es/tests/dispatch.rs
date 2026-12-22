@@ -338,39 +338,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_enqueue_rejects_entity_jobs_before_persistence() {
-        let pool = create_test_pool().await.unwrap();
-        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-            .await
-            .unwrap();
-        let job = PlaceOrder {
-            origin: 1,
-            amount: 7,
-        };
-
-        assert!(matches!(
-            runtime.enqueue(job.clone()).await,
-            Err(JobEnqueueError::DispatchRequired)
-        ));
-        assert!(matches!(
-            runtime
-                .enqueue_with_delay(job, Duration::from_secs(1))
-                .await,
-            Err(JobEnqueueError::DispatchRequired)
-        ));
-
-        let rows: (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'job'), \
-                    (SELECT count(*) FROM job_queue_projection)",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        assert_eq!(rows, (0, 0));
-    }
-
-    #[tokio::test]
     async fn dispatched_job_settles_through_a_real_store() {
         let pool = create_test_pool().await.unwrap();
         let backend = SqliteBackend { pool: pool.clone() };

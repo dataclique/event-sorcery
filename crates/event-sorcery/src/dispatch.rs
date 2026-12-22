@@ -9,7 +9,7 @@
 //! `Confirmed`/`Failed` verdicts -- so [`DispatchedJob::Confirmed`] in entity
 //! state is a proof the job settled, not a claim.
 //!
-//! The driving job implements [`Job`], not [`StandaloneJob`]'s `perform`: the
+//! The driving job implements [`Job`], not [`crate::StandaloneJob`]'s `perform`: the
 //! framework routes the first execution to [`submit`](Job::submit) and every
 //! later one to [`reconcile`](Job::reconcile), so a follow-up can never
 //! blindly resubmit a call whose fate is unknown.
@@ -25,14 +25,15 @@ use std::time::Duration;
 use tracing::{error, warn};
 
 use crate::job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, Label, PendingPush, StandaloneJob,
+    DeadReason, JobContext, JobFailure, JobId, JobOutcome, Label, PendingPush, Route,
 };
+use crate::job_backend::WorkerJob;
 use crate::job_store::EventBackend;
 use crate::{EventSourced, Store};
 
 /// A durable job an entity kicks off for a worker (ADR-0008/0009).
 ///
-/// Unlike a [`StandaloneJob`], a `Job` has an [`Origin`](Self::Origin) entity:
+/// Unlike a [`crate::StandaloneJob`], a `Job` has an [`Origin`](Self::Origin) entity:
 /// it is dispatched from a command handler (via [`DispatchedJob::dispatch`]),
 /// and the worker seals its verdict before a delivery-only claim sends the
 /// [`DispatchOutcome`] to the origin. The job finishes only after acceptance.
@@ -730,51 +731,51 @@ fn delivery_deferral(ctx: &JobContext, delivery_error: &OriginDeliveryError) -> 
     }
 }
 
-/// Every [`Job`] is a [`StandaloneJob`] whose execution is the
-/// submit/reconcile routing plus verdict delivery (ADR-0008/0009).
-/// The first execution runs [`submit`](Job::submit); every later execution runs
-/// [`reconcile`](Job::reconcile) first and only resubmits on an explicit
-/// [`Reconciliation::NotSubmitted`]. Delivery claims forward the sealed verdict
-/// without running the operation again.
-impl<J: Job> StandaloneJob for J {
+impl<J: Job> WorkerJob<JobInput<J>> for J {
     type Input = JobInput<J>;
     type Output = ();
     type Error = J::Error;
 
-    const CLAIM_ADAPTER: crate::job::ClaimAdapter = crate::job::ClaimAdapter::Entity;
-    const WORKER_NAME: &'static str = <J as Job>::WORKER_NAME;
-    const KIND: &'static str = <J as Job>::KIND;
-    const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
+    const WORKER_NAME: &'static str = J::WORKER_NAME;
+    const KIND: &'static str = J::KIND;
 
-    fn label(&self) -> Label {
-        Job::label(self)
+    fn accepts(route: Option<&Route>) -> bool {
+        Route::for_entity(route)
     }
 
-    async fn perform(
-        &self,
-        ctx: &JobContext,
-        wrapped: &JobInput<J>,
+    async fn execute(
+        self,
+        ctx: JobContext,
+        input: Arc<JobInput<J>>,
     ) -> Result<JobOutcome<()>, JobFailure<J::Error>> {
-        use crate::job::Route::Delivery;
-
-        if let Some(Delivery(verdict)) = &ctx.route {
-            return Ok(deliver_recorded(self, ctx, wrapped, verdict).await);
-        }
-
-        let handler = ctx.handler_context();
-        let outcome = if ctx.is_first_execution() {
-            self.submit(&handler, &wrapped.input).await
-        } else {
-            match self.reconcile(&handler, &wrapped.input).await {
-                Ok(Reconciliation::Settled(output)) => Ok(JobOutcome::Done(output)),
-                Ok(Reconciliation::Indeterminate(delay)) => return Ok(JobOutcome::Defer(delay)),
-                Ok(Reconciliation::NotSubmitted) => self.submit(&handler, &wrapped.input).await,
-                Err(failure) => Err(failure),
-            }
-        };
-
-        ctx.record(outcome)
+        execute_entity(&self, &ctx, &input).await
     }
+}
+
+async fn execute_entity<J: Job>(
+    job: &J,
+    ctx: &JobContext,
+    wrapped: &JobInput<J>,
+) -> Result<JobOutcome<()>, JobFailure<J::Error>> {
+    use crate::job::Route::Delivery;
+
+    if let Some(Delivery(verdict)) = &ctx.route {
+        return Ok(deliver_recorded(job, ctx, wrapped, verdict).await);
+    }
+
+    let handler = ctx.handler_context();
+    let outcome = if ctx.is_first_execution() {
+        job.submit(&handler, &wrapped.input).await
+    } else {
+        match job.reconcile(&handler, &wrapped.input).await {
+            Ok(Reconciliation::Settled(output)) => Ok(JobOutcome::Done(output)),
+            Ok(Reconciliation::Indeterminate(delay)) => return Ok(JobOutcome::Defer(delay)),
+            Ok(Reconciliation::NotSubmitted) => job.submit(&handler, &wrapped.input).await,
+            Err(failure) => Err(failure),
+        }
+    };
+
+    ctx.record(outcome)
 }
 
 async fn deliver_recorded<J: Job>(
@@ -1253,7 +1254,7 @@ mod tests {
             match self.submit {
                 NestedThenFail => {
                     let wrapped = JobInput::new((), Arc::new(RecordingPort::default()));
-                    let nested = StandaloneJob::perform(&place(), ctx, &wrapped).await?;
+                    let nested = execute_entity(&place(), ctx, &wrapped).await?;
                     assert!(matches!(nested, JobOutcome::Done(())));
                     Err(JobFailure::Transient(OrderRejected {
                         reason: "outer failure".to_owned(),
@@ -1355,9 +1356,7 @@ mod tests {
             ..JobContext::default()
         };
 
-        let outcome = StandaloneJob::perform(job, &delivery, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(job, &delivery, &run.input).await.unwrap();
         assert!(matches!(outcome, JobOutcome::Done(())));
     }
 
@@ -1366,7 +1365,7 @@ mod tests {
         let run = probe_run();
         let job = probe(ProbeSubmit::NestedThenFail, ProbeVerdict::NotSubmitted);
         let ctx = ctx_with_claim_seq(2);
-        let result = StandaloneJob::perform(&job, &ctx, &run.input).await;
+        let result = execute_entity(&job, &ctx, &run.input).await;
 
         assert!(
             matches!(result, Err(JobFailure::Transient(error)) if error.reason == "outer failure")
@@ -1381,9 +1380,7 @@ mod tests {
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
         let ctx = ctx_with_claim_seq(2);
 
-        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(&job, &ctx, &run.input).await.unwrap();
 
         deliver_verdict(&job, &ctx, &run).await;
         assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
@@ -1403,9 +1400,7 @@ mod tests {
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
 
         let ctx = ctx_with_claim_seq(3);
-        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(&job, &ctx, &run.input).await.unwrap();
 
         deliver_verdict(&job, &ctx, &run).await;
         assert_eq!(*run.calls.lock().unwrap(), ["reconcile"]);
@@ -1422,7 +1417,7 @@ mod tests {
         let run = probe_run();
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::NotSubmitted);
 
-        let outcome = StandaloneJob::perform(&job, &ctx_with_claim_seq(4), &run.input)
+        let outcome = execute_entity(&job, &ctx_with_claim_seq(4), &run.input)
             .await
             .unwrap();
 
@@ -1435,7 +1430,7 @@ mod tests {
         let run = probe_run();
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Indeterminate);
 
-        let outcome = StandaloneJob::perform(&job, &ctx_with_claim_seq(3), &run.input)
+        let outcome = execute_entity(&job, &ctx_with_claim_seq(3), &run.input)
             .await
             .unwrap();
 
@@ -1450,9 +1445,7 @@ mod tests {
         let job = probe(ProbeSubmit::RejectTerminal, ProbeVerdict::Settled);
         let ctx = ctx_with_claim_seq(2);
 
-        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(&job, &ctx, &run.input).await.unwrap();
 
         assert!(matches!(outcome, JobOutcome::Done(())));
         deliver_verdict(&job, &ctx, &run).await;
@@ -1483,9 +1476,7 @@ mod tests {
             ..JobContext::default()
         };
 
-        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(&job, &ctx, &run.input).await.unwrap();
 
         assert!(matches!(outcome, JobOutcome::Defer(delay) if delay == retry_delay));
     }
@@ -1528,9 +1519,7 @@ mod tests {
             ..JobContext::default()
         };
 
-        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(&job, &ctx, &run.input).await.unwrap();
 
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert!(run.calls.lock().unwrap().is_empty());
@@ -1553,9 +1542,7 @@ mod tests {
             ..ctx_with_claim_seq(9)
         };
 
-        let failure = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap_err();
+        let failure = execute_entity(&job, &ctx, &run.input).await.unwrap_err();
 
         assert!(matches!(failure, JobFailure::Transient(_)));
         assert!(run.port.delivered.lock().unwrap().is_empty());

@@ -4,6 +4,7 @@ use std::fmt::{self, Display};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cqrs_es::persist::{PersistedEventRepository, PersistenceError, SerializedEvent};
@@ -15,9 +16,10 @@ use crate::job::{
     DispatchKey, ErasedJob, JobEvent, JobKind, JobState, PendingPush, Route, Verdict,
     survives_storage,
 };
+use crate::job_backend::WorkerJob;
 use crate::{
-    CompactionPolicy, Effect, EventSourced, JobDispatch, Label, Lifecycle, Never, Nil,
-    ReconcileError, StandaloneJob, Store, StoreBuilder,
+    CompactionPolicy, Effect, EventSourced, JobDispatch, Lifecycle, Never, Nil, ReconcileError,
+    Store, StoreBuilder,
 };
 use crate::{
     DeadReason, EventBackend, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
@@ -59,6 +61,16 @@ pub trait JobHandler<J: KeyedJob>: Send + Sync + 'static {
 }
 
 /// Register as `Registered<Payload, Handler> => handler` in `build_supervised_worker!`.
+/// Registration cannot bypass the key reservation by scheduling a standalone job.
+///
+/// ```compile_fail,E0277
+/// use event_sorcery::{EventBackend, JobHandler, JobRuntime, KeyedJob, Registered};
+/// async fn bypass<Backend: EventBackend, Payload: KeyedJob, Handler: JobHandler<Payload>>(
+///     runtime: &JobRuntime<Backend>, job: Registered<Payload, Handler>,
+/// ) {
+///     let _ = runtime.enqueue_with_delay(job, std::time::Duration::ZERO).await;
+/// }
+/// ```
 #[derive(Serialize, Deserialize)]
 #[serde(transparent, bound = "Payload: KeyedJob")]
 pub struct Registered<Payload, Handler>(Payload, #[serde(skip)] PhantomData<fn() -> Handler>);
@@ -515,26 +527,24 @@ fn decode_history<J: KeyedJob>(
     ))
 }
 
-impl<Payload: KeyedJob, Handler: JobHandler<Payload>> StandaloneJob
+impl<Payload: KeyedJob, Handler: JobHandler<Payload>> WorkerJob<Self>
     for Registered<Payload, Handler>
 {
     type Input = Handler;
     type Output = ();
     type Error = Payload::Error;
 
-    const CLAIM_ADAPTER: crate::job::ClaimAdapter = crate::job::ClaimAdapter::Keyed;
     const KIND: &'static str = Payload::KIND;
     const WORKER_NAME: &'static str = Payload::KIND;
-    const TERMINAL_FAILURE_MSG: &'static str = "Keyed job failed after retries";
 
-    fn label(&self) -> Label {
-        Label::new(Payload::KIND)
+    fn accepts(route: Option<&Route>) -> bool {
+        matches!(route, Some(Route::Keyed { .. }))
     }
 
-    async fn perform(
-        &self,
-        ctx: &JobContext,
-        handler: &Handler,
+    async fn execute(
+        self,
+        ctx: JobContext,
+        handler: Arc<Handler>,
     ) -> Result<JobOutcome<()>, JobFailure<Self::Error>> {
         use JobOutcome::{Defer, Done};
         use Reconciliation::{Indeterminate, NotSubmitted, Settled};

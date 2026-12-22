@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::future::Future;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -46,10 +47,14 @@ const JOB_EVENT_VERSION: &str = "1.0";
 /// an ENTITY kicks off implements [`crate::Job`] instead (submit/reconcile +
 /// verdict delivery) and is dispatched from a command handler.
 ///
-/// Ordinary implementations cannot select the entity settlement protocol.
-/// ```compile_fail
-/// use event_sorcery::ClaimAdapter;
-/// const ADAPTER: ClaimAdapter = ClaimAdapter::Entity;
+/// Entity dispatch cannot be bypassed through standalone enqueue.
+/// ```compile_fail,E0277
+/// use event_sorcery::{EventBackend, Job, JobRuntime};
+/// async fn bypass<Backend: EventBackend, Payload: Job>(
+///     runtime: &JobRuntime<Backend>, job: Payload,
+/// ) {
+///     let _ = runtime.enqueue(job).await;
+/// }
 /// ```
 pub trait StandaloneJob: Serialize + DeserializeOwned + Send + 'static {
     /// Dependency bundle injected into [`perform`](StandaloneJob::perform).
@@ -68,10 +73,6 @@ pub trait StandaloneJob: Serialize + DeserializeOwned + Send + 'static {
     /// Stable identifier for this job kind, recorded on the `Enqueued` event and
     /// used to route a job to the worker that runs it.
     const KIND: &'static str;
-
-    /// Settlement protocol supported by this worker. Ordinary jobs need no override.
-    #[doc(hidden)]
-    const CLAIM_ADAPTER: ClaimAdapter = ClaimAdapter::Ordinary;
 
     /// Message for reporting exhausted retries, selected explicitly by the implementation.
     const TERMINAL_FAILURE_MSG: &'static str;
@@ -168,34 +169,35 @@ pub struct JobContext {
     pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<serde_json::Error>>>>,
 }
 
-/// Compare both storage representations before publishing a typed value. PostgreSQL
-/// JSONB expands exponent notation, which can turn a float into an integer.
+/// JSONB prints decimals in fixed notation and preserves explicit fractional zeros.
+struct JsonbNumbers;
+
+impl serde_json::ser::Formatter for JsonbNumbers {
+    fn write_f64<W: Write + ?Sized>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+        let text = serde_json::to_string(&value)?;
+        if text.ends_with(".0") {
+            writer.write_all(text.as_bytes())
+        } else {
+            write!(writer, "{value}")
+        }
+    }
+}
+
+/// Validate both the owned recovery decoder and the JSON text a backend returns.
 pub(crate) fn survives_storage<T: DeserializeOwned + PartialEq>(
     value: &T,
     encoded: &serde_json::Value,
 ) -> serde_json::Result<bool> {
-    use serde_json::Value::{Array, Bool, Null, Number, Object, String};
-
-    fn expand_exponents(json: &mut serde_json::Value) -> serde_json::Result<()> {
-        match json {
-            Array(items) => items.iter_mut().try_for_each(expand_exponents)?,
-            Object(fields) => fields.values_mut().try_for_each(expand_exponents)?,
-            Number(number) if number.is_f64() && number.to_string().contains('e') => {
-                let float = serde_json::from_value::<f64>(Number(number.clone()))?;
-                *json = serde_json::from_str(&float.to_string())?;
-            }
-            Null | Bool(_) | Number(_) | String(_) => {}
-        }
-        Ok(())
-    }
-
-    let mut stored: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(encoded)?)?;
-    if stored != *encoded || serde_json::from_value::<T>(stored.clone())? != *value {
+    let stored: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(encoded)?)?;
+    if stored != *encoded || serde_json::from_value::<T>(stored)? != *value {
         return Ok(false);
     }
 
-    expand_exponents(&mut stored)?;
-    Ok(stored == *encoded || serde_json::from_value::<T>(stored)? == *value)
+    let mut jsonb = serde_json::Serializer::with_formatter(Vec::new(), JsonbNumbers);
+    encoded.serialize(&mut jsonb)?;
+    let recovered = serde_json::from_slice(&jsonb.into_inner())?;
+
+    Ok(recovered == *encoded || serde_json::from_value::<T>(recovered)? == *value)
 }
 
 impl JobContext {
@@ -431,12 +433,12 @@ pub(crate) enum JobEvent {
 }
 
 /// Stable kind and caller key encoded together for the reservation stream.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct DispatchKey(pub(crate) String);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchKey(pub(crate) String);
 
 /// Persisted worker authorization, absent for historical and lightweight jobs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Route {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Route {
     Keyed {
         key: DispatchKey,
         request: serde_json::Value,
@@ -445,9 +447,19 @@ pub(crate) enum Route {
     Delivery(Verdict),
 }
 
+impl Route {
+    pub(crate) fn for_standalone(route: Option<&Self>) -> bool {
+        route.is_none()
+    }
+
+    pub(crate) fn for_entity(route: Option<&Self>) -> bool {
+        matches!(route, Some(Self::Entity | Self::Delivery(_)))
+    }
+}
+
 /// A final operation result, independent of origin delivery.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Verdict {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verdict {
     Success(serde_json::Value),
     Rejected(serde_json::Value),
     Exhausted { reason: DeadReason, detail: String },
@@ -1230,31 +1242,6 @@ impl From<JobSettlementFoldError> for cqrs_es::persist::PersistenceError {
     }
 }
 
-/// Selects the durable stages a worker can settle before it acquires a lease.
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub enum ClaimAdapter {
-    /// Lightweight standalone jobs and language-neutral consumers.
-    Ordinary,
-    /// Native entity execution and delivery-only claims.
-    Entity,
-    /// Native registered handlers with a reserved operation key.
-    Keyed,
-}
-
-impl ClaimAdapter {
-    pub(crate) fn accepts(self, route: Option<&Route>) -> bool {
-        use ClaimAdapter::{Entity, Keyed, Ordinary};
-
-        matches!(
-            (self, route),
-            (Ordinary, None)
-                | (Entity, Some(Route::Entity | Route::Delivery(_)))
-                | (Keyed, Some(Route::Keyed { .. }))
-        )
-    }
-}
-
 /// Decides what a claim transaction should do, given the row it re-read in-txn.
 ///
 /// The runnable check uses the event-derived deadline in the locked checkpoint.
@@ -2024,12 +2011,11 @@ mod tests {
 
     #[test]
     fn only_ordinary_workers_can_reclaim_an_unrouted_job() {
-        use ClaimAdapter::{Entity, Ordinary};
         use ClaimDecision::{Claim, Skip};
 
         let id = JobId::new();
         let payload = serde_json::to_string(&Lifecycle::Live(claimed("first", 1))).unwrap();
-        let reclaim = |adapter: ClaimAdapter| {
+        let reclaim = |accepts: fn(Option<&Route>) -> bool| {
             let read = ClaimRead {
                 version: 2,
                 payload: payload.clone(),
@@ -2043,12 +2029,12 @@ mod tests {
                 101_000,
                 1,
                 2,
-                |route| adapter.accepts(route),
+                accepts,
             )
         };
 
-        assert!(matches!(reclaim(Entity), Skip));
-        assert!(matches!(reclaim(Ordinary), Claim { .. }));
+        assert!(matches!(reclaim(Route::for_entity), Skip));
+        assert!(matches!(reclaim(Route::for_standalone), Claim { .. }));
     }
 
     #[tokio::test]
@@ -2083,7 +2069,7 @@ mod tests {
                 101_000 + version * 10,
                 1,
                 1,
-                |route| ClaimAdapter::Entity.accepts(route),
+                Route::for_entity,
             )
             else {
                 panic!("delivery remains runnable past the execution cap");

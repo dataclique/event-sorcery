@@ -205,7 +205,7 @@ pub mod __worker {
     pub use apalis_core::task::data::Data;
     pub use apalis_core::worker::builder::WorkerBuilder;
 
-    pub use crate::job_backend::JobInput;
+    pub use crate::job_backend::{JobInput, register};
 }
 
 /// The core abstraction for event-sourced domain entities.

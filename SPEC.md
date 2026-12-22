@@ -966,8 +966,9 @@ current binding limitation.
 the originating command's events and any snapshot. A failed commit MUST leave
 neither the command nor the job partially published. Standalone
 `JobRuntime::enqueue` and `enqueue_with_delay` commit the job event and row in
-their own transaction. They MUST reject entity and keyed worker types before
-writing because standalone enqueue cannot supply an origin or reserve a key.
+their own transaction. They require `StandaloneJob`. Implementing `Job` or
+registering a keyed handler MUST NOT make a type eligible for standalone
+enqueue, which cannot supply an origin or reserve a key.
 They cannot make a previous event or external effect atomic with the enqueue.
 
 `JobRuntime::dispatch` reserves a key within one job kind and commits its
@@ -1052,6 +1053,10 @@ the verdict before origin delivery, including rejection and operational
 exhaustion. Delivery-only claims may exceed the
 execution claim limit. They MUST retry only the sealed verdict, never submit or
 reconcile the operation, and may acknowledge it only under the current fence.
+
+Worker registration selects the claim and execution protocol from the job
+type. A standalone handler MUST NOT select a routed protocol or write a
+verdict on behalf of its enclosing worker.
 
 Native entity workers MUST claim only entity execution and delivery routes.
 They MUST NOT infer an origin from an unrouted job's kind or payload. Historical

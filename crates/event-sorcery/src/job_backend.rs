@@ -19,11 +19,13 @@ use std::time::Duration;
 use apalis_core::backend::finalize::Ephemeral;
 use apalis_core::backend::{Backend as ApalisBackend, BackendConfig};
 use apalis_core::error::BoxDynError;
+use apalis_core::monitor::Monitor;
 use apalis_core::task::Task;
 use apalis_core::task::builder::TaskBuilder;
 use apalis_core::task::data::{Data, MissingDataError};
 use apalis_core::task::from_request::FromRequest;
 use apalis_core::task::task_id::TaskId;
+use apalis_core::worker::builder::WorkerBuilder;
 use apalis_core::worker::context::WorkerContext;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -31,6 +33,7 @@ use cqrs_es::AggregateError;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
 use futures_util::{FutureExt, StreamExt};
+use serde::de::DeserializeOwned;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tower::limit::ConcurrencyLimitLayer;
@@ -43,8 +46,8 @@ use indexed_query::{Cmp, Order, Predicate, Term, Value};
 
 use crate::dispatch::DeliveryPolicy;
 use crate::job::{
-    ClaimAdapter, DeadReason, EnqueueRequest, JobCommand, JobContext, JobError, JobFailure, JobId,
-    JobKind, JobOutcome, JobState, JobStoreError, Route, StandaloneJob, WorkerId, enqueue_request,
+    DeadReason, EnqueueRequest, JobCommand, JobContext, JobError, JobFailure, JobId, JobKind,
+    JobOutcome, JobState, JobStoreError, Route, StandaloneJob, WorkerId, enqueue_request,
     enqueued_event, pending_seed_payload, plan_claim,
 };
 use crate::job_store::{ClaimOutcome, EventBackend, LeaseRenewal};
@@ -332,7 +335,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
             || now_ms,
             lease_ms,
             max_claims,
-            ClaimAdapter::Ordinary,
+            Route::for_standalone,
         )
         .await
     }
@@ -347,7 +350,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         claim_time_ms: impl FnOnce() -> i64 + Send,
         lease_ms: i64,
         max_claims: u32,
-        adapter: ClaimAdapter,
+        accepts: fn(Option<&Route>) -> bool,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
         use ClaimOutcome::{Abandoned, Contended, Skip, Won};
 
@@ -368,15 +371,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                     return crate::ClaimDecision::Skip;
                 }
 
-                plan_claim(
-                    job_id,
-                    read,
-                    worker,
-                    now_ms,
-                    lease_ms,
-                    max_claims,
-                    |route| adapter.accepts(route),
-                )
+                plan_claim(job_id, read, worker, now_ms, lease_ms, max_claims, accepts)
             })
             .await
             .map_err(JobRuntimeError::Backend)?;
@@ -544,8 +539,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     ///
     /// Contrast the handler-side [`Effect::Dispatch`](crate::Effect), where
     /// the framework enqueues atomically with the `Dispatched` event. Use that
-    /// for entity jobs and [`Self::dispatch`] for keyed jobs. Both routed types
-    /// return [`JobEnqueueError::DispatchRequired`] here. A standalone
+    /// for entity jobs and [`Self::dispatch`] for keyed jobs. A standalone
     /// enqueue is its own transaction -- NOT atomic with whatever event or poll
     /// prompted it (that has already committed).
     pub async fn enqueue<J: StandaloneJob>(
@@ -572,10 +566,6 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         job: J,
         delay: Option<std::time::Duration>,
     ) -> Result<JobId, JobEnqueueError<Backend::Error>> {
-        if !J::CLAIM_ADAPTER.accepts(None) {
-            return Err(JobEnqueueError::DispatchRequired);
-        }
-
         let request = enqueue_request(&job, delay)?;
         let event = enqueued_event(&request)?;
         let payload = pending_seed_payload(&request)?;
@@ -590,9 +580,6 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
 /// Why a standalone [`JobRuntime::enqueue`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum JobEnqueueError<BackendError> {
-    /// Entity and keyed jobs require a dispatch transaction.
-    #[error("standalone enqueue cannot create a routed job")]
-    DispatchRequired,
     /// The `Enqueued` event or seed payload could not be built (es-side encoding).
     #[error("failed to build the job enqueue payload")]
     Build(#[from] JobStoreError),
@@ -601,16 +588,57 @@ pub enum JobEnqueueError<BackendError> {
     Backend(#[source] BackendError),
 }
 
+/// Registration infers `Mode` from the job implementation. This trait lives in
+/// a private module so applications cannot provide their own claim predicates.
+pub trait WorkerJob<Mode>: DeserializeOwned + Send + 'static {
+    type Input: Send + Sync + 'static;
+    type Output: Send + 'static;
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    const WORKER_NAME: &'static str;
+    const KIND: &'static str;
+
+    fn accepts(route: Option<&Route>) -> bool;
+
+    fn execute(
+        self,
+        ctx: JobContext,
+        input: Arc<Self::Input>,
+    ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<Self::Error>>> + Send;
+}
+
+impl<J: StandaloneJob> WorkerJob<()> for J {
+    type Input = J::Input;
+    type Output = J::Output;
+    type Error = J::Error;
+
+    const WORKER_NAME: &'static str = J::WORKER_NAME;
+    const KIND: &'static str = J::KIND;
+
+    fn accepts(route: Option<&Route>) -> bool {
+        Route::for_standalone(route)
+    }
+
+    async fn execute(
+        self,
+        ctx: JobContext,
+        input: Arc<J::Input>,
+    ) -> Result<JobOutcome<J::Output>, JobFailure<J::Error>> {
+        run_job(self, ctx, Data::new(input)).await
+    }
+}
+
 /// The event-sourced job backend for a single job type `J` over an
 /// [`EventBackend`].
-pub struct EventStoreBackend<J: StandaloneJob, Backend: EventBackend> {
+pub struct EventStoreBackend<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static = ()> {
+    registration: PhantomData<fn() -> Mode>,
     runtime: JobRuntime<Backend>,
     config: JobWorkerConfig,
     clock: Clock,
     tasks: BoxStream<'static, Task<J>>,
 }
 
-impl<J: StandaloneJob, Backend: EventBackend> EventStoreBackend<J, Backend> {
+impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> EventStoreBackend<J, Backend, Mode> {
     /// Builds a worker for job type `J` over `runtime`.
     #[must_use]
     pub fn new(
@@ -629,7 +657,8 @@ impl<J: StandaloneJob, Backend: EventBackend> EventStoreBackend<J, Backend> {
             runtime,
             config,
             clock,
-            tasks: poll_jobs::<J, Backend>(poller),
+            tasks: poll_jobs::<J, Backend, Mode>(poller),
+            registration: PhantomData,
         }
     }
 }
@@ -644,7 +673,7 @@ struct JobPoller<Backend: EventBackend> {
 impl<Backend: EventBackend> JobPoller<Backend> {
     /// Claims one candidate through the shared facade claim, reusing this
     /// worker's stable identity rather than minting one per attempt.
-    async fn claim_one<J: StandaloneJob>(
+    async fn claim_one<J: WorkerJob<Mode>, Mode>(
         &self,
         job_id: JobId,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
@@ -656,7 +685,7 @@ impl<Backend: EventBackend> JobPoller<Backend> {
                 || self.clock.now().timestamp_millis(),
                 lease_millis(self.config.lease_duration),
                 self.config.max_claims,
-                J::CLAIM_ADAPTER,
+                J::accepts,
             )
             .await?;
         match result {
@@ -674,7 +703,10 @@ impl<Backend: EventBackend> JobPoller<Backend> {
 
 /// Decodes a claimed job into an apalis task, or `None` if the stored args no
 /// longer deserialize into `J` (a poison row the worker skips).
-fn build_task<J: StandaloneJob>(claimed: ClaimedJob, config: &JobWorkerConfig) -> Option<Task<J>> {
+fn build_task<J: DeserializeOwned>(
+    claimed: ClaimedJob,
+    config: &JobWorkerConfig,
+) -> Option<Task<J>> {
     let ClaimedJob { handle, payload } = claimed;
     let job_id = handle.job_id;
     let job: J = match serde_json::from_value(payload) {
@@ -711,11 +743,7 @@ pub async fn run_job<J: StandaloneJob>(
     ctx: JobContext,
     input: Data<Arc<J::Input>>,
 ) -> Result<JobOutcome<J::Output>, JobFailure<J::Error>> {
-    if matches!(J::CLAIM_ADAPTER, ClaimAdapter::Ordinary) {
-        return job.perform(&ctx.handler_context(), &input).await;
-    }
-
-    job.perform(&ctx, &input).await
+    job.perform(&ctx.handler_context(), &input).await
 }
 
 /// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
@@ -740,7 +768,9 @@ impl<Args, Input: Send + Sync + 'static> FromRequest<Task<Args>> for JobInput<In
     }
 }
 
-impl<J: StandaloneJob, Backend: EventBackend> ApalisBackend for EventStoreBackend<J, Backend> {
+impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> ApalisBackend
+    for EventStoreBackend<J, Backend, Mode>
+{
     type Task = Task<J>;
     type Error = JobScheduleError;
 
@@ -773,13 +803,15 @@ impl<J: StandaloneJob, Backend: EventBackend> ApalisBackend for EventStoreBacken
     }
 }
 
-impl<J: StandaloneJob, Backend: EventBackend> BackendConfig for EventStoreBackend<J, Backend> {
+impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> BackendConfig
+    for EventStoreBackend<J, Backend, Mode>
+{
     type Args = J;
     type Id = String;
     // Tasks are already decoded; the event store and AckLayer own durability.
     type Kind = Ephemeral;
     type Config = JobWorkerConfig;
-    type Layer = Stack<AckLayer<J, Backend>, ConcurrencyLimitLayer>;
+    type Layer = Stack<AckLayer<J, Backend, Mode>, ConcurrencyLimitLayer>;
 
     fn config(&self) -> &Self::Config {
         &self.config
@@ -809,7 +841,7 @@ enum PollPage {
     ById { after: Option<QueueCursor> },
 }
 
-fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
+fn poll_jobs<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static>(
     poller: JobPoller<Backend>,
 ) -> BoxStream<'static, Task<J>> {
     use PollPage::{ById, Oldest};
@@ -874,7 +906,7 @@ fn poll_jobs<J: StandaloneJob, Backend: EventBackend>(
                     continue;
                 }
             };
-            match backend.claim_one::<J>(job_id).await {
+            match backend.claim_one::<J, Mode>(job_id).await {
                 Ok(JobClaimResult::Claimed(claimed)) => {
                     if let Some(task) = build_task::<J>(claimed, &backend.config) {
                         return Some((Some(task), (backend, Oldest)));
@@ -1123,17 +1155,19 @@ fn poll_order() -> Order {
 /// [`AckService`] retains the job's output through settlement. Only its completed
 /// response is mapped to a unit output for Apalis, whose monitor requires `Sync`
 /// responses even though [`StandaloneJob::Output`] requires only `Send`.
-pub struct AckLayer<J: StandaloneJob, Backend: EventBackend> {
+pub struct AckLayer<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> {
     jobs: Arc<Store<JobState, Backend>>,
     backend: Backend,
     config: JobWorkerConfig,
     clock: Clock,
-    _job: PhantomData<fn() -> J>,
+    _job: PhantomData<fn() -> (J, Mode)>,
 }
 
-impl<S, J: StandaloneJob, Backend: EventBackend> Layer<S> for AckLayer<J, Backend> {
+impl<S, J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> Layer<S>
+    for AckLayer<J, Backend, Mode>
+{
     type Service =
-        MapResponse<AckService<S, J, Backend>, fn(JobOutcome<J::Output>) -> JobOutcome<()>>;
+        MapResponse<AckService<S, J, Backend, Mode>, fn(JobOutcome<J::Output>) -> JobOutcome<()>>;
 
     fn layer(&self, inner: S) -> Self::Service {
         MapResponse::new(
@@ -1169,18 +1203,18 @@ struct InitialLeaseDeadline(i64);
 struct LeaseExpiredBeforeExecution;
 
 /// See [`AckLayer`].
-pub struct AckService<S, J: StandaloneJob, Backend: EventBackend> {
+pub struct AckService<S, J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> {
     inner: S,
     jobs: Arc<Store<JobState, Backend>>,
     backend: Backend,
     config: JobWorkerConfig,
     clock: Clock,
-    _job: PhantomData<fn() -> J>,
+    _job: PhantomData<fn() -> (J, Mode)>,
 }
 
-impl<S, J, Backend> Service<Task<J>> for AckService<S, J, Backend>
+impl<S, J, Backend, Mode: 'static> Service<Task<J>> for AckService<S, J, Backend, Mode>
 where
-    J: StandaloneJob,
+    J: WorkerJob<Mode>,
     Backend: EventBackend,
     S: Service<Task<J>, Response = JobOutcome<J::Output>>,
     S::Error: Into<BoxDynError> + Send + Sync + 'static,
@@ -1257,7 +1291,7 @@ where
                     )
                     .into()),
                 };
-            let plan = ack_plan::<J>(&result);
+            let plan = ack_plan::<J, Mode>(&result);
 
             let settlement = if lost.load(Ordering::Relaxed) {
                 warn!(job_id = %ctx.job_id, "lease lost during execution; re-claimer owns the outcome");
@@ -1293,7 +1327,9 @@ enum AckPlan {
 /// classification from the type-erased tower error. An error that is not a
 /// `JobFailure` (the execution timeout, middleware failures) is treated as
 /// transient: only an explicit `Terminal` return skips the retry budget.
-fn ack_plan<J: StandaloneJob>(result: &Result<JobOutcome<J::Output>, BoxDynError>) -> AckPlan {
+fn ack_plan<J: WorkerJob<Mode>, Mode>(
+    result: &Result<JobOutcome<J::Output>, BoxDynError>,
+) -> AckPlan {
     match result {
         Ok(JobOutcome::Done(_)) => AckPlan::Succeeded,
         Ok(JobOutcome::Defer(delay)) => AckPlan::Deferred(*delay),
@@ -1651,11 +1687,39 @@ fn lease_millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(30_000)
 }
 
+/// Register a job using the execution path inferred from its implementation.
+#[doc(hidden)]
+pub fn register<J: WorkerJob<Mode>, Mode: 'static, Backend: EventBackend + Unpin>(
+    monitor: Monitor,
+    runtime: JobRuntime<Backend>,
+    config: JobWorkerConfig,
+    clock: Clock,
+    input: J::Input,
+) -> Monitor {
+    let input = Arc::new(input);
+
+    monitor.register(move |index| {
+        let name = format!("{}-{index}", J::WORKER_NAME);
+        let backend = EventStoreBackend::<J, _, Mode>::new(
+            runtime.clone(),
+            &name,
+            config.clone(),
+            clock.clone(),
+        );
+
+        WorkerBuilder::new(name)
+            .backend(backend)
+            .data(input.clone())
+            .build(|job: J, context, input: JobInput<J::Input>| job.execute(context, input.0))
+    })
+}
+
 /// Wire a supervised apalis [`Monitor`](crate::__worker::Monitor) with one worker
 /// per job type over a shared [`JobRuntime`].
 ///
-/// Each entry is `JobType => input_expr`, where `input_expr` builds that job's
-/// [`StandaloneJob::Input`] dependency bundle. The macro builds an [`EventStoreBackend`]
+/// Use `J => input` for a [`StandaloneJob`], `J => JobInput::new(input, origin)`
+/// for an entity [`crate::Job`], or `Registered<J, Handler> => handler` for a
+/// [`crate::KeyedJob`]. The macro builds an [`EventStoreBackend`]
 /// per job (named `"{WORKER_NAME}-{index}"`, supervised/restartable) and returns
 /// the `Monitor`; call `.run().await` to start processing.
 ///
@@ -1675,33 +1739,13 @@ macro_rules! build_supervised_worker {
         let clock = $clock;
         let monitor = $crate::__worker::Monitor::new();
         $(
-            let monitor = {
-                let runtime = ::std::clone::Clone::clone(&runtime);
-                let config = ::std::clone::Clone::clone(&config);
-                let clock = ::std::clone::Clone::clone(&clock);
-                let input = ::std::sync::Arc::new($input);
-                monitor.register(move |index| {
-                    let name = ::std::format!(
-                        "{}-{}",
-                        <$job as $crate::StandaloneJob>::WORKER_NAME,
-                        index
-                    );
-                    let backend = $crate::EventStoreBackend::<$job, _>::new(
-                        ::std::clone::Clone::clone(&runtime),
-                        &name,
-                        ::std::clone::Clone::clone(&config),
-                        ::std::clone::Clone::clone(&clock),
-                    );
-                    $crate::__worker::WorkerBuilder::new(name)
-                        .backend(backend)
-                        .data(::std::clone::Clone::clone(&input))
-                        .build(|job, context, input: $crate::__worker::JobInput<
-                            <$job as $crate::StandaloneJob>::Input,
-                        >| {
-                            $crate::run_job(job, context, $crate::__worker::Data::new(input.0))
-                        })
-                })
-            };
+            let monitor = $crate::__worker::register::<$job, _, _>(
+                monitor,
+                ::std::clone::Clone::clone(&runtime),
+                ::std::clone::Clone::clone(&config),
+                ::std::clone::Clone::clone(&clock),
+                $input,
+            );
         )+
         monitor
     }};
@@ -1990,14 +2034,14 @@ mod tests {
         let terminal: Result<JobOutcome<()>, BoxDynError> =
             Err(Box::new(JobFailure::Terminal(TestPerformError)));
         assert!(matches!(
-            ack_plan::<FallibleJob>(&terminal),
+            ack_plan::<FallibleJob, ()>(&terminal),
             AckPlan::Rejected(_)
         ));
 
         let transient: Result<JobOutcome<()>, BoxDynError> =
             Err(Box::new(JobFailure::Transient(TestPerformError)));
         assert!(matches!(
-            ack_plan::<FallibleJob>(&transient),
+            ack_plan::<FallibleJob, ()>(&transient),
             AckPlan::Failed(_)
         ));
 
@@ -2006,7 +2050,7 @@ mod tests {
         // immediate dead-letter.
         let unclassified: Result<JobOutcome<()>, BoxDynError> = Err("execution timed out".into());
         assert!(matches!(
-            ack_plan::<FallibleJob>(&unclassified),
+            ack_plan::<FallibleJob, ()>(&unclassified),
             AckPlan::Failed(_)
         ));
     }
