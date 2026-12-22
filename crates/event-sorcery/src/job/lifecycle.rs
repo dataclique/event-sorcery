@@ -692,7 +692,7 @@ mod tests {
                 ExecutionTimeout {
                     limit: std::time::Duration::from_millis(125),
                 },
-                json!({"kind": "ExecutionTimeout", "limit": {"secs": 0, "nanos": 125000000}}),
+                json!({"kind": "ExecutionTimeout", "limit": {"secs": 0, "nanos": 125_000_000}}),
             ),
         ] {
             let text = detail.to_string();
