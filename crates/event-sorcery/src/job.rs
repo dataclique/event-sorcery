@@ -51,12 +51,14 @@ pub trait Job: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send +
     /// [`check`](Self::check).
     type Input: Send + Sync + 'static;
 
-    /// Value produced when the job settles successfully. Lives inside the
-    /// origin entity's events and state, so it must be event-grade data.
+    /// Result of a successful operation. For independent and entity dispatches,
+    /// this must round-trip through owned JSON and fit PostgreSQL JSONB.
+    /// A failed round trip leaves the execution unsettled. The next worker calls
+    /// [`check`](Self::check) unless the execution claim budget is exhausted.
     type Output: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send + 'static;
 
-    /// Domain error produced when the job is definitively rejected. Lives
-    /// inside the origin entity's events and state.
+    /// A definitive business rejection. The same storage requirements as
+    /// [`Output`](Self::Output) apply. A codec error is not a rejection.
     type Error: std::error::Error
         + Clone
         + Debug

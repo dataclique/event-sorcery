@@ -68,7 +68,7 @@ impl Job for Receipt {
     }
 }
 
-async fn run_claim(runtime: JobRuntime<SqliteBackend>, handler: Client, now: SystemTime) {
+async fn run_claim<J: Job>(runtime: JobRuntime<SqliteBackend>, input: J::Input, now: SystemTime) {
     let finished = Arc::new(Notify::new());
     let acknowledged = Arc::clone(&finished);
     let config = JobWorkerConfig {
@@ -77,7 +77,7 @@ async fn run_claim(runtime: JobRuntime<SqliteBackend>, handler: Client, now: Sys
     };
 
     let monitor = build_supervised_worker!(runtime, config, Clock::from_fn(move || now.into()), {
-        Receipt => handler
+        J => input
     })
     .on_event(move |_, event| {
         if matches!(event, Event::Success(_)) {
@@ -116,7 +116,7 @@ async fn independent_workers_leave_unrouted_jobs_for_ordinary_claims() {
         .await
         .unwrap();
     runtime.dispatch::<Receipt>(9, receipt()).await.unwrap();
-    run_claim(runtime.clone(), Submit, SystemTime::now()).await;
+    run_claim::<Receipt>(runtime.clone(), Submit, SystemTime::now()).await;
     let event_sorcery::JobClaimResult::Claimed(job) = runtime
         .claim_job(ordinary, "ordinary", 2_000_000_000_000, 1000, 50)
         .await
@@ -157,8 +157,8 @@ async fn malformed_retained_values_identify_job_sequence_and_codec() {
         };
 
         let now = SystemTime::now();
-        run_claim(runtime.clone(), Submit, now).await;
-        run_claim(
+        run_claim::<Receipt>(runtime.clone(), Submit, now).await;
+        run_claim::<Receipt>(
             runtime.clone(),
             Recover(Ok(42)),
             now + Duration::from_secs(61),
@@ -195,7 +195,7 @@ async fn missing_claim_identifies_the_gap_in_retained_history() {
         panic!("expected a new dispatch");
     };
 
-    run_claim(runtime.clone(), Submit, SystemTime::now()).await;
+    run_claim::<Receipt>(runtime.clone(), Submit, SystemTime::now()).await;
 
     // Simulate a partial read without modifying any persisted events.
     sqlx::query("CREATE TEMP VIEW events AS SELECT * FROM main.events WHERE sequence <> 2")
@@ -227,10 +227,10 @@ async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
         };
 
         let now = SystemTime::now();
-        run_claim(runtime, Submit, now).await;
+        run_claim::<Receipt>(runtime, Submit, now).await;
 
         let restarted = JobRuntime::build(backend).await.unwrap();
-        run_claim(
+        run_claim::<Receipt>(
             restarted.clone(),
             Recover(verdict),
             now + Duration::from_secs(61),
@@ -280,20 +280,22 @@ impl Job for Candidate {
 
     fn perform(
         &self,
-        _: &JobContext,
+        ctx: &JobContext,
         value: &Self::Input,
     ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<InvalidReceipt>>> + Send
     {
+        assert!(ctx.is_first_execution(), "recovery must not resubmit");
         std::future::ready(Ok(JobOutcome::Done(value.clone())))
     }
 
     fn check(
         &self,
-        _: &JobContext,
-        _: &Self::Input,
+        ctx: &JobContext,
+        value: &Self::Input,
     ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<InvalidReceipt>>> + Send
     {
-        std::future::poll_fn(|_| panic!("only the initial claim should run"))
+        assert!(!ctx.is_first_execution(), "a new operation must run first");
+        std::future::ready(Ok(JobStatus::Completed(value.clone())))
     }
 }
 
@@ -345,21 +347,40 @@ async fn check_settlement(
         }
     });
 
-    timeout(Duration::from_secs(5), monitor.run_with_signal(async {
-            let result = receive.recv().await.unwrap();
-            if matches!(expected, DispatchStatus::Pending) {
-                let error = result.expect("worker reported success");
-                assert!(matches!(
-                    error.downcast_ref::<WorkerSettlementError>(),
-                    Some(WorkerSettlementError::InvalidVerdict { job_id, .. }) if *job_id == JobId::for_job::<Candidate>(&job.id).unwrap()
-                ), "{error:?}");
-            } else {
-                assert!(result.is_none(), "worker failed: {result:?}");
-            }
-            Ok::<(), std::io::Error>(())
-        })).await.unwrap().unwrap();
-    let recovered = runtime.load::<Candidate>(&9).await.unwrap().unwrap();
+    let pending = matches!(expected, DispatchStatus::Pending);
+    let signal = async {
+        let result = receive.recv().await.unwrap();
+        if pending {
+            let error = result.expect("worker reported success");
+            let stream = JobId::for_job::<Candidate>(&job.id).unwrap();
+            assert!(
+                matches!(error.downcast_ref::<WorkerSettlementError>(),
+                    Some(WorkerSettlementError::InvalidVerdict { job_id, .. }) if *job_id == stream),
+                "{error:?}"
+            );
+        } else {
+            assert!(result.is_none(), "worker failed: {result:?}");
+        }
+
+        Ok::<(), std::io::Error>(())
+    };
+
+    timeout(Duration::from_secs(5), monitor.run_with_signal(signal))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let recovered = runtime.load::<Candidate>(&job.id).await.unwrap().unwrap();
     assert_eq!(recovered.status, expected);
+
+    if pending {
+        let repaired = serde_json::json!({"receipt": 42});
+        let after_expiry = SystemTime::now() + Duration::from_secs(60);
+        run_claim::<Candidate>(runtime.clone(), repaired.clone(), after_expiry).await;
+
+        let recovered = runtime.load::<Candidate>(&job.id).await.unwrap().unwrap();
+        assert_eq!(recovered.status, DispatchStatus::Succeeded(repaired));
+    }
 }
 
 #[tokio::test]
