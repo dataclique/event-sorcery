@@ -328,7 +328,7 @@ mod tests {
     use super::*;
     use event_sorcery::{
         CompactionPolicy, JobClaimResult, JobId, JobRuntime, JobSeed, JobStoreError,
-        ReconcileError, SnapshotUpdate,
+        ReconcileError, SnapshotUpdate, WorkerName,
     };
 
     use crate::SqliteBackend;
@@ -909,7 +909,12 @@ mod tests {
     async fn job_operations_preserve_the_existing_claim_protocol() {
         let engine = Engine::new(create_test_pool().await.unwrap());
         let id = JobId::new();
-        let seed = JobSeed::new(id, "engine-test", serde_json::json!({"value": 42}), 1_000);
+        let seed = JobSeed::new(
+            id.clone(),
+            "engine-test",
+            serde_json::json!({"value": 42}),
+            1_000,
+        );
         engine
             .enqueue_job(seed.event().unwrap(), seed.queue_payload().unwrap())
             .await
@@ -921,7 +926,13 @@ mod tests {
         .await
         .unwrap();
         let outcome = jobs
-            .claim_job(id, "engine-test-worker", 1_000, 30_000, 50)
+            .claim_job(
+                id.clone(),
+                WorkerName::new("engine-test-worker"),
+                1_000,
+                30_000,
+                50,
+            )
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = outcome else {
@@ -979,7 +990,7 @@ mod tests {
         let job_id = JobId::new();
         let request = CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(
             JobSeed::new(
-                job_id,
+                job_id.clone(),
                 "haskell-test",
                 serde_json::json!([0, 1, 255]),
                 1_000,
@@ -1019,7 +1030,12 @@ mod tests {
         };
         let job_id = JobId::new();
         let request = CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(
-            JobSeed::new(job_id, "haskell-test", serde_json::json!([]), i64::MAX),
+            JobSeed::new(
+                job_id.clone(),
+                "haskell-test",
+                serde_json::json!([]),
+                i64::MAX,
+            ),
         );
 
         let error = engine.commit(request).await.unwrap_err();

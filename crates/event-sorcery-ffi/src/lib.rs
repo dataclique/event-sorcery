@@ -25,10 +25,10 @@ use url::form_urlencoded;
 #[cfg(test)]
 use event_sorcery::CommitRequest;
 use event_sorcery::{
-    CompactionPolicy, DeadReason, EngineError, JobClaimHandle, JobClaimResult, JobId,
+    CompactionPolicy, DeadReason, EngineError, JobClaimHandle, JobClaimResult, JobId, JobKind,
     JobLeaseResult, JobRuntime, JobRuntimeError, JobSeed, JobSettlementResult, JobStoreError,
     OpaqueCommitRequest, OpaqueProposedEvent, OpaqueStoredEvent, ReconcileError,
-    SchemaReconciliation, SchemaTarget, StreamIdentity, decode_opaque_payload,
+    SchemaReconciliation, SchemaTarget, StreamIdentity, WorkerName, decode_opaque_payload,
     encode_opaque_payload,
 };
 use sqlite_es::{Engine, SnapshotWrite, SqliteBackend, SqliteJobError};
@@ -703,12 +703,12 @@ pub unsafe extern "C" fn es_job_enqueue(
         lease
             .inner
             .runtime
-            .block_on(
-                lease
-                    .inner
-                    .jobs
-                    .enqueue_job_payload(job_id, kind, payload, run_at_ms),
-            )
+            .block_on(lease.inner.jobs.enqueue_raw(
+                job_id.clone(),
+                JobKind::new(kind),
+                payload,
+                run_at_ms,
+            ))
             .map_err(|error| job_runtime_error(job_id, error))
     })
 }
@@ -755,7 +755,12 @@ pub unsafe extern "C" fn es_job_poll(
         let jobs = lease
             .inner
             .runtime
-            .block_on(lease.inner.jobs.poll_jobs(&kind, now_ms, limit))
+            .block_on(
+                lease
+                    .inner
+                    .jobs
+                    .poll_jobs(&JobKind::new(kind), now_ms, limit),
+            )
             .map_err(|error| AbiError::JobRuntime(Box::new(error)))?;
         unsafe { out_jobs.write(encode_response(&(1_u8, jobs))?) };
         Ok(())
@@ -809,13 +814,13 @@ pub unsafe extern "C" fn es_job_claim(
             .inner
             .runtime
             .block_on(lease.inner.jobs.claim_job(
-                job_id,
-                &worker_name,
+                job_id.clone(),
+                WorkerName::new(worker_name),
                 now_ms,
                 lease_ms,
                 max_claims,
             ))
-            .map_err(|error| job_runtime_error(job_id, error))?;
+            .map_err(|error| job_runtime_error(job_id.clone(), error))?;
         let wire: JobClaimWire = match result {
             JobClaimResult::Claimed(claimed) => {
                 let attempt = claimed.handle.attempt();
@@ -841,12 +846,12 @@ pub unsafe extern "C" fn es_job_claim(
                 )
             }
             JobClaimResult::Abandoned => {
-                lease.inner.retire_expired_claims(job_id, now_ms);
+                lease.inner.retire_expired_claims(&job_id, now_ms);
                 (1, 1, None, None, None, None)
             }
             JobClaimResult::Contended => (1, 2, None, None, None, None),
             JobClaimResult::Skipped => {
-                lease.inner.retire_expired_claims(job_id, now_ms);
+                lease.inner.retire_expired_claims(&job_id, now_ms);
                 (1, 3, None, None, None, None)
             }
         };
@@ -1199,12 +1204,12 @@ impl StoreInner {
     /// Drops this job's lapsed tokens once the durable queue has shown that
     /// nothing is executing under them, which a re-claim answering `Abandoned`
     /// or `Skipped` establishes.
-    fn retire_expired_claims(&self, job_id: JobId, now_ms: i64) {
+    fn retire_expired_claims(&self, job_id: &JobId, now_ms: i64) {
         self.claims
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retained
-            .retain(|_, claim| claim.handle.job_id() != job_id || !claim.is_expired(now_ms));
+            .retain(|_, claim| claim.handle.job_id() != *job_id || !claim.is_expired(now_ms));
     }
 
     fn retire_claim(&self, token: ClaimToken) {
@@ -4476,9 +4481,9 @@ mod tests {
         lease
             .inner
             .runtime
-            .block_on(lease.inner.jobs.enqueue_job_payload(
+            .block_on(lease.inner.jobs.enqueue_raw(
                 job_id.parse::<JobId>().unwrap(),
-                "ffi-test".to_string(),
+                JobKind::new("ffi-test"),
                 serde_json::json!({ "recipient": "ffi", "attempts": 3 }),
                 1_000,
             ))
@@ -4663,12 +4668,12 @@ mod tests {
     fn unknown_settlement_preserves_job_identity_without_exposing_the_driver_error() {
         let job_id = JobId::new();
         let failure = JobRuntimeError::<std::io::Error>::SettlementUnknown {
-            job_id,
+            job_id: job_id.clone(),
             source: Box::new(std::io::Error::other("private driver detail")),
         };
         let mut error = empty_buffer();
         assert_eq!(
-            write_error(&raw mut error, job_runtime_error(job_id, failure)),
+            write_error(&raw mut error, job_runtime_error(job_id.clone(), failure)),
             8
         );
         assert_eq!(

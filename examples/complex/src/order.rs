@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobOutcome, Label, Never, Nil, Reconciliation, fx,
+    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobStatus, Never, Nil, fx,
 };
 
 use crate::inventory::Sku;
@@ -151,8 +151,7 @@ pub struct SendOrderConfirmation {
     pub quantity: u32,
 }
 
-/// Dependency bundle the worker injects (alongside the origin store, via
-/// `JobInput`). A real app would hold an email/SMS client; here it prints.
+/// Worker dependency. A real app would hold an email/SMS client; here it prints.
 #[derive(Clone, Default)]
 pub struct Confirmer;
 
@@ -160,20 +159,11 @@ impl Job for SendOrderConfirmation {
     type Input = Confirmer;
     type Output = ();
     type Error = Never;
-    type Origin = Order;
+    type Id = OrderId;
 
-    const WORKER_NAME: &'static str = "send-order-confirmation";
     const KIND: &'static str = "send-order-confirmation";
 
-    fn label(&self) -> Label {
-        Label::new(format!("send-order-confirmation:{}", self.item))
-    }
-
-    fn origin_id(&self) -> OrderId {
-        self.order
-    }
-
-    fn submit(
+    fn perform(
         &self,
         _ctx: &JobContext,
         _input: &Confirmer,
@@ -187,14 +177,14 @@ impl Job for SendOrderConfirmation {
         })
     }
 
-    fn reconcile(
+    fn check(
         &self,
         _ctx: &JobContext,
         _input: &Confirmer,
-    ) -> impl Future<Output = Result<Reconciliation<()>, JobFailure<Never>>> + Send {
+    ) -> impl Future<Output = Result<JobStatus<()>, JobFailure<Never>>> + Send {
         // A duplicate confirmation email is tolerable; treat an unknown fate
         // as settled.
-        ready(Ok(Reconciliation::Settled(())))
+        ready(Ok(JobStatus::Completed(())))
     }
 }
 
@@ -331,7 +321,7 @@ mod tests {
     fn placed(order: OrderId, job_id: JobId, quantity: u32) -> Vec<OrderEvent> {
         vec![
             OrderEvent::Dispatch(DispatchEvent::Dispatched {
-                job_id,
+                job_id: job_id.clone(),
                 job: SendOrderConfirmation {
                     order,
                     item: widgets(),
@@ -356,7 +346,7 @@ mod tests {
         let job_id = JobId::new();
         TestHarness::<Order>::new()
             .given(vec![OrderEvent::Dispatch(DispatchEvent::Dispatched {
-                job_id,
+                job_id: job_id.clone(),
                 job: SendOrderConfirmation {
                     order: OrderId(1),
                     item: widgets(),
@@ -364,7 +354,7 @@ mod tests {
                 },
             })])
             .when(OrderCommand::Settle(
-                event_sorcery::DispatchOutcome::simulated_confirmed(job_id, (), 1),
+                event_sorcery::DispatchOutcome::simulated_confirmed(job_id.clone(), (), 1),
             ))
             .await
             .then_expect_events(&[OrderEvent::Dispatch(DispatchEvent::Confirmed(

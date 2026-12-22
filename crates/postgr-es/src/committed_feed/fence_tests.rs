@@ -35,7 +35,7 @@ async fn fenced_snapshot_clear_requires_complete_retained_history(pool: PgPool) 
     let repository = PostgresEventRepository { pool: pool.clone() };
     let job = JobId::new();
     repository
-        .enqueue(JobSeed::new(job, "fixture", json!({}), 0))
+        .enqueue(JobSeed::new(job.clone(), "fixture", json!({}), 0))
         .await
         .unwrap();
     sqlx::query("UPDATE public.snapshots SET aggregate_id = $1 WHERE aggregate_id = 'missing'")

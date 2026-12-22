@@ -1926,9 +1926,14 @@ mod tests {
         provision(&pool).await;
         let repository = crate::PostgresEventRepository { pool: pool.clone() };
         let jobs = std::array::from_fn::<_, 2, _>(|_| event_sorcery::JobId::new());
-        for job in jobs {
+        for job in &jobs {
             repository
-                .enqueue(event_sorcery::JobSeed::new(job, "fixture", json!({}), 0))
+                .enqueue(event_sorcery::JobSeed::new(
+                    job.clone(),
+                    "fixture",
+                    json!({}),
+                    0,
+                ))
                 .await
                 .unwrap();
         }
@@ -1943,7 +1948,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        for (job, position, predecessor) in [(jobs[0], 2_i64, None), (jobs[1], 9, Some(2_i64))] {
+        for (job, position, predecessor) in [
+            (jobs[0].clone(), 2_i64, None),
+            (jobs[1].clone(), 9, Some(2_i64)),
+        ] {
             let affected = sqlx::query(
                 "INSERT INTO committed_events
                     (generation, position, predecessor, aggregate_type, aggregate_id, sequence)
@@ -3198,9 +3206,14 @@ mod tests {
         provision(&pool).await;
         let repository = crate::PostgresEventRepository { pool: pool.clone() };
         let jobs = std::array::from_fn::<_, 3, _>(|_| event_sorcery::JobId::new());
-        for job in jobs {
+        for job in &jobs {
             repository
-                .enqueue(event_sorcery::JobSeed::new(job, "fixture", json!({}), 0))
+                .enqueue(event_sorcery::JobSeed::new(
+                    job.clone(),
+                    "fixture",
+                    json!({}),
+                    0,
+                ))
                 .await
                 .unwrap();
         }
@@ -3226,14 +3239,14 @@ mod tests {
             .execute(&pool)
         };
         assert_eq!(
-            add_reference(jobs[0], 2, None)
+            add_reference(jobs[0].clone(), 2, None)
                 .await
                 .unwrap()
                 .rows_affected(),
             1
         );
         assert_eq!(
-            add_reference(jobs[1], 9, Some(2))
+            add_reference(jobs[1].clone(), 9, Some(2))
                 .await
                 .unwrap()
                 .rows_affected(),
@@ -3279,7 +3292,7 @@ mod tests {
         drop(adapter);
 
         assert_eq!(
-            add_reference(jobs[2], 21, Some(9))
+            add_reference(jobs[2].clone(), 21, Some(9))
                 .await
                 .unwrap()
                 .rows_affected(),

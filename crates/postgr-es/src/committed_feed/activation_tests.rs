@@ -6,7 +6,7 @@ use sqlx::postgres::PgPoolOptions;
 use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    CommittedHead, CommittedReadError, EventBackend, HistoryFault, JobId, JobSeed,
+    CommittedHead, CommittedReadError, EventBackend, HistoryFault, JobId, JobKind, JobSeed,
 };
 
 use super::tests::{provision_committed_job_feed, wait_for_blocker};
@@ -206,7 +206,7 @@ async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
         CommittedHead::Empty { generation }
     );
     let job = JobId::new();
-    let seed = JobSeed::new(job, "fixture", json!({}), 0);
+    let seed = JobSeed::new(job.clone(), "fixture", json!({}), 0);
     backend
         .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
         .await
@@ -246,7 +246,9 @@ async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(
-        jobs.poll_jobs("fixture", 0, 10).await.unwrap(),
+        jobs.poll_jobs(&JobKind::new("fixture"), 0, 10)
+            .await
+            .unwrap(),
         [job.to_string()]
     );
     let protected: bool = sqlx::query_scalar(
@@ -437,7 +439,7 @@ async fn migrated_non_feed_store_accepts_existing_application_writer(pool: PgPoo
     };
     let job = JobId::new();
     let result = repository
-        .enqueue(JobSeed::new(job, "legacy-writer", json!({}), 0))
+        .enqueue(JobSeed::new(job.clone(), "legacy-writer", json!({}), 0))
         .await;
     result.unwrap();
     let count: i64 =

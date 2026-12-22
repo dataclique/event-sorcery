@@ -237,15 +237,17 @@ async fn reader_cannot_checkpoint_past_a_writer_paused_at_commit(pool: PgPool) {
     let empty = reader.committed_head().await.unwrap();
     let first = JobId::new();
     let second = JobId::new();
+    let first_id = first.clone();
     let first_write = tokio::spawn(async move {
         first_writer
-            .enqueue(JobSeed::new(first, "first", json!({}), 0))
+            .enqueue(JobSeed::new(first_id, "first", json!({}), 0))
             .await
     });
     wait_for_blocker(&pool, first_pid, gate_pid).await;
+    let second_id = second.clone();
     let second_write = tokio::spawn(async move {
         second_writer
-            .enqueue(JobSeed::new(second, "second", json!({}), 0))
+            .enqueue(JobSeed::new(second_id, "second", json!({}), 0))
             .await
     });
     wait_for_blocker(&pool, second_pid, first_pid).await;
@@ -333,9 +335,10 @@ async fn cancelling_enqueue_before_commit_leaves_no_visible_feed_update(pool: Pg
         .unwrap();
     let (writer, writer_pid) = single_connection_writer(&pool).await;
     let job = JobId::new();
+    let cancelled = job.clone();
     let write = tokio::spawn(async move {
         writer
-            .enqueue(JobSeed::new(job, "cancelled", json!({}), 0))
+            .enqueue(JobSeed::new(cancelled, "cancelled", json!({}), 0))
             .await
     });
     wait_for_blocker(&pool, writer_pid, gate_pid).await;
@@ -350,7 +353,7 @@ async fn cancelling_enqueue_before_commit_leaves_no_visible_feed_update(pool: Pg
     // did not leave an event, feed reference, or queue row behind.
     timeout(
         Duration::from_secs(5),
-        reader.enqueue(JobSeed::new(job, "replacement", json!({}), 0)),
+        reader.enqueue(JobSeed::new(job.clone(), "replacement", json!({}), 0)),
     )
     .await
     .unwrap()

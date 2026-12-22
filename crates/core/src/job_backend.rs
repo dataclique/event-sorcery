@@ -1,14 +1,13 @@
 //! Storage contract for atomic commands and durable job operations.
 
-use std::future::Future;
-
 use cqrs_es::persist::{PersistedEventRepository, SerializedEvent};
+use std::future::Future;
 
 use crate::{ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, LeaseRenewal};
 
 /// A complete event-sorcery backend.
 ///
-/// Beyond the cqrs-es event repository, it exposes exactly two job-shaped
+/// Beyond the event repository, it exposes two job-shaped
 /// primitives that serialize queue ownership decisions with their writes:
 /// [`claim`](Self::claim) and [`renew`](Self::renew). The event stream owns the
 /// claim and its deadline; the queue is derived from that stream.
@@ -65,7 +64,7 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
     /// `payload`, no lease) in the backend's OWN transaction -- for enqueues from
     /// reactors, pollers, job-chains, and startup, which have no command commit to
     /// ride. A uniqueness violation on the event (the `view_id` already has a
-    /// stream) surfaces as the backend error; callers mint a fresh id per enqueue.
+    /// stream) surfaces as the backend error; independent dispatch recovers the winner by ID.
     fn enqueue(
         &self,
         event: SerializedEvent,

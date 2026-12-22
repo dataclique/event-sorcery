@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 
-use event_sorcery::{
-    Clock, JobInput, JobRuntime, JobWorkerConfig, StoreBuilder, build_supervised_worker,
-};
+use event_sorcery::{DispatchResult, DispatchStatus, JobRuntime, worker};
 
 mod support_ticket;
 
@@ -30,12 +28,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let pool = SqlitePool::connect(":memory:").await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    let (store, projection) =
-        StoreBuilder::<SupportTicket, _>::with_backend(sqlite_es::SqliteBackend {
-            pool: pool.clone(),
-        })
-        .build()
-        .await?;
+    let backend = sqlite_es::SqliteBackend { pool: pool.clone() };
+    let runtime = JobRuntime::build(backend.clone()).await?;
+    let (store, projection) = runtime.store::<SupportTicket>().build().await?;
 
     // Callers stamp the timestamp onto the command (handlers take no services).
     let now = chrono::Utc::now();
@@ -83,27 +78,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
         closing.iter().map(|(id, _)| id).collect::<Vec<_>>()
     );
 
-    // The worker input bundles the notifier with the origin store the
-    // framework delivers verdicts through. A standalone job (ADR-0007) rides
-    // the same runtime with a plain input.
-    let runtime = JobRuntime::build(sqlite_es::SqliteBackend { pool: pool.clone() }).await?;
-    runtime.enqueue(SweepStaleTickets).await?;
-
-    let config = JobWorkerConfig {
-        poll_interval: Duration::from_millis(25),
-        ..JobWorkerConfig::default()
+    let sweep_id = 1;
+    let DispatchResult::Created(sweep) = runtime.dispatch(sweep_id, SweepStaleTickets).await?
+    else {
+        return Err("expected a new sweep".into());
     };
-    let monitor = build_supervised_worker!(runtime, config, Clock::system(), {
-        NotifyClosed => JobInput::<NotifyClosed>::new(Notifier, store.clone()),
-        SweepStaleTickets => (),
-    });
+    let DispatchResult::Existing(retry) = runtime.dispatch(sweep_id, SweepStaleTickets).await?
+    else {
+        return Err("duplicate sweep".into());
+    };
+    assert_eq!(sweep.id, sweep_id);
+    assert_eq!(retry.id, sweep_id);
+
+    let monitor = worker! { NotifyClosed => Notifier, SweepStaleTickets }(runtime.clone());
     let worker = tokio::spawn(monitor.run());
 
     println!("running the job worker until the close settles...");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let ticket = store.load(&billing).await?.ok_or("billing missing")?;
-        if ticket.status == Status::Closed {
+        let dispatch = runtime
+            .load::<SweepStaleTickets>(&sweep_id)
+            .await?
+            .ok_or("sweep missing")?;
+        if ticket.status == Status::Closed && dispatch.status == DispatchStatus::Succeeded(()) {
             break;
         }
         if Instant::now() > deadline {
@@ -112,6 +110,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     worker.abort();
+
+    let restarted = JobRuntime::build(backend).await?;
+    let recovered = restarted
+        .load::<SweepStaleTickets>(&sweep_id)
+        .await?
+        .ok_or("sweep missing after restart")?;
+    assert_eq!(recovered.id, sweep.id);
+    assert_eq!(recovered.status, DispatchStatus::Succeeded(()));
 
     let closed = projection.filter(STATUS, &Status::Closed).await?;
     println!(

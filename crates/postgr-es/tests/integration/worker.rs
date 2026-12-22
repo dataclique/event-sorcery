@@ -18,28 +18,36 @@ use tokio::{
 };
 
 use event_sorcery::{
-    Clock, DeadReason, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
-    JobRuntimeError, JobSettlementResult, JobWorkerConfig, Label, PersistenceBackend,
-    StandaloneJob, build_supervised_worker,
+    Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
+    JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig, Never,
+    PersistenceBackend, WorkerName, build_supervised_worker,
 };
 use postgr_es::PostgresBackend;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[error("probe channel closed")]
+struct ChannelClosed;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct WorkerProbe {
     value: Cell<u32>,
 }
 
-impl StandaloneJob for WorkerProbe {
+impl Job for WorkerProbe {
     type Input = mpsc::UnboundedSender<(JobId, u32)>;
     type Output = Cell<u32>;
-    type Error = mpsc::error::SendError<(JobId, u32)>;
+    type Error = ChannelClosed;
 
-    const WORKER_NAME: &'static str = "postgres-worker-probe";
     const KIND: &'static str = "postgres-worker-probe";
-    const TERMINAL_FAILURE_MSG: &'static str = "PostgreSQL worker probe failed";
 
-    fn label(&self) -> Label {
-        Label::new(Self::KIND)
+    type Id = Never;
+
+    fn check(
+        &self,
+        _: &JobContext,
+        _: &Self::Input,
+    ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send {
+        ready(Ok(JobStatus::NotStarted))
     }
 
     fn perform(
@@ -51,7 +59,7 @@ impl StandaloneJob for WorkerProbe {
         let value = self.value.get();
         ready(match input.send((context.job_id(), value)) {
             Ok(()) => Ok(JobOutcome::Done(Cell::new(value))),
-            Err(error) => Err(JobFailure::Terminal(error)),
+            Err(_) => Err(JobFailure::Terminal(ChannelClosed)),
         })
     }
 }
@@ -67,12 +75,17 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
         })
         .await
         .unwrap();
+
     let job_key = job_id.to_string();
     let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
 
-    let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::system(), {
-        WorkerProbe => sender
-    });
+    let monitor = build_supervised_worker!(
+        runtime,
+        JobWorkerConfig::default(),
+        Clock::system(),
+        { WorkerProbe => sender }
+    );
+
     let stop_after_acknowledgement = async {
         loop {
             let status: String =
@@ -81,12 +94,14 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
                     .fetch_one(&pool)
                     .await
                     .unwrap();
+
             if status == "done" {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
+
     timeout(
         Duration::from_secs(5),
         monitor.run_with_signal(stop_after_acknowledgement),
@@ -95,7 +110,7 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
     .expect("native worker must durably acknowledge the job")
     .unwrap();
 
-    assert_eq!(received.try_recv().unwrap(), (job_id, 7));
+    assert_eq!(received.try_recv().unwrap(), (job_id.clone(), 7));
     assert_eq!(
         event_types(&pool, job_id).await.unwrap(),
         ["JobEnqueued", "JobClaimed", "JobSucceeded"]
@@ -106,6 +121,7 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .unwrap();
+
     assert_eq!(checkpoint, (3, None));
 }
 
@@ -118,21 +134,28 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     let lease_ms = 1_000;
     let job_id = JobId::new();
     original
-        .enqueue_job_payload(
-            job_id,
-            WorkerProbe::KIND.to_owned(),
+        .enqueue_raw(
+            job_id.clone(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
         .await
         .unwrap();
     let JobClaimResult::Claimed(first) = original
-        .claim_job(job_id, "original", run_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("original"),
+            run_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected initial claim");
     };
+
     let retry_at = run_at + 10_000;
     assert_eq!(
         original
@@ -147,31 +170,40 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .unwrap();
+
     let restarted_backend = PostgresBackend {
         pool: restarted_pool,
     };
+
     let restarted = JobRuntime::build(restarted_backend.clone()).await.unwrap();
     assert_eq!(
         restarted
-            .poll_jobs(WorkerProbe::KIND, retry_at - 1, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), retry_at - 1, 10)
             .await
             .unwrap(),
         Vec::<String>::new()
     );
     assert_eq!(
         restarted
-            .poll_jobs(WorkerProbe::KIND, retry_at, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), retry_at, 10)
             .await
             .unwrap(),
         [job_id.to_string()]
     );
     let JobClaimResult::Claimed(retry) = restarted
-        .claim_job(job_id, "retry", retry_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("retry"),
+            retry_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected retry claim");
     };
+
     assert_eq!(retry.handle.attempt(), 1);
     let defer_until = retry_at + 10_000;
     assert_eq!(
@@ -183,36 +215,50 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     );
     assert_eq!(
         restarted
-            .poll_jobs(WorkerProbe::KIND, defer_until - 1, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), defer_until - 1, 10)
             .await
             .unwrap(),
         Vec::<String>::new()
     );
     let JobClaimResult::Claimed(stale) = restarted
-        .claim_job(job_id, "deferred", defer_until, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("deferred"),
+            defer_until,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected deferred claim");
     };
+
     assert_eq!(stale.handle.attempt(), 1);
 
     let reclaimer = JobRuntime::build(restarted_backend.clone()).await.unwrap();
     assert_eq!(
         reclaimer
-            .poll_jobs(WorkerProbe::KIND, defer_until + lease_ms, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), defer_until + lease_ms, 10)
             .await
             .unwrap(),
         Vec::<String>::new()
     );
     let reclaim_at = defer_until + lease_ms + 1;
     let JobClaimResult::Claimed(current) = reclaimer
-        .claim_job(job_id, "reclaimer", reclaim_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("reclaimer"),
+            reclaim_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected expired claim to be reclaimed");
     };
+
     assert_eq!(current.handle.attempt(), 1);
     assert_eq!(
         restarted.acknowledge_job(stale.handle).await.unwrap(),
@@ -226,7 +272,11 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     let completed = JobRuntime::build(restarted_backend).await.unwrap();
     assert_eq!(
         completed
-            .poll_jobs(WorkerProbe::KIND, reclaim_at + lease_ms + 1, 10)
+            .poll_jobs(
+                &JobKind::new(WorkerProbe::KIND),
+                reclaim_at + lease_ms + 1,
+                10
+            )
             .await
             .unwrap(),
         Vec::<String>::new()
@@ -253,42 +303,52 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .unwrap();
+
     let backend = PostgresBackend {
         pool: writer_pool.clone(),
     };
+
     backend.bootstrap_persistence().await.unwrap();
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let job_id = JobId::new();
     let run_at = 1_700_000_000_000_i64;
     let lease_ms = 1_000;
     runtime
-        .enqueue_job_payload(
-            job_id,
-            WorkerProbe::KIND.to_owned(),
+        .enqueue_raw(
+            job_id.clone(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id, "interrupted", run_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("interrupted"),
+            run_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected initial claim");
     };
 
-    let canonical_before = event_types(&pool, job_id).await.unwrap();
+    let canonical_before = event_types(&pool, job_id.clone()).await.unwrap();
     assert_eq!(canonical_before, ["JobEnqueued", "JobClaimed"]);
     let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&writer_pool)
         .await
         .unwrap();
+
     let mut blocker = pool.begin().await.unwrap();
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await
         .unwrap();
+
     install_success_blocker(&pool).await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
         .execute(&mut *blocker)
@@ -296,7 +356,10 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
         .unwrap();
     let mut pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
     tokio::select! {
-        blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+        blocked = timeout(
+            Duration::from_secs(5),
+            Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid)),
+        ) => {
             blocked.expect("settlement must reach its success-event insert").unwrap();
         },
         result = &mut pending => {
@@ -319,17 +382,28 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
     .await
     .unwrap()
     .unwrap();
+
     assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
-    assert_eq!(event_types(&pool, job_id).await.unwrap(), canonical_before);
+    assert_eq!(
+        event_types(&pool, job_id.clone()).await.unwrap(),
+        canonical_before
+    );
 
     let restarted = JobRuntime::build(backend).await.unwrap();
     let JobClaimResult::Claimed(reclaimed) = restarted
-        .claim_job(job_id, "recovered", run_at + lease_ms + 1, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("recovered"),
+            run_at + lease_ms + 1,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected the interrupted job to be reclaimed after lease expiry");
     };
+
     assert_eq!(reclaimed.handle.attempt(), 0);
     assert!(!reclaimed.handle.is_first_execution());
     assert_eq!(
@@ -356,9 +430,11 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .unwrap();
+
     let backend = PostgresBackend {
         pool: writer_pool.clone(),
     };
+
     backend.bootstrap_persistence().await.unwrap();
     let runtime = JobRuntime::build(backend).await.unwrap();
     let run_at = 1_700_000_000_000_i64;
@@ -366,9 +442,9 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
     let lease_ms = 30_000;
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
-            job_id,
-            WorkerProbe::KIND.to_owned(),
+        .enqueue_raw(
+            job_id.clone(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
@@ -379,11 +455,13 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
         .fetch_one(&writer_pool)
         .await
         .unwrap();
+
     let mut blocker = pool.begin().await.unwrap();
     let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await
         .unwrap();
+
     sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
         .execute(&mut *blocker)
         .await
@@ -403,6 +481,7 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
             }
         }
     });
+
     let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
     let config = JobWorkerConfig {
         max_concurrency: 1,
@@ -410,15 +489,19 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
         renew_interval: Duration::from_millis(25),
         ..JobWorkerConfig::default()
     };
+
     let monitor = build_supervised_worker!(runtime, config, clock, { WorkerProbe => sender });
     let mut worker = Box::pin(monitor.run());
     tokio::select! {
-        blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+        blocked = timeout(
+            Duration::from_secs(5),
+            Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid)),
+        ) => {
             blocked.expect("worker must reach its success-event insert").unwrap();
         },
         result = &mut worker => panic!("worker exited before acknowledgement blocked: {result:?}"),
     }
-    assert_eq!(received.try_recv().unwrap(), (job_id, 7));
+    assert_eq!(received.try_recv().unwrap(), (job_id.clone(), 7));
     // Only the spawned renewer is polled now. The only writer connection is
     // still occupied by acknowledgement, so the renewal cannot send SQL.
     advance_clock.store(true, Ordering::Relaxed);
@@ -434,6 +517,7 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
             .fetch_one(&writer_pool)
             .await
             .unwrap();
+
     assert_eq!(
         lease_until,
         run_at + lease_ms,
@@ -452,9 +536,11 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .unwrap();
+
     let backend = PostgresBackend {
         pool: writer_pool.clone(),
     };
+
     backend.bootstrap_persistence().await.unwrap();
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let observer = JobRuntime::build(backend).await.unwrap();
@@ -463,21 +549,28 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
     let job_id = JobId::new();
     let job_key = job_id.to_string();
     runtime
-        .enqueue_job_payload(
-            job_id,
-            WorkerProbe::KIND.to_owned(),
+        .enqueue_raw(
+            job_id.clone(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id, "interrupted", run_at, lease_ms, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("interrupted"),
+            run_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected initial claim");
     };
+
     sqlx::raw_sql(
         "CREATE FUNCTION hold_settled_queue_row() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -495,23 +588,28 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
         .fetch_one(&writer_pool)
         .await
         .unwrap();
+
     let mut blocker = pool.begin().await.unwrap();
     let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await
         .unwrap();
+
     sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
         .execute(&mut *blocker)
         .await
         .unwrap();
     let mut pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
     tokio::select! {
-        blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+        blocked = timeout(
+            Duration::from_secs(5),
+            Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid)),
+        ) => {
             blocked.expect("settlement must reach the queue update").unwrap();
         },
         result = &mut pending => panic!("settlement returned before blocking: {result:?}"),
     }
-    let events_while_blocked = event_types(&pool, job_id).await.unwrap();
+    let events_while_blocked = event_types(&pool, job_id.clone()).await.unwrap();
     pending.abort();
     assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
     blocker.rollback().await.unwrap();
@@ -524,9 +622,10 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
     .fetch_one(&writer_pool)
     .await
     .unwrap();
+
     assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
     assert_eq!(
-        event_types(&pool, job_id).await.unwrap(),
+        event_types(&pool, job_id.clone()).await.unwrap(),
         events_while_blocked
     );
 
@@ -537,13 +636,19 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
     let expired_at = run_at + lease_ms + 1;
     assert_eq!(
         observer
-            .poll_jobs(WorkerProbe::KIND, expired_at, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), expired_at, 10)
             .await
             .unwrap(),
         [job_key]
     );
     let JobClaimResult::Claimed(_) = observer
-        .claim_job(job_id, "recovered", expired_at, lease_ms, 10)
+        .claim_job(
+            job_id,
+            WorkerName::new("recovered"),
+            expired_at,
+            lease_ms,
+            10,
+        )
         .await
         .unwrap()
     else {
@@ -559,21 +664,28 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
     let run_at = 1_700_000_000_000_i64;
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
-            job_id,
-            WorkerProbe::KIND.to_owned(),
+        .enqueue_raw(
+            job_id.clone(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id, "settling", run_at, 1_000, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("settling"),
+            run_at,
+            1_000,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected an active claim");
     };
+
     sqlx::raw_sql(
         "CREATE FUNCTION reject_settlement_append() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -592,9 +704,11 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
         .acknowledge_job(claim.handle.clone())
         .await
         .unwrap_err();
+
     let JobRuntimeError::Aggregate(source) = failure else {
         panic!("expected a transient aggregate error, got {failure:?}");
     };
+
     let sql_error = source.downcast_ref::<sqlx::Error>().unwrap();
     assert_eq!(
         sql_error.as_database_error().unwrap().code().as_deref(),
@@ -623,21 +737,28 @@ async fn settlement_feed_fence_abort_preserves_the_database_error(pool: PgPool) 
     let run_at = 1_700_000_000_000_i64;
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
-            job_id,
-            WorkerProbe::KIND.to_owned(),
+        .enqueue_raw(
+            job_id.clone(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id, "settling", run_at, 1_000, 10)
+        .claim_job(
+            job_id.clone(),
+            WorkerName::new("settling"),
+            run_at,
+            1_000,
+            10,
+        )
         .await
         .unwrap()
     else {
         panic!("expected an active claim");
     };
+
     // A marked store must use the protected lock, even before activation.
     sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
         .execute(&pool)
@@ -659,11 +780,13 @@ async fn settlement_feed_fence_abort_preserves_the_database_error(pool: PgPool) 
     let Err(JobRuntimeError::Aggregate(source)) = outcome else {
         panic!("expected the original transaction error, got {outcome:?}");
     };
+
     let error = source
         .downcast_ref::<sqlx::Error>()
         .unwrap()
         .as_database_error()
         .unwrap();
+
     assert_eq!(error.code().as_deref(), Some("40001"));
     assert_eq!(error.message(), "fixture feed fence abort");
     assert_eq!(
@@ -679,21 +802,22 @@ async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) 
     let runtime = JobRuntime::build(backend).await.unwrap();
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
-            job_id,
-            WorkerProbe::KIND.to_owned(),
+        .enqueue_raw(
+            job_id.clone(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             1,
         )
         .await
         .unwrap();
     let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(job_id, "worker", 1, 30_000, 10)
+        .claim_job(job_id.clone(), WorkerName::new("worker"), 1, 30_000, 10)
         .await
         .unwrap()
     else {
         panic!("expected a live claim");
     };
+
     sqlx::query("DELETE FROM job_queue_projection WHERE view_id = $1")
         .bind(job_id.to_string())
         .execute(&pool)
@@ -779,11 +903,12 @@ async fn verify_settlement_failure_releases_slot(
             Duration::from_secs(3)
         }
     };
-    for (job_id, run_at) in [(rejected, 1), (next, 2)] {
+
+    for (job_id, run_at) in [(rejected.clone(), 1), (next.clone(), 2)] {
         runtime
-            .enqueue_job_payload(
+            .enqueue_raw(
                 job_id,
-                WorkerProbe::KIND.to_owned(),
+                JobKind::new(WorkerProbe::KIND),
                 serde_json::json!({"value": 7}),
                 run_at,
             )
@@ -795,13 +920,16 @@ async fn verify_settlement_failure_releases_slot(
         settlement_timeout: Duration::from_millis(250),
         ..JobWorkerConfig::default()
     };
+
     let monitor =
         build_supervised_worker!(runtime, config, Clock::system(), { WorkerProbe => sender });
+
     let completed_bodies = async {
-        assert_eq!(received.recv().await, Some((rejected, 7)));
+        assert_eq!(received.recv().await, Some((rejected.clone(), 7)));
         assert_eq!(received.recv().await, Some((next, 7)));
         Ok(())
     };
+
     timeout(
         deadline,
         Box::pin(monitor.run_with_signal(completed_bodies)),
@@ -843,6 +971,7 @@ async fn wait_for_success_block(
             .bind(blocker_pid)
             .fetch_one(pool)
             .await?;
+
         if waiting {
             return Ok(());
         }

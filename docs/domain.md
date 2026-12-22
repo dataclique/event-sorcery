@@ -68,13 +68,16 @@ storage and execution guarantees.
 
 - **Effect**: the command decision. `Effect::Events` records domain events;
   `Effect::Dispatch` starts one job and records its dispatch atomically.
-- **Job**: work requested by an origin entity. `DispatchedJob` tracks the
-  operation on the entity. `DispatchEvent` records its transitions and
-  `DispatchOutcome` carries the worker's verdict back to the origin.
-- **Standalone job**: work without an origin entity. A `StandaloneJob` runs
-  `perform`. Only enqueue work without an origin directly through `JobRuntime`.
-  Entity jobs also implement `StandaloneJob`, but require `Effect::Dispatch` so
-  the origin has a recorded request to settle.
+- **Job**: a durable operation. `perform` starts it and `check` determines the
+  outcome of an uncertain earlier attempt.
+- **Entity dispatch**: an entity starts a job with `Effect::Dispatch`.
+  `DispatchedJob` tracks it on the entity and `DispatchOutcome` carries the
+  recorded verdict back to that same entity.
+- **Independent dispatch**: a caller supplies a job and a `Job::Id` scoped to
+  `Job::KIND`. `JobRuntime::load` returns a `Dispatch` with the original job,
+  its ID and its `DispatchStatus`.
+- **Delivery-only claim**: authority to deliver a recorded entity verdict, not
+  to execute the operation again. The execution claim limit does not apply.
 - **Claim**: time-limited authority to execute and settle a job. Renewal extends
   that claim. Reclaim replaces it. Neither guarantees exactly-once execution of
   an external request.

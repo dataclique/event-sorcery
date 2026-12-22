@@ -14,9 +14,9 @@ use tokio::{sync::Notify, time::timeout};
 
 use event_sorcery::{
     Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
-    DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobInput, JobOutcome,
-    JobRuntime, JobWorkerConfig, Label, Nil, PersistenceBackend, Reconciliation, StoreBuilder,
-    build_supervised_worker, fx, jobs,
+    DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome,
+    JobRuntime, JobStatus, JobWorkerConfig, Nil, PersistenceBackend, build_supervised_worker, fx,
+    jobs,
 };
 use postgr_es::PostgresBackend;
 
@@ -135,20 +135,11 @@ impl Job for SubmitRequest {
     type Input = Arc<ExternalProbe>;
     type Output = u32;
     type Error = Rejected;
-    type Origin = Request;
+    type Id = u64;
 
-    const WORKER_NAME: &'static str = "submit-request";
     const KIND: &'static str = "submit-request";
 
-    fn label(&self) -> Label {
-        Label::new(<Self as Job>::KIND)
-    }
-
-    fn origin_id(&self) -> u64 {
-        self.origin
-    }
-
-    fn submit(
+    fn perform(
         &self,
         context: &JobContext,
         input: &Self::Input,
@@ -164,19 +155,19 @@ impl Job for SubmitRequest {
         }
     }
 
-    fn reconcile(
+    fn check(
         &self,
         context: &JobContext,
         input: &Self::Input,
-    ) -> impl Future<Output = Result<Reconciliation<u32>, JobFailure<Rejected>>> + Send {
+    ) -> impl Future<Output = Result<JobStatus<u32>, JobFailure<Rejected>>> + Send {
         if input.accepted_job.get() != Some(&context.job_id()) {
-            return ready(Ok(Reconciliation::NotSubmitted));
+            return ready(Ok(JobStatus::NotStarted));
         }
         let prior_checks = input.reconciliations.fetch_add(1, Ordering::Relaxed);
         ready(Ok(if prior_checks == 0 {
-            Reconciliation::Indeterminate(Duration::from_secs(10))
+            JobStatus::Unknown(Duration::from_secs(10))
         } else {
-            Reconciliation::Settled(42)
+            JobStatus::Completed(42)
         }))
     }
 }
@@ -185,10 +176,8 @@ impl Job for SubmitRequest {
 async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict(pool: PgPool) {
     let backend = PostgresBackend { pool: pool.clone() };
     backend.bootstrap_persistence().await.unwrap();
-    let origin = StoreBuilder::<Request, _>::with_backend(backend.clone())
-        .build()
-        .await
-        .unwrap();
+    let original = JobRuntime::build(backend.clone()).await.unwrap();
+    let origin = original.store::<Request>().build().await.unwrap();
     let origin_id = 7;
     origin
         .send(
@@ -201,9 +190,9 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     let DispatchedJob::InFlight { job_id } = request.submission else {
         panic!("expected a durable dispatch");
     };
+
     let job_key = job_id.to_string();
     let external = Arc::new(ExternalProbe::default());
-    let original = JobRuntime::build(backend.clone()).await.unwrap();
     // The test drops a worker, not its process. Any surviving renewal must
     // write the same deadline, so it cannot race the replacement's clock.
     let first_claim_at = SystemTime::now();
@@ -213,23 +202,29 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
         observed_clock.notify_one();
         first_claim_at.into()
     });
+
     let renew_interval = Duration::from_millis(25);
     let config = JobWorkerConfig {
         renew_interval,
         ..JobWorkerConfig::default()
     };
+
     let monitor = build_supervised_worker!(original, config, clock, {
-        SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
+        SubmitRequest => external.clone()
     });
+
     // Drop the worker after the fake service accepts the request, before it returns a verdict.
     timeout(Duration::from_secs(5), async {
         tokio::select! {
-            result = Box::pin(monitor.run()) => panic!("worker exited before acceptance: {result:?}"),
+            result = Box::pin(monitor.run()) => {
+                panic!("worker exited before acceptance: {result:?}")
+            }
             () = external.accepted.notified() => {},
         }
     })
     .await
     .expect("the original worker must reach the external submission");
+
     assert_eq!(external.accepted_job.get(), Some(&job_id));
     assert_eq!(external.submissions.load(Ordering::Relaxed), 1);
     // Drain the claim-time clock notification before checking for a renewal tick.
@@ -247,14 +242,20 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
             .fetch_one(&pool)
             .await
             .unwrap();
+
     assert_eq!(version, 2);
 
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let check_at =
         SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(lease_until).unwrap() + 1);
-    let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || check_at.into()), {
-        SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
-    });
+
+    let monitor = build_supervised_worker!(
+        runtime,
+        JobWorkerConfig::default(),
+        Clock::from_fn(move || check_at.into()),
+        { SubmitRequest => external.clone() }
+    );
+
     timeout(
         Duration::from_secs(5),
         monitor.run_with_signal(wait_for_queue_version(&pool, &job_key, 4)),
@@ -276,6 +277,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     .fetch_one(&pool)
     .await
     .unwrap();
+
     let check_at_ms = i64::try_from(
         check_at
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -283,19 +285,25 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
             .as_millis(),
     )
     .unwrap();
+
     assert_eq!(
         deferred,
         ("pending".to_owned(), check_at_ms + 10_000, "0".to_owned())
     );
 
     let runtime = JobRuntime::build(backend).await.unwrap();
+    runtime.store::<Request>().build().await.unwrap();
     let next_check = check_at + Duration::from_secs(10);
-    let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || next_check.into()), {
-        SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
-    });
+    let monitor = build_supervised_worker!(
+        runtime,
+        JobWorkerConfig::default(),
+        Clock::from_fn(move || next_check.into()),
+        { SubmitRequest => external.clone() }
+    );
+
     timeout(
         Duration::from_secs(5),
-        monitor.run_with_signal(wait_for_queue_version(&pool, &job_key, 6)),
+        monitor.run_with_signal(wait_for_queue_version(&pool, &job_key, 8)),
     )
     .await
     .unwrap()
@@ -306,6 +314,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     let DispatchedJob::Confirmed(verdict) = settled.submission else {
         panic!("expected the origin to receive its confirmed verdict");
     };
+
     assert_eq!(
         (verdict.job_id(), *verdict.output(), verdict.attempts()),
         (job_id, 42, 1)
@@ -318,6 +327,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     .fetch_all(&pool)
     .await
     .unwrap();
+
     assert_eq!(
         events,
         [
@@ -325,6 +335,8 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
             "JobClaimed",
             "JobClaimed",
             "JobRescheduled",
+            "JobClaimed",
+            "JobVerdictSealed",
             "JobClaimed",
             "JobSucceeded"
         ]
@@ -343,6 +355,7 @@ async fn wait_for_queue_version(
                 .fetch_one(pool)
                 .await
                 .map_err(std::io::Error::other)?;
+
         if version >= expected {
             return Ok(());
         }

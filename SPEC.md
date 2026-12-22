@@ -955,9 +955,10 @@ settle. First execution versus reconciliation still depends on the claim, not on
 the number of renewals. The ABI MAY encode these values as an opaque claim
 handle, but MUST NOT replace them with a newly invented token model.
 
-Apalis remains the native Rust worker host. A foreign-language worker adapter
-may poll and settle jobs through the facade, but it MUST invoke the same claim,
-renewal, and settlement operations as the Apalis backend.
+Apalis remains the native Rust worker host. For each supported job protocol,
+foreign workers MUST use the same engine operations for claims, renewal and
+settlement as the Apalis backend. See [Routed jobs](#routed-jobs) for the
+current binding limitation.
 
 #### Enqueue and execution
 
@@ -965,8 +966,23 @@ renewal, and settlement operations as the Apalis backend.
 the originating command's events and any snapshot. A failed commit MUST leave
 neither the command nor the job partially published. Standalone
 `JobRuntime::enqueue` and `enqueue_with_delay` commit the job event and row in
-their own transaction. They cannot make a previous event or external effect
-atomic with the enqueue.
+their own transaction. Only jobs with `Job::Id = Never` allow ordinary enqueue.
+Where no caller ID is supplied, the runtime generates a ULID.
+An enqueue cannot make a previous event or external effect atomic with it.
+
+The same `Job` implementation supports independent `JobRuntime::dispatch` and
+entity `Effect::Dispatch`. Both use `worker!` with the operation's dependencies.
+
+`JobRuntime::dispatch` commits the complete job and queue seed atomically.
+`Dispatch::id` is the caller's `Job::Id`. The canonical JSON pair of `Job::KIND`
+and the stable display value of that ID identifies the stream, queue row and
+worker claims directly. No additional ULID or lookup index is required.
+Reusing that ID with an equal job returns the original ID and payload, including after
+restart. Different terms conflict. `JobRuntime::load` reads retained history,
+not the polling row. It distinguishes absence from failure, pending work, typed
+success, definitive rejection and operational exhaustion. Historical success
+without output MUST NOT be interpreted as a typed result. Workers bind concrete
+inputs at registration. Every native job has a durable output codec.
 
 A poll identifies candidates, not owners. The backend MUST recheck eligibility
 inside the claim transaction. A pending job is eligible when its scheduled time
@@ -987,12 +1003,16 @@ before the settlement deadline after the retry delay.
 
 - A recorded transient failure consumes an attempt. `RetryScheduled` preserves
   the claim count and schedules another run with backoff. Exhausting the attempt
-  budget or reporting a terminal failure ends execution in `Dead`.
+  budget or reporting a terminal failure sends standalone and independent jobs to
+  `Dead`. Routed entity jobs remain runnable for delivery and enter `Dead`
+  only after origin acceptance.
 - `JobOutcome::Defer` records `Rescheduled`, preserves the attempt count and
   resets the claim count. Waiting for an external result is not a failure.
 - A crash before settlement can consume a claim without recording an attempt.
   When eligible work has exhausted `max_claims`, the next claim decision records
-  `Dead` with `DeadReason::Abandoned` instead of starting another run.
+  `Dead` with `DeadReason::Abandoned` instead of starting another run, except
+  for entity dispatches with a recorded route. These seal abandonment for
+  delivery to the origin.
 - A succeeded or dead job is not runnable. Terminal history remains available
   for reconciliation. A dead job does not stop later jobs of the same kind.
 
@@ -1000,16 +1020,66 @@ A handler can run more than once, or not at all if every claim expires before
 execution and the claim budget runs out. A crash can separate an external
 success from its durable acknowledgement. Consumers MUST deduplicate by a stable
 operation key. `JobContext::job_id` is stable across retries of one job, not
-across separate enqueues of the same business operation. For entity jobs,
-reconcile a later claim before submitting again. `NotSubmitted` permits another
-submission; `Indeterminate` requires deferral.
+across separate enqueues of the same business operation. On later execution
+claims, independent and entity workers MUST reconcile before submitting again. Only
+`NotStarted` permits another submission. `Unknown` requires deferral.
+
+### Routed jobs
+
+All native jobs implement `Job`. The job declares its dependency input, output,
+error and stable kind. `perform` starts the operation and `check` resolves an
+uncertain attempt. Origins belong to the dispatch, not the job type. A command
+uses its own aggregate identity for delivery. An independent caller supplies a
+stable ID and job to `dispatch`; `load` returns the committed job and status.
+
+Build dispatching stores through `runtime.store::<Entity>()`. Building the
+store binds delivery for its declared jobs to that configured store, including
+reactors. A worker takes only the operation dependencies. A missing store MUST
+NOT allow a different entity to accept delivery.
+
+Native entity jobs created by `Effect::Dispatch` and independent jobs created by
+`JobRuntime::dispatch` record a route. Only a matching native worker can claim
+these jobs. A worker registered with a caller ID MUST NOT execute an unrouted payload, even when the
+kind and payload match. `poll_jobs` can list routed candidates, but the
+language-neutral `claim_job` returns `JobClaimResult::Skipped` without consuming
+a claim or abandoning the job.
+
+**Deferred binding parity.** Non-Rust bindings, including Haskell, do not yet
+support routed jobs. `OpaqueCommitRequest::with_job` commits a binding's
+`JobSeed` atomically with its events but records no route. These jobs use
+ordinary settlement without a durable verdict separate from origin delivery.
+Lightweight standalone enqueues and historical jobs without a route also
+remain eligible for ordinary claims.
+
+When bindings support routed jobs, they MUST provide the same recovery
+guarantees as Rust. After the engine records an entity job's verdict, a
+replacement worker MUST retry only delivery, even after the execution limit.
+It MUST NOT submit or reconcile the external operation again.
+
+Before dispatch, caller-supplied jobs MUST round-trip
+unchanged through the owned JSON values used for recovery. Workers MUST apply
+that same check to typed successes and rejections before recording a verdict.
+A codec failure cannot establish an authoritative result.
 
 ### Entity-scoped dispatch
 
+For entity jobs enqueued with a recorded route, the current claim MUST record
+the verdict before origin delivery, including rejection and operational
+exhaustion. Delivery-only claims may exceed the
+execution claim limit. They MUST retry only the sealed verdict, never submit or
+reconcile the operation, and may acknowledge it only under the current fence.
+
+A worker MUST follow the recorded route, not infer an origin from a job kind
+or payload. A handler cannot settle its enclosing worker. Historical
+events remain replayable, but replay does not grant entity execution rights.
+
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
-duplicate settlement behavior, and submit/reconcile routing remain normative.
-The Haskell surface MUST preserve the same invariants with sealed modules and
-compile-checked job membership.
+duplicate settlement behavior, and perform/check routing remain normative.
+The Haskell surface MUST enforce the dispatch guard, job membership, outcome
+fold, duplicate settlement and perform/check rules through sealed modules
+and compile-time checks. Only routed native entity jobs use sealed verdicts
+and delivery-only claims. Binding-created jobs use the ordinary settlement protocol
+specified under [Routed jobs](#routed-jobs).
 
 ### Reactors, projections, schema, and delivery
 
@@ -1037,7 +1107,7 @@ decision based on the native engine first.
 | Domain event and command types                     | MUST NOT           | MUST             |
 | Domain payload codecs                              | MUST NOT           | MUST             |
 | Pure aggregate folds and handlers                  | MUST NOT           | MUST             |
-| Job `perform`, `submit`, and `reconcile` bodies    | MUST NOT           | MUST             |
+| Job `perform` and `check` bodies    | MUST NOT           | MUST             |
 | Language-native iteration and supervision adapters | MUST NOT           | MAY              |
 
 Calling an engine operation and interpreting its typed result is binding work.
@@ -1249,15 +1319,15 @@ facade while keeping its behavioral suite green.
 
 Starting with Rust workspace version 0.5.0, native configuration MUST be
 explicit: `EventSourced` implementations MUST state `SNAPSHOT_SIZE` and
-`COMPACTION_POLICY`, and `StandaloneJob` implementations MUST state
-`TERMINAL_FAILURE_MSG`. These public trait constants MUST NOT provide default
+`COMPACTION_POLICY`. These public trait constants MUST NOT provide default
 values. Existing implementations MUST preserve their selected values during
 migration. This is a Rust source-compatibility change, not a change to persisted
 data, the C ABI, or runtime choices. Test-only const-generic defaults remain
 permitted.
 
-The native worker remains Apalis-hosted. Its adapter consumes the same facade
-claim and settlement operations exported to foreign bindings.
+The Apalis adapter and foreign bindings share the ordinary claim and
+settlement operations. The facade does not yet export the additional
+operations for [routed jobs](#routed-jobs).
 
 ## Haskell binding
 
@@ -1358,7 +1428,10 @@ SQLite engine. There is deliberately no Haskell production mock backend.
 
 Cross-binding tests MUST prove that equivalent Rust and Haskell domain
 operations produce equivalent stored behavior and error identities through the
-same engine.
+same engine. For jobs, compare atomic enqueue, claims and settlement under the
+shared ordinary protocol. When routed jobs are available through the C ABI,
+also compare recovery after a crash between recording a verdict and notifying
+the origin, including rejection of stale claims.
 
 ### Benchmarks
 

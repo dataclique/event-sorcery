@@ -29,6 +29,8 @@ createdb --host "$PGHOST" --username event_sorcery_test event_sorcery_complex
 
 Placing an order dispatches `SendOrderConfirmation`. The example waits for the
 worker verdict to move `PendingConfirmation` to `Placed` before filling it.
+The same worker confirms an imported order independently. Reusing its key
+with a different quantity returns `DispatchError::Conflict`.
 
 ## Run
 
@@ -113,7 +115,7 @@ alongside the `Inventory` projection.
 one configurable mock with booleans -- distinct types make it obvious at the
 call site which behavior is in play.
 
-The example returns `Settled(())` on reconciliation without checking an external
+The example returns `Completed(())` on reconciliation without checking an external
 provider. This simulates success and can confirm work that never ran. For real
-delivery, look up the original request and return `Indeterminate` while its
+delivery, look up the original request and return `Unknown` while its
 outcome is unknown.

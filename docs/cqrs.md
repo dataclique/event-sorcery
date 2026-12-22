@@ -110,21 +110,74 @@ returns a successful verdict to the origin store.
 
 - In `transition`, use the embedded `DispatchedJob` guard to dispatch the job.
   In `initialize`, use `Effect::kickoff` for an initial dispatch.
-- Implement `Job::submit` and `Job::reconcile`. A later claim must determine
-  what happened to the first request before issuing another. Supply the origin
-  store and dependencies through `JobInput`.
-- For independent work, implement `StandaloneJob::perform` and enqueue through
-  `JobRuntime`. Do not enqueue an entity job this way: the origin would have no
-  dispatch to settle.
+- Build the store with `runtime.store::<SupportTicket>().build().await?` on
+  each startup. The runtime delivers verdicts through that store, including its
+  reactors. The job need not declare a destination.
+- Implement `Job::perform` and `Job::check`. Register only the dependencies:
+  `worker! { NotifyClosed => Notifier, SweepStaleTickets }`.
 
-Reconciliation returns `Settled` only for an established outcome. `NotSubmitted`
-permits submission; `Indeterminate` defers it. Duplicate tolerance alone is not
+For independent work, save the caller ID and complete job before
+calling `runtime.dispatch(id, job)`. Include any external operation ID in
+that job. The same implementation can also run on behalf of an entity.
+`DispatchResult::Created` and `DispatchResult::Existing` both carry the
+committed `Dispatch`. `runtime.load::<Receipt>(&id)` returns `Ok(None)` only
+for an unknown ID. `DispatchStatus` distinguishes pending work, success,
+rejection and exhaustion.
+
+Changing the job for an existing ID returns `DispatchError::Conflict`.
+`DispatchError::Commit` does not prove rollback, and `DispatchError::Load` can
+occur when reading back a committed job. A failed read does not prove absence.
+Keep the original ID and job. Retry the same dispatch or load that ID
+rather than risk starting a second operation under a new ID.
+
+`DispatchStatus::Exhausted` means the worker stopped trying. It does not establish
+rejection or prove that the operation never ran. Reusing the ID recovers the
+same job without restarting it. Reconcile the external effect using the saved
+job ID before authorizing replacement work.
+
+For entity jobs, `DispatchFailure::Rejected` records a business rejection.
+`DispatchFailure::DeadLettered` can mean that a worker submitted the operation
+and crashed before recording its result. Dispatching again from `Failed` gives
+the replacement a new job ID and starts with `perform`, not `check`.
+Reconcile the previous job ID first or reuse a business operation key that the
+external service deduplicates across dispatches.
+
+Match `DispatchFailure::DeadLettered` on `reason` and `detail`, not on the
+rendered message. `FailureDetail::ExecutionTimeout { limit }` retains the
+configured duration. `ClaimBudgetExhausted` means no execution claims remain;
+it does not identify why a worker failed to settle.
+`OperationRejected` marks the queue's dead letter after a rejection reaches the
+origin. Application errors and historical text remain `External(String)` even
+when their wording matches a framework error.
+
+Run a native worker for each routed entity or independent job kind. Ordinary
+callers can see these jobs in `poll_jobs`, but `claim_job` skips them because
+ordinary acknowledgement cannot settle a typed result. Pass a `JobKind` to
+`enqueue_raw`, borrow it in `poll_jobs`, and use `WorkerName::new("sender")`
+when claiming. Reusing a worker name does not reuse the claim identity.
+
+Before upgrading an installation with unrouted entity jobs, stop legacy
+submissions and let the old workers finish delivery. The new entity worker
+skips those jobs even after a queue rebuild, leaving their origins in flight.
+
+Use a stable, injective `Display` for keys. Keep the kind unique across all
+workers. While dispatch history is retained, keep the job, success and rejection codecs compatible. Recovery decodes the payload
+even for completed jobs.
+
+A verdict must survive a JSON round trip and fit PostgreSQL JSONB. Neither
+strings nor object keys may contain U+0000. If encoding fails before settlement, repair the codec before claims run out
+or reconcile the operation by job ID after exhaustion. If a worker cannot decode
+an already sealed verdict, delivery defers until a compatible reader is restored.
+The operation must not run again.
+
+`Job::check` returns `Completed` only for an established outcome. `NotStarted`
+permits submission; `Unknown` defers it. Duplicate tolerance alone is not
 proof of success. The examples use a simulated notification result, not a
 delivery check.
 
-Build `JobRuntime` over the same storage and register the jobs with
-`build_supervised_worker!`. The example runs both `NotifyClosed` and a
-standalone `SweepStaleTickets` worker. See the
+The [ticket example](../examples/simple/src/main.rs) recovers a sweep after
+restarting the runtime. The [order example](../examples/complex/src/main.rs)
+uses one confirmation job for both entity and independent dispatch. See the
 [durable job contract](../SPEC.md#durable-jobs-and-apalis) for lease ownership
 and retry rules.
 
@@ -140,7 +193,8 @@ sequenceDiagram
     Note over W,N: Response lost before settlement
     W->>N: Reconcile on a later claim
     alt Delivery confirmed
-        W->>T: Deliver successful verdict
+        W->>W: Seal verdict in the job stream
+        W->>T: Deliver the recorded verdict on a delivery-only claim
         T->>T: Record Closed
     else No request reached the provider
         W->>N: Submit with the same key

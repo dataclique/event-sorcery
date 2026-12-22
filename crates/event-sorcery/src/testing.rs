@@ -17,17 +17,17 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::EventSourced;
 use crate::dependency::HasEntity;
 use crate::lifecycle::{Lifecycle, LifecycleError, ReactorBridge};
 use crate::reactor::Reactor;
+use crate::{EventSourced, WorkerName};
 
 /// Runs the library claim planner for adapter conformance tests.
 ///
 /// Times are Unix milliseconds for `now_ms` and a duration for `lease_ms`.
 /// A winning decision carries its event sequence, not the private job state.
 pub fn plan_test_claim(
-    job_id: crate::JobId,
+    job_id: &crate::JobId,
     read: Option<crate::ClaimRead>,
     now_ms: i64,
     lease_ms: i64,
@@ -35,8 +35,10 @@ pub fn plan_test_claim(
 ) -> crate::ClaimDecision<i64> {
     use crate::ClaimDecision::{Abandon, Claim, Skip};
 
-    let worker = crate::job::WorkerId::new("conformance");
-    match crate::job::plan_claim(job_id, read, &worker, now_ms, lease_ms, max_claims) {
+    let worker = crate::job::WorkerId::new(WorkerName::new("conformance"));
+    match crate::job::plan_claim(job_id, read, &worker, now_ms, lease_ms, max_claims, |_| {
+        true
+    }) {
         Claim {
             event,
             payload,

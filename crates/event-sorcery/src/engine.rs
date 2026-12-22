@@ -11,7 +11,7 @@ const ENGINE_PAYLOAD_PROVENANCE_KEY: &str = "$event-sorcery-engine-owned";
 const ENGINE_PAYLOAD_PROVENANCE: &str = "opaque-v1";
 
 /// Identifies one serialized aggregate event stream at the storage boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamIdentity {
     /// Aggregate type namespace stored with each event.
     pub aggregate_type: String,
@@ -386,6 +386,7 @@ impl JobSeed {
         run_at_ms: i64,
     ) -> Self {
         Self(EnqueueRequest {
+            route: None,
             job_id,
             kind: crate::job::JobKind::new(kind),
             payload,
@@ -479,17 +480,27 @@ impl<'events> CommitRequest<'events> {
             .unwrap_or_default();
         let stream = StreamIdentity::new(aggregate_type, aggregate_id);
         let mut pending_jobs = crate::job::prepare_pending()?;
-        let mut request = Self::new(stream, events).with_jobs(pending_jobs.take_requests());
-        if let Some(first) = events.first() {
-            let expected = first
-                .sequence
-                .checked_sub(1)
-                .ok_or(EngineError::OptimisticLock)?;
-            request = request.at_expected_version(expected);
-        }
-        if let Some((_, snapshot)) = snapshot_update {
-            request = request.with_snapshot(snapshot)?;
-        }
+        let jobs = pending_jobs
+            .take_requests()
+            .into_iter()
+            .map(|request| request.for_stream(&stream))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let request = Self::new(stream, events).with_jobs(jobs);
+        let request = match events.first() {
+            Some(first) => request.at_expected_version(
+                first
+                    .sequence
+                    .checked_sub(1)
+                    .ok_or(EngineError::OptimisticLock)?,
+            ),
+            None => request,
+        };
+
+        let request = match snapshot_update {
+            Some((_, snapshot)) => request.with_snapshot(snapshot)?,
+            None => request,
+        };
 
         Ok((request, pending_jobs))
     }

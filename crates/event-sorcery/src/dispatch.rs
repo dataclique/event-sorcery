@@ -9,120 +9,20 @@
 //! `Confirmed`/`Failed` verdicts -- so [`DispatchedJob::Confirmed`] in entity
 //! state is a proof the job settled, not a claim.
 //!
-//! The driving job implements [`Job`], not [`StandaloneJob`]'s `perform`: the
-//! framework routes the first execution to [`submit`](Job::submit) and every
-//! later one to [`reconcile`](Job::reconcile), so a follow-up can never
+//! For every job the
+//! framework routes the first execution to [`perform`](Job::perform) and every
+//! later one to [`check`](Job::check), so a follow-up can never
 //! blindly resubmit a call whose fate is unknown.
 
-use async_trait::async_trait;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
 
-use crate::job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, Label, PendingPush, StandaloneJob,
-};
-use crate::job_backend::error_chain;
-use crate::job_store::EventBackend;
-use crate::{EventSourced, Store};
-
-/// A durable job an entity kicks off for a worker (ADR-0008/0009).
-///
-/// Unlike a [`StandaloneJob`], a `Job` has an [`Origin`](Self::Origin) entity:
-/// it is dispatched from a command handler (via [`DispatchedJob::dispatch`]),
-/// and its settled verdict is delivered back to the origin as a
-/// [`DispatchOutcome`] before the job acks.
-///
-/// It does not implement `perform`: the framework routes the FIRST execution
-/// to [`submit`](Self::submit) and every later execution (retry, lease-expired
-/// reclaim, crash mid-call) to [`reconcile`](Self::reconcile). The routing is
-/// driven by the durable claim history on the job aggregate and
-/// over-approximates submissions in the safe direction -- an execution can
-/// never be routed to `submit` while a prior submission might exist.
-pub trait Job:
-    Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static
-{
-    /// Dependency bundle injected into [`submit`](Self::submit) and
-    /// [`reconcile`](Self::reconcile).
-    type Input: Send + Sync + 'static;
-
-    /// Value produced when the job settles successfully. Lives inside the
-    /// origin entity's events and state, so it must be event-grade data.
-    type Output: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static;
-
-    /// Domain error produced when the job is definitively rejected. Lives
-    /// inside the origin entity's events and state.
-    type Error: std::error::Error
-        + Clone
-        + Debug
-        + PartialEq
-        + Serialize
-        + DeserializeOwned
-        + Send
-        + Sync
-        + 'static;
-
-    /// The entity whose [`DispatchedJob<Self>`] field this job settles.
-    type Origin: EventSourced;
-
-    /// Worker name prefix; the registered worker name is
-    /// `format!("{WORKER_NAME}-{index}")`.
-    const WORKER_NAME: &'static str;
-
-    /// Stable identifier for this job kind, recorded on the `Enqueued` event
-    /// and used to route a job to the worker that runs it.
-    const KIND: &'static str;
-
-    /// Human-readable label for structured logging.
-    fn label(&self) -> Label;
-
-    /// Identity of the origin entity whose dispatch this job settles. Carried
-    /// by the job payload itself, so verdict delivery needs no side lookup.
-    fn origin_id(&self) -> <Self::Origin as EventSourced>::Id;
-
-    /// Make the external call for the FIRST time. Only ever invoked when no
-    /// prior execution of this job can have reached the external system.
-    ///
-    /// Return [`JobOutcome::Done`] when the outcome is known immediately, or
-    /// [`JobOutcome::Defer`] when the call was submitted and the outcome must
-    /// be polled ([`reconcile`](Self::reconcile) runs next). Derive the
-    /// external-boundary idempotency key from [`JobContext::job_id`], never
-    /// the attempt number.
-    fn submit(
-        &self,
-        ctx: &JobContext,
-        input: &Self::Input,
-    ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<Self::Error>>> + Send;
-
-    /// Determine the fate of an earlier execution -- typically by querying the
-    /// external system with the idempotency key. Invoked instead of
-    /// [`submit`](Self::submit) whenever a prior execution might have reached
-    /// the external system.
-    fn reconcile(
-        &self,
-        ctx: &JobContext,
-        input: &Self::Input,
-    ) -> impl Future<Output = Result<Reconciliation<Self::Output>, JobFailure<Self::Error>>> + Send;
-}
-
-/// The verdict of [`Job::reconcile`]: what happened to the earlier execution
-/// whose fate was unknown.
-#[derive(Debug)]
-pub enum Reconciliation<Output> {
-    /// The earlier submission landed; this is its outcome.
-    Settled(Output),
-    /// The earlier execution provably never reached the external system; the
-    /// framework authorizes a fresh [`submit`](Job::submit).
-    NotSubmitted,
-    /// Cannot tell yet -- re-run reconciliation after this delay, without
-    /// counting an attempt (maps onto [`JobOutcome::Defer`]).
-    Indeterminate(Duration),
-}
+use crate::EventSourced;
+use crate::Job;
+use crate::job::{DeadReason, FailureDetail, JobContext, JobId, JobOutcome, PendingPush};
 
 /// What a command handler decided (ADR-0009): domain events, or exactly one
 /// job kicked off for a worker.
@@ -155,7 +55,7 @@ impl<Entity: EventSourced> Effect<Entity> {
     /// [`jobs!`](crate::jobs) list.
     pub fn kickoff<J, Index>(job: J) -> Self
     where
-        J: Job<Origin = Entity>,
+        J: Job,
         Entity::Event: From<DispatchEvent<J>>,
         Entity::Jobs: Contains<J, Index>,
     {
@@ -242,24 +142,25 @@ impl<Entity: EventSourced, const N: usize> Fx<Entity, fx_marker::Events> for [En
     }
 }
 
-impl<J, Index> Fx<J::Origin, fx_marker::Settlement<Index>> for Vec<DispatchEvent<J>>
+impl<Entity: EventSourced, J, Index> Fx<Entity, fx_marker::Settlement<Index>>
+    for Vec<DispatchEvent<J>>
 where
     J: Job,
-    <J::Origin as EventSourced>::Event: From<DispatchEvent<J>>,
-    <J::Origin as EventSourced>::Jobs: Contains<J, Index>,
+    Entity::Event: From<DispatchEvent<J>>,
+    Entity::Jobs: Contains<J, Index>,
 {
-    fn produce(self) -> Result<Effect<J::Origin>, <J::Origin as EventSourced>::Error> {
+    fn produce(self) -> Result<Effect<Entity>, Entity::Error> {
         Ok(Effect::Events(self.into_iter().map(Into::into).collect()))
     }
 }
 
-impl<J, Index> Fx<J::Origin, fx_marker::Kickoff<Index>> for J
+impl<Entity: EventSourced, J, Index> Fx<Entity, fx_marker::Kickoff<Index>> for J
 where
     J: Job,
-    <J::Origin as EventSourced>::Event: From<DispatchEvent<J>>,
-    <J::Origin as EventSourced>::Jobs: Contains<J, Index>,
+    Entity::Event: From<DispatchEvent<J>>,
+    Entity::Jobs: Contains<J, Index>,
 {
-    fn produce(self) -> Result<Effect<J::Origin>, <J::Origin as EventSourced>::Error> {
+    fn produce(self) -> Result<Effect<Entity>, Entity::Error> {
         Ok(Effect::kickoff(self))
     }
 }
@@ -281,15 +182,16 @@ where
 
 /// The unguarded kick-off construction shared by [`Effect::kickoff`] and the
 /// state-guarded [`DispatchedJob::dispatch`].
-fn kick<J: Job>(job: J) -> JobDispatch<J::Origin>
+fn kick<J: Job, Entity: EventSourced>(job: J) -> JobDispatch<Entity>
 where
-    <J::Origin as EventSourced>::Event: From<DispatchEvent<J>>,
+    Entity::Event: From<DispatchEvent<J>>,
 {
     let job_id = JobId::new();
     let event = DispatchEvent::Dispatched {
-        job_id,
+        job_id: job_id.clone(),
         job: job.clone(),
     };
+
     JobDispatch {
         event: event.into(),
         pending: PendingPush {
@@ -362,7 +264,7 @@ pub struct Settled<Output> {
 
 impl<Output> Settled<Output> {
     pub fn job_id(&self) -> JobId {
-        self.job_id
+        self.job_id.clone()
     }
 
     pub fn output(&self) -> &Output {
@@ -397,7 +299,7 @@ pub struct SettledFailure<DomainError> {
 
 impl<DomainError> SettledFailure<DomainError> {
     pub fn job_id(&self) -> JobId {
-        self.job_id
+        self.job_id.clone()
     }
 
     pub fn failure(&self) -> &DispatchFailure<DomainError> {
@@ -426,9 +328,11 @@ pub enum DispatchFailure<DomainError> {
     /// ([`JobFailure::Terminal`]).
     Rejected(DomainError),
     /// The job dead-lettered without a definitive answer (retries exhausted,
-    /// claim budget, undecodable payload); `detail` is the dead-letter error
-    /// chain. The dispatch needs operator attention.
-    DeadLettered { reason: DeadReason, detail: String },
+    /// claim budget, undecodable payload). Inspect `detail` for the cause.
+    DeadLettered {
+        reason: DeadReason,
+        detail: FailureDetail,
+    },
 }
 
 /// A settled verdict delivered by the framework onto the origin entity.
@@ -512,10 +416,13 @@ impl<J: Job> DispatchedJob<J> {
     /// dispatch site everything delivery needs: the job's origin is this
     /// entity, the entity's event enum absorbs [`DispatchEvent<J>`], and the
     /// job kind is declared in the entity's [`jobs!`](crate::jobs) list.
-    pub fn dispatch<Index>(&self, job: J) -> Result<JobDispatch<J::Origin>, DispatchRefused>
+    pub fn dispatch<Entity: EventSourced, Index>(
+        &self,
+        job: J,
+    ) -> Result<JobDispatch<Entity>, DispatchRefused>
     where
-        <J::Origin as EventSourced>::Event: From<DispatchEvent<J>>,
-        <J::Origin as EventSourced>::Jobs: Contains<J, Index>,
+        Entity::Event: From<DispatchEvent<J>>,
+        Entity::Jobs: Contains<J, Index>,
     {
         match self {
             Self::Idle | Self::Failed(_) => Ok(kick(job)),
@@ -583,7 +490,9 @@ impl<J: Job> DispatchedJob<J> {
     pub fn evolve(&self, event: &DispatchEvent<J>) -> Result<Self, DispatchReplay> {
         match (self, event) {
             (Self::Idle | Self::Failed(_), DispatchEvent::Dispatched { job_id, .. }) => {
-                Ok(Self::InFlight { job_id: *job_id })
+                Ok(Self::InFlight {
+                    job_id: job_id.clone(),
+                })
             }
             (Self::InFlight { job_id }, DispatchEvent::Confirmed(settled))
                 if *job_id == settled.job_id =>
@@ -605,21 +514,6 @@ impl<J: Job> DispatchedJob<J> {
     }
 }
 
-/// How settled verdicts reach the origin entity.
-///
-/// Object-safe so the worker input stays backend-agnostic; [`Store`]
-/// implements it whenever the origin's command enum absorbs
-/// [`DispatchOutcome<J>`] via `From`.
-#[async_trait]
-pub trait OriginPort<J: Job>: Send + Sync {
-    /// Deliver a settled verdict as a command on the origin entity.
-    async fn deliver(
-        &self,
-        id: &<J::Origin as EventSourced>::Id,
-        outcome: DispatchOutcome<J>,
-    ) -> Result<(), OriginDeliveryError>;
-}
-
 /// Delivering a settled verdict to the origin entity failed. The worker
 /// defers and retries -- delivery failures never count as job attempts,
 /// because the job itself already settled.
@@ -635,56 +529,6 @@ pub enum OriginDeliveryError {
     /// operator instead of hot-looping.
     #[error("the origin entity refused the delivered verdict")]
     Refused(#[source] Box<dyn std::error::Error + Send + Sync>),
-}
-
-#[async_trait]
-impl<J, Backend> OriginPort<J> for Store<J::Origin, Backend>
-where
-    J: Job,
-    Backend: EventBackend,
-    <J::Origin as EventSourced>::Command: From<DispatchOutcome<J>>,
-    <J::Origin as EventSourced>::Event: Clone + Debug + Serialize + DeserializeOwned + Send + Sync,
-{
-    async fn deliver(
-        &self,
-        id: &<J::Origin as EventSourced>::Id,
-        outcome: DispatchOutcome<J>,
-    ) -> Result<(), OriginDeliveryError> {
-        self.send(id, outcome.into())
-            .await
-            .map_err(|send_error| match send_error {
-                crate::AggregateError::UserError(_) => {
-                    OriginDeliveryError::Refused(Box::new(send_error))
-                }
-                crate::AggregateError::AggregateConflict
-                | crate::AggregateError::DatabaseConnectionError(_)
-                | crate::AggregateError::DeserializationError(_)
-                | crate::AggregateError::UnexpectedError(_) => {
-                    OriginDeliveryError::Transport(Box::new(send_error))
-                }
-            })
-    }
-}
-
-/// Worker-side dependency bundle for a [`Job`]: the consumer's input plus the
-/// port verdicts are delivered through.
-///
-/// Register it as the job's input in `build_supervised_worker!`:
-/// `ChargeCard => JobInput::<ChargeCard>::new(gateway, store.clone())`.
-pub struct JobInput<J: Job> {
-    input: J::Input,
-    origin: Arc<dyn OriginPort<J>>,
-}
-
-impl<J: Job> JobInput<J> {
-    /// Bundles the job's dependencies with the origin entity's delivery port
-    /// (usually the origin's `Arc<Store>`).
-    pub fn new<Port: OriginPort<J> + 'static>(input: J::Input, origin: Arc<Port>) -> Self {
-        Self {
-            input,
-            origin: origin as Arc<dyn OriginPort<J>>,
-        }
-    }
 }
 
 /// How long a worker defers after a failed verdict delivery, per failure
@@ -711,18 +555,25 @@ impl Default for DeliveryPolicy {
 }
 
 fn delivery_deferral(ctx: &JobContext, delivery_error: &OriginDeliveryError) -> Duration {
+    use OriginDeliveryError::{Refused, Transport};
+
     let job_id = ctx.job_id();
+    let aggregate_type = ctx
+        .stream
+        .as_ref()
+        .map(|stream| stream.aggregate_type.as_str());
+
     match delivery_error {
-        OriginDeliveryError::Transport(_) => {
+        Transport(_) => {
             warn!(
-                ?delivery_error, %job_id,
+                ?delivery_error, %job_id, aggregate_type,
                 "settled verdict could not be delivered; deferring"
             );
             ctx.delivery.retry_delay
         }
-        OriginDeliveryError::Refused(_) => {
+        Refused(_) => {
             error!(
-                ?delivery_error, %job_id,
+                ?delivery_error, %job_id, aggregate_type,
                 "VERDICT REFUSED: the origin entity rejected a settled verdict; \
                  backing off -- operator intervention needed"
             );
@@ -731,99 +582,62 @@ fn delivery_deferral(ctx: &JobContext, delivery_error: &OriginDeliveryError) -> 
     }
 }
 
-/// Every [`Job`] is a [`StandaloneJob`] whose execution is the
-/// submit/reconcile routing plus verdict delivery (ADR-0008/0009).
-///
-/// The first execution runs [`submit`](Job::submit); every later one runs
-/// [`reconcile`](Job::reconcile) first and only re-submits on an explicit
-/// [`Reconciliation::NotSubmitted`]. A settled verdict is delivered to the
-/// origin entity BEFORE the job acks: failed delivery defers the job (no
-/// attempt counted -- the job itself settled), so the verdict is re-derived
-/// and re-delivered until the origin accepts it, and duplicates are absorbed
-/// by the [`DispatchedJob`] guard. A transient failure that exhausts the
-/// retry budget best-effort delivers a dead-letter verdict before the worker
-/// dead-letters; if even that delivery fails, the worker logs loudly and
-/// dead-letters anyway, leaving the origin in flight.
-impl<J: Job> StandaloneJob for J {
-    type Input = JobInput<J>;
-    type Output = ();
-    type Error = J::Error;
+pub(crate) async fn deliver_recorded<J: Job>(
+    ctx: &JobContext,
+    recipients: &crate::job::delivery::Recipients,
+    verdict: &crate::job::Verdict,
+) -> JobOutcome<()> {
+    use crate::job::Verdict::{Exhausted, Rejected, Success};
+    use DispatchFailure::DeadLettered;
+    use JobOutcome::{Defer, Done};
 
-    const WORKER_NAME: &'static str = <J as Job>::WORKER_NAME;
-    const KIND: &'static str = <J as Job>::KIND;
-    const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
-
-    fn label(&self) -> Label {
-        Job::label(self)
-    }
-
-    async fn perform(
-        &self,
-        ctx: &JobContext,
-        wrapped: &JobInput<J>,
-    ) -> Result<JobOutcome<()>, JobFailure<J::Error>> {
-        let outcome = if ctx.is_first_execution() {
-            self.submit(ctx, &wrapped.input).await
-        } else {
-            match self.reconcile(ctx, &wrapped.input).await {
-                Ok(Reconciliation::Settled(output)) => Ok(JobOutcome::Done(output)),
-                Ok(Reconciliation::Indeterminate(delay)) => return Ok(JobOutcome::Defer(delay)),
-                Ok(Reconciliation::NotSubmitted) => self.submit(ctx, &wrapped.input).await,
-                Err(failure) => Err(failure),
-            }
-        };
-
-        let attempts = ctx.attempt() + 1;
-        match outcome {
-            Ok(JobOutcome::Done(output)) => {
-                let confirm = DispatchOutcome::confirmed(ctx.job_id(), output, attempts);
-                match wrapped.origin.deliver(&self.origin_id(), confirm).await {
-                    Ok(()) => Ok(JobOutcome::Done(())),
-                    Err(delivery_error) => {
-                        Ok(JobOutcome::Defer(delivery_deferral(ctx, &delivery_error)))
-                    }
-                }
-            }
-            Ok(JobOutcome::Defer(delay)) => Ok(JobOutcome::Defer(delay)),
-            Err(JobFailure::Terminal(domain_error)) => {
-                let fail = DispatchOutcome::failed(
-                    ctx.job_id(),
-                    DispatchFailure::Rejected(domain_error.clone()),
-                    attempts,
-                );
-                match wrapped.origin.deliver(&self.origin_id(), fail).await {
-                    Ok(()) => Err(JobFailure::Terminal(domain_error)),
-                    Err(delivery_error) => {
-                        Ok(JobOutcome::Defer(delivery_deferral(ctx, &delivery_error)))
-                    }
-                }
-            }
-            Err(JobFailure::Transient(domain_error)) => {
-                if ctx.is_final_attempt() {
-                    // The worker will dead-letter this job; tell the origin so
-                    // its dispatch does not dangle in flight. Best effort: a
-                    // failed delivery here is logged loudly for the operator.
-                    let fail = DispatchOutcome::failed(
-                        ctx.job_id(),
-                        DispatchFailure::DeadLettered {
-                            reason: DeadReason::RetriesExhausted,
-                            detail: error_chain(&domain_error),
-                        },
-                        attempts,
-                    );
-                    if let Err(delivery_error) =
-                        wrapped.origin.deliver(&self.origin_id(), fail).await
-                    {
-                        error!(
-                            ?delivery_error, job_id = %ctx.job_id(),
-                            "DISPATCH DANGLING: job dead-letters but the origin \
-                             entity could not be told; operator intervention needed"
-                        );
-                    }
-                }
-                Err(JobFailure::Transient(domain_error))
-            }
+    let attempts = if matches!(
+        verdict,
+        Exhausted {
+            reason: DeadReason::Abandoned,
+            ..
         }
+    ) {
+        ctx.attempt()
+    } else if let Some(count) = ctx.attempt().checked_add(1) {
+        count
+    } else {
+        error!(job_id = %ctx.job_id(), "verdict attempt count overflow");
+        return Defer(ctx.delivery.refused_backoff);
+    };
+
+    let id = ctx.job_id();
+    let decoded = match verdict {
+        Success(value) => serde_json::from_value(value.clone())
+            .map(|output| DispatchOutcome::confirmed(id, output, attempts)),
+        Rejected(value) => serde_json::from_value(value.clone())
+            .map(|error| DispatchOutcome::failed(id, DispatchFailure::Rejected(error), attempts)),
+        Exhausted { reason, detail } => Ok(DispatchOutcome::failed(
+            id,
+            DeadLettered {
+                reason: reason.clone(),
+                detail: detail.clone(),
+            },
+            attempts,
+        )),
+    };
+
+    let outcome = match decoded {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            error!(id = %ctx.job_id, ?error, "sealed verdict could not be decoded");
+            return Defer(ctx.delivery.refused_backoff);
+        }
+    };
+
+    let Some(stream) = ctx.stream.clone() else {
+        error!(id = %ctx.job_id, "sealed verdict has no dispatching stream");
+        return Defer(ctx.delivery.refused_backoff);
+    };
+
+    match recipients.deliver::<J>(stream, outcome).await {
+        Ok(()) => Done(()),
+        Err(error) => Defer(delivery_deferral(ctx, &error)),
     }
 }
 
@@ -875,10 +689,15 @@ macro_rules! jobs {
 mod tests {
     use serde::{Deserialize, Serialize};
     use std::future::{Future, poll_fn, ready};
+    use std::io::{self, ErrorKind};
+    use std::sync::Arc;
     use std::task::Poll;
 
+    use crate::job::delivery::Recipients;
     use crate::job::take_pending;
+    use crate::job::worker::execution::execute;
     use crate::{CompactionPolicy, Effect, Nil};
+    use crate::{JobFailure, JobStatus, StreamIdentity};
 
     use super::*;
 
@@ -889,9 +708,13 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-    #[error("order rejected: {reason}")]
-    struct OrderRejected {
-        reason: String,
+    enum OrderRejected {
+        #[error("no funds")]
+        NoFunds,
+        #[error("outer failure")]
+        OuterFailure,
+        #[error("timeout")]
+        Timeout,
     }
 
     /// Reference embedded-dispatch entity: one `DispatchedJob<PlaceOrder>`
@@ -989,20 +812,11 @@ mod tests {
         type Input = ();
         type Output = String;
         type Error = OrderRejected;
-        type Origin = Desk;
+        type Id = u64;
 
-        const WORKER_NAME: &'static str = "place-order";
         const KIND: &'static str = "place-order";
 
-        fn label(&self) -> Label {
-            Label::new(format!("place-order:{}", self.amount))
-        }
-
-        fn origin_id(&self) -> u64 {
-            self.origin
-        }
-
-        fn submit(
+        fn perform(
             &self,
             _ctx: &JobContext,
             _input: &(),
@@ -1011,13 +825,13 @@ mod tests {
             ready(Ok(JobOutcome::Done("filled".to_string())))
         }
 
-        fn reconcile(
+        fn check(
             &self,
             _ctx: &JobContext,
             _input: &(),
-        ) -> impl Future<Output = Result<Reconciliation<String>, JobFailure<OrderRejected>>> + Send
+        ) -> impl Future<Output = Result<JobStatus<String>, JobFailure<OrderRejected>>> + Send
         {
-            ready(Ok(Reconciliation::Settled("filled".to_string())))
+            ready(Ok(JobStatus::Completed("filled".to_string())))
         }
     }
 
@@ -1034,11 +848,14 @@ mod tests {
 
     #[test]
     fn dispatch_from_idle_pairs_the_event_with_the_enqueue() {
-        let dispatch = DispatchedJob::<PlaceOrder>::Idle.dispatch(place()).unwrap();
+        let dispatch = DispatchedJob::<PlaceOrder>::Idle
+            .dispatch::<Desk, _>(place())
+            .unwrap();
 
         let DeskEvent::Dispatch(DispatchEvent::Dispatched { job_id, job }) = &dispatch.event else {
             panic!("expected a Dispatched event");
         };
+
         assert_eq!(dispatch.pending.job_id, *job_id);
         assert_eq!(*job, place());
     }
@@ -1048,9 +865,11 @@ mod tests {
         let state = DispatchedJob::<PlaceOrder>::InFlight {
             job_id: JobId::new(),
         };
-        let Err(refused) = state.dispatch(place()) else {
+
+        let Err(refused) = state.dispatch::<Desk, _>(place()) else {
             panic!("expected the in-flight guard to refuse");
         };
+
         assert_eq!(refused, DispatchRefused::InFlight);
     }
 
@@ -1061,9 +880,11 @@ mod tests {
             output: "filled".to_string(),
             attempts: 1,
         });
-        let Err(refused) = state.dispatch(place()) else {
+
+        let Err(refused) = state.dispatch::<Desk, _>(place()) else {
             panic!("expected the confirmed guard to refuse");
         };
+
         assert_eq!(refused, DispatchRefused::AlreadyConfirmed);
     }
 
@@ -1071,12 +892,11 @@ mod tests {
     fn dispatch_after_failure_starts_a_fresh_job() {
         let state = DispatchedJob::<PlaceOrder>::Failed(SettledFailure {
             job_id: JobId::new(),
-            failure: DispatchFailure::Rejected(OrderRejected {
-                reason: "no funds".to_string(),
-            }),
+            failure: DispatchFailure::Rejected(OrderRejected::NoFunds),
             attempts: 1,
         });
-        let dispatch = state.dispatch(place()).unwrap();
+
+        let dispatch = state.dispatch::<Desk, _>(place()).unwrap();
         assert!(matches!(
             dispatch.event,
             DeskEvent::Dispatch(DispatchEvent::Dispatched { .. })
@@ -1086,9 +906,11 @@ mod tests {
     #[test]
     fn matching_confirm_settles_and_evolves_to_confirmed() {
         let job_id = JobId::new();
-        let state = DispatchedJob::<PlaceOrder>::InFlight { job_id };
+        let state = DispatchedJob::<PlaceOrder>::InFlight {
+            job_id: job_id.clone(),
+        };
 
-        let events = state.settle(confirmed(job_id)).unwrap();
+        let events = state.settle(confirmed(job_id.clone())).unwrap();
         let [event] = events.as_slice() else {
             panic!("expected exactly one settle event, got {events:?}");
         };
@@ -1097,6 +919,7 @@ mod tests {
         let DispatchedJob::Confirmed(settled) = settled else {
             panic!("expected Confirmed, got {settled:?}");
         };
+
         assert_eq!(settled.job_id(), job_id);
         assert_eq!(settled.output(), "filled");
         assert_eq!(settled.attempts(), 1);
@@ -1106,7 +929,7 @@ mod tests {
     fn duplicate_verdict_delivery_is_absorbed_without_events() {
         let job_id = JobId::new();
         let state = DispatchedJob::<PlaceOrder>::Confirmed(Settled {
-            job_id,
+            job_id: job_id.clone(),
             output: "filled".to_string(),
             attempts: 1,
         });
@@ -1119,6 +942,7 @@ mod tests {
         let state = DispatchedJob::<PlaceOrder>::InFlight {
             job_id: JobId::new(),
         };
+
         assert_eq!(
             state.settle(confirmed(JobId::new())).unwrap_err(),
             DispatchRefused::OutcomeMismatch
@@ -1142,6 +966,7 @@ mod tests {
             output: "filled".to_string(),
             attempts: 1,
         });
+
         assert_eq!(
             DispatchedJob::<PlaceOrder>::Idle.evolve(&event),
             Err(DispatchReplay)
@@ -1154,10 +979,11 @@ mod tests {
             job_id: JobId::new(),
             failure: DispatchFailure::DeadLettered {
                 reason: DeadReason::Abandoned,
-                detail: "claim budget exhausted".to_string(),
+                detail: FailureDetail::ClaimBudgetExhausted,
             },
             attempts: 3,
         });
+
         let encoded = serde_json::to_string(&state).unwrap();
         let decoded: DispatchedJob<PlaceOrder> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, state);
@@ -1168,10 +994,14 @@ mod tests {
     #[tokio::test]
     async fn dispatch_alone_does_not_enqueue() {
         let inspected = crate::job::with_pending_scope(async {
-            let _dispatch = DispatchedJob::<PlaceOrder>::Idle.dispatch(place()).unwrap();
+            let _dispatch = DispatchedJob::<PlaceOrder>::Idle
+                .dispatch::<Desk, _>(place())
+                .unwrap();
+
             take_pending().unwrap()
         })
         .await;
+
         assert!(inspected.is_empty());
     }
 
@@ -1200,12 +1030,13 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     enum ProbeVerdict {
         Settled,
-        NotSubmitted,
-        Indeterminate,
+        NotStarted,
+        Unknown,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     enum ProbeSubmit {
+        NestedThenFail,
         Succeed,
         RejectTerminal,
         FailTransient,
@@ -1223,91 +1054,106 @@ mod tests {
         type Input = Arc<std::sync::Mutex<Vec<&'static str>>>;
         type Output = String;
         type Error = OrderRejected;
-        type Origin = Desk;
+        type Id = u64;
 
-        const WORKER_NAME: &'static str = "probe";
         const KIND: &'static str = "probe";
 
-        fn label(&self) -> Label {
-            Label::new("probe")
+        async fn perform(
+            &self,
+            ctx: &JobContext,
+            input: &Self::Input,
+        ) -> Result<JobOutcome<String>, JobFailure<OrderRejected>> {
+            use JobFailure::{Terminal, Transient};
+            use OrderRejected::{NoFunds, OuterFailure, Timeout};
+            use ProbeSubmit::{FailTransient, NestedThenFail, RejectTerminal, Succeed};
+
+            input.lock().unwrap().push("submit");
+            match self.submit {
+                NestedThenFail => {
+                    let nested =
+                        execute(place(), ctx.clone(), Arc::new(()), Arc::default()).await?;
+
+                    assert!(matches!(nested, JobOutcome::Done(())));
+                    Err(Transient(OuterFailure))
+                }
+                Succeed => Ok(JobOutcome::Done("submitted".to_string())),
+                RejectTerminal => Err(Terminal(NoFunds)),
+                FailTransient => Err(Transient(Timeout)),
+            }
         }
 
-        fn origin_id(&self) -> u64 {
-            1
-        }
-
-        fn submit(
+        fn check(
             &self,
             _ctx: &JobContext,
             input: &Self::Input,
-        ) -> impl Future<Output = Result<JobOutcome<String>, JobFailure<OrderRejected>>> + Send
-        {
-            poll_fn(move |_| {
-                input.lock().unwrap().push("submit");
-                Poll::Ready(match self.submit {
-                    ProbeSubmit::Succeed => Ok(JobOutcome::Done("submitted".to_string())),
-                    ProbeSubmit::RejectTerminal => Err(JobFailure::Terminal(OrderRejected {
-                        reason: "no funds".to_string(),
-                    })),
-                    ProbeSubmit::FailTransient => Err(JobFailure::Transient(OrderRejected {
-                        reason: "timeout".to_string(),
-                    })),
-                })
-            })
-        }
-
-        fn reconcile(
-            &self,
-            _ctx: &JobContext,
-            input: &Self::Input,
-        ) -> impl Future<Output = Result<Reconciliation<String>, JobFailure<OrderRejected>>> + Send
+        ) -> impl Future<Output = Result<JobStatus<String>, JobFailure<OrderRejected>>> + Send
         {
             poll_fn(move |_| {
                 input.lock().unwrap().push("reconcile");
                 Poll::Ready(match self.verdict {
-                    ProbeVerdict::Settled => Ok(Reconciliation::Settled("reconciled".to_string())),
-                    ProbeVerdict::NotSubmitted => Ok(Reconciliation::NotSubmitted),
-                    ProbeVerdict::Indeterminate => {
-                        Ok(Reconciliation::Indeterminate(Duration::from_mins(1)))
-                    }
+                    ProbeVerdict::Settled => Ok(JobStatus::Completed("reconciled".to_string())),
+                    ProbeVerdict::NotStarted => Ok(JobStatus::NotStarted),
+                    ProbeVerdict::Unknown => Ok(JobStatus::Unknown(Duration::from_mins(1))),
                 })
             })
         }
     }
 
-    /// Test [`OriginPort`]: records deliveries, optionally failing them.
+    /// Test recipient: records deliveries, optionally failing them.
     #[derive(Default)]
     struct RecordingPort {
         delivered: std::sync::Mutex<Vec<(u64, DispatchOutcome<ProbeJob>)>>,
         unavailable: std::sync::atomic::AtomicBool,
     }
 
-    #[async_trait]
-    impl OriginPort<ProbeJob> for RecordingPort {
-        async fn deliver(
-            &self,
-            id: &u64,
-            outcome: DispatchOutcome<ProbeJob>,
-        ) -> Result<(), OriginDeliveryError> {
-            if self.unavailable.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(OriginDeliveryError::Transport("origin unavailable".into()));
-            }
-            self.delivered.lock().unwrap().push((*id, outcome));
-            Ok(())
-        }
-    }
-
     struct ProbeRun {
         calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
         port: Arc<RecordingPort>,
-        input: JobInput<ProbeJob>,
+        input: Arc<Recipients>,
     }
 
     fn probe_run() -> ProbeRun {
         let calls = Arc::new(std::sync::Mutex::new(vec![]));
         let port = Arc::new(RecordingPort::default());
-        let input = JobInput::new(calls.clone(), port.clone());
+        let receiver = port.clone();
+        let input = Arc::new(Recipients::recording::<ProbeJob>(move |stream, outcome| {
+            if receiver
+                .unavailable
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(OriginDeliveryError::Transport(
+                    io::Error::from(ErrorKind::NotConnected).into(),
+                ));
+            }
+
+            receiver
+                .delivered
+                .lock()
+                .unwrap()
+                .push((stream.aggregate_id.parse().unwrap(), outcome));
+            Ok(())
+        }));
+
         ProbeRun { calls, port, input }
+    }
+
+    async fn execute_entity(
+        job: &ProbeJob,
+        ctx: &JobContext,
+        run: &ProbeRun,
+    ) -> Result<JobOutcome<()>, JobFailure<OrderRejected>> {
+        let context = JobContext {
+            stream: Some(StreamIdentity::new("test", "1")),
+            ..ctx.clone()
+        };
+
+        execute(
+            job.clone(),
+            context,
+            Arc::new(run.calls.clone()),
+            run.input.clone(),
+        )
+        .await
     }
 
     fn probe(submit: ProbeSubmit, verdict: ProbeVerdict) -> ProbeJob {
@@ -1317,8 +1163,37 @@ mod tests {
     fn ctx_with_claim_seq(claim_seq: i64) -> JobContext {
         JobContext {
             claim_seq,
+            route: Some(crate::job::Route::Entity),
             ..JobContext::default()
         }
+    }
+
+    async fn deliver_verdict(job: &ProbeJob, ctx: &JobContext, run: &ProbeRun) {
+        assert!(run.port.delivered.lock().unwrap().is_empty());
+        let verdict = ctx.verdict.get().unwrap().as_ref().unwrap().clone();
+        let delivery = JobContext {
+            job_id: ctx.job_id(),
+            route: Some(crate::job::Route::Delivery(verdict)),
+            ..JobContext::default()
+        };
+
+        let outcome = execute_entity(job, &delivery, run).await.unwrap();
+        assert!(matches!(outcome, JobOutcome::Done(())));
+    }
+
+    #[tokio::test]
+    async fn nested_success_cannot_settle_a_failed_outer_execution() {
+        let run = probe_run();
+        let job = probe(ProbeSubmit::NestedThenFail, ProbeVerdict::NotStarted);
+        let ctx = ctx_with_claim_seq(2);
+        let result = execute_entity(&job, &ctx, &run).await;
+
+        assert!(matches!(
+            result,
+            Err(JobFailure::Transient(OrderRejected::OuterFailure))
+        ));
+        assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
+        assert!(ctx.verdict.get().is_none());
     }
 
     #[tokio::test]
@@ -1327,10 +1202,9 @@ mod tests {
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
         let ctx = ctx_with_claim_seq(2);
 
-        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
 
+        deliver_verdict(&job, &ctx, &run).await;
         assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert!(matches!(
@@ -1347,10 +1221,10 @@ mod tests {
         let run = probe_run();
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
 
-        let outcome = StandaloneJob::perform(&job, &ctx_with_claim_seq(3), &run.input)
-            .await
-            .unwrap();
+        let ctx = ctx_with_claim_seq(3);
+        let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
 
+        deliver_verdict(&job, &ctx, &run).await;
         assert_eq!(*run.calls.lock().unwrap(), ["reconcile"]);
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert!(matches!(
@@ -1363,9 +1237,9 @@ mod tests {
     #[tokio::test]
     async fn reconcile_not_submitted_authorizes_a_resubmit() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::NotSubmitted);
+        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::NotStarted);
 
-        let outcome = StandaloneJob::perform(&job, &ctx_with_claim_seq(4), &run.input)
+        let outcome = execute_entity(&job, &ctx_with_claim_seq(4), &run)
             .await
             .unwrap();
 
@@ -1376,9 +1250,9 @@ mod tests {
     #[tokio::test]
     async fn reconcile_indeterminate_defers_without_submitting_or_delivering() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Indeterminate);
+        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Unknown);
 
-        let outcome = StandaloneJob::perform(&job, &ctx_with_claim_seq(3), &run.input)
+        let outcome = execute_entity(&job, &ctx_with_claim_seq(3), &run)
             .await
             .unwrap();
 
@@ -1393,16 +1267,14 @@ mod tests {
         let job = probe(ProbeSubmit::RejectTerminal, ProbeVerdict::Settled);
         let ctx = ctx_with_claim_seq(2);
 
-        let failure = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap_err();
+        let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
 
-        assert!(matches!(failure, JobFailure::Terminal(_)));
+        assert!(matches!(outcome, JobOutcome::Done(())));
+        deliver_verdict(&job, &ctx, &run).await;
         assert!(matches!(
             run.port.delivered.lock().unwrap().as_slice(),
             [(1, DispatchOutcome(Verdict::Failed(settled)))]
-                if matches!(&settled.failure, DispatchFailure::Rejected(error)
-                    if error.reason == "no funds")
+                if matches!(&settled.failure, DispatchFailure::Rejected(OrderRejected::NoFunds))
         ));
     }
 
@@ -1415,7 +1287,9 @@ mod tests {
         let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
         let retry_delay = Duration::from_millis(750);
         let ctx = JobContext {
-            claim_seq: 2,
+            route: Some(crate::job::Route::Delivery(crate::job::Verdict::Success(
+                serde_json::json!("submitted"),
+            ))),
             delivery: DeliveryPolicy {
                 retry_delay,
                 ..DeliveryPolicy::default()
@@ -1423,9 +1297,7 @@ mod tests {
             ..JobContext::default()
         };
 
-        let outcome = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap();
+        let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
 
         assert!(matches!(outcome, JobOutcome::Defer(delay) if delay == retry_delay));
     }
@@ -1443,31 +1315,43 @@ mod tests {
         };
 
         assert_eq!(
-            delivery_deferral(&ctx, &OriginDeliveryError::Transport("down".into())),
+            delivery_deferral(
+                &ctx,
+                &OriginDeliveryError::Transport(io::Error::from(ErrorKind::NotConnected).into())
+            ),
             retry_delay
         );
         assert_eq!(
-            delivery_deferral(&ctx, &OriginDeliveryError::Refused("mismatch".into())),
+            delivery_deferral(
+                &ctx,
+                &OriginDeliveryError::Refused(DispatchRefused::OutcomeMismatch.into())
+            ),
             refused_backoff
         );
     }
 
     #[tokio::test]
-    async fn final_transient_attempt_delivers_the_dead_letter_verdict() {
+    async fn delivery_of_retry_exhaustion_preserves_the_attempt_count() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotSubmitted);
+        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotStarted);
         let ctx = JobContext {
-            claim_seq: 9,
+            route: Some(crate::job::Route::Delivery(
+                crate::job::Verdict::Exhausted {
+                    reason: DeadReason::RetriesExhausted,
+                    detail: FailureDetail::ExecutionTimeout {
+                        limit: Duration::from_secs(1),
+                    },
+                },
+            )),
             attempt: 4,
             max_attempts: 5,
             ..JobContext::default()
         };
 
-        let failure = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap_err();
+        let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
 
-        assert!(matches!(failure, JobFailure::Transient(_)));
+        assert!(matches!(outcome, JobOutcome::Done(())));
+        assert!(run.calls.lock().unwrap().is_empty());
         assert!(matches!(
             run.port.delivered.lock().unwrap().as_slice(),
             [(1, DispatchOutcome(Verdict::Failed(settled)))]
@@ -1480,17 +1364,14 @@ mod tests {
     #[tokio::test]
     async fn nonfinal_transient_attempt_delivers_nothing() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotSubmitted);
+        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotStarted);
         let ctx = JobContext {
-            claim_seq: 9,
             attempt: 1,
             max_attempts: 5,
-            ..JobContext::default()
+            ..ctx_with_claim_seq(9)
         };
 
-        let failure = StandaloneJob::perform(&job, &ctx, &run.input)
-            .await
-            .unwrap_err();
+        let failure = execute_entity(&job, &ctx, &run).await.unwrap_err();
 
         assert!(matches!(failure, JobFailure::Transient(_)));
         assert!(run.port.delivered.lock().unwrap().is_empty());

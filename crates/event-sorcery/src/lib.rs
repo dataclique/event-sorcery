@@ -94,8 +94,6 @@ mod deterministic_projection;
 mod dispatch;
 mod engine;
 mod job;
-mod job_backend;
-mod job_store;
 mod lifecycle;
 mod persistence;
 mod projection;
@@ -141,25 +139,28 @@ pub use deterministic_projection::Projection;
 pub use dispatch::fx_marker;
 pub use dispatch::{
     Contains, DeliveryPolicy, DispatchEvent, DispatchFailure, DispatchOutcome, DispatchRefused,
-    DispatchReplay, DispatchedJob, Effect, Fx, Here, Job, JobDispatch, JobInput, JobList,
-    OriginDeliveryError, OriginPort, Reconciliation, Settled, SettledFailure, There, fx,
-    uneventful,
+    DispatchReplay, DispatchedJob, Effect, Fx, Here, JobDispatch, JobList, OriginDeliveryError,
+    Settled, SettledFailure, There, fx, uneventful,
 };
 pub use engine::{
     CheckedCommit, CommitRequest, EngineError, JobSeed, OpaqueCommitRequest, OpaqueProposedEvent,
     OpaqueStoredEvent, PreparedCommit, PreparedJob, PreparedSnapshot, SnapshotUpdate,
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
+pub use job::recovery::{Dispatch, DispatchError, DispatchResult, DispatchStatus, LoadError};
+pub use job::runtime::{
+    ClaimedJob, JobClaimHandle, JobClaimResult, JobEnqueueError, JobLeaseResult, JobRuntime,
+    JobRuntimeError, JobSettlementResult, WorkerSettlementError,
+};
+pub use job::store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseRenewal};
+#[cfg(feature = "test-support")]
+pub use job::worker::conformance::{process_test_task, test_job_poller};
+pub use job::worker::{Backoff, Clock, JobScheduleError, JobWorkerConfig, run_job};
 pub use job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
-    JobStoreError, Label, PreparedJobRenewal, PreparedPendingJobs, StandaloneJob, plan_job_renewal,
+    DeadReason, FailureDetail, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome,
+    JobSettlement, JobSettlementFoldError, JobStatus, JobStoreError, PreparedJobRenewal,
+    PreparedPendingJobs, WorkerName, plan_job_renewal,
 };
-pub use job_backend::{
-    Backoff, ClaimedJob, Clock, EventStoreBackend, JobClaimHandle, JobClaimResult, JobEnqueueError,
-    JobLeaseResult, JobRuntime, JobRuntimeError, JobScheduleError, JobSettlementResult,
-    JobWorkerConfig, run_job,
-};
-pub use job_store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseRenewal};
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};
 pub use persistence::{
@@ -198,10 +199,8 @@ pub(crate) type EsCqrs<Entity, Backend> = CqrsFramework<
 #[doc(hidden)]
 pub mod __worker {
     pub use apalis_core::monitor::Monitor;
-    pub use apalis_core::task::data::Data;
-    pub use apalis_core::worker::builder::WorkerBuilder;
 
-    pub use crate::job_backend::JobInput;
+    pub use crate::job::worker::register;
 }
 
 /// The core abstraction for event-sourced domain entities.

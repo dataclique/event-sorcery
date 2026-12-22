@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome, Label, Never, Nil,
-    Reconciliation, Settled, fx, jobs,
+    EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome, JobStatus, Never, Nil, Settled,
+    fx, jobs,
 };
 
 fn ok<Value, Error: Debug>(result: Result<Value, Error>) -> Value {
@@ -114,20 +114,11 @@ impl Job for BenchJob {
     type Input = ();
     type Output = u64;
     type Error = Never;
-    type Origin = BenchEntity;
+    type Id = u64;
 
-    const WORKER_NAME: &'static str = "bench-job";
     const KIND: &'static str = "bench-job";
 
-    fn label(&self) -> Label {
-        Label::new("bench-job")
-    }
-
-    fn origin_id(&self) -> u64 {
-        self.origin
-    }
-
-    fn submit(
+    fn perform(
         &self,
         _ctx: &JobContext,
         _input: &(),
@@ -135,12 +126,12 @@ impl Job for BenchJob {
         ready(Ok(JobOutcome::Done(self.amount)))
     }
 
-    fn reconcile(
+    fn check(
         &self,
         _ctx: &JobContext,
         _input: &(),
-    ) -> impl Future<Output = Result<Reconciliation<u64>, JobFailure<Never>>> + Send {
-        ready(Ok(Reconciliation::Settled(self.amount)))
+    ) -> impl Future<Output = Result<JobStatus<u64>, JobFailure<Never>>> + Send {
+        ready(Ok(JobStatus::Completed(self.amount)))
     }
 }
 
@@ -156,7 +147,7 @@ fn bench_dispatch_machine(criterion: &mut Criterion) {
 
     group.bench_function("dispatch_guarded_kickoff", |bencher| {
         let idle = DispatchedJob::<BenchJob>::Idle;
-        bencher.iter(|| ok(idle.dispatch(black_box(job()))));
+        bencher.iter(|| ok(idle.dispatch::<BenchEntity, _>(black_box(job()))));
     });
 
     group.bench_function("evolve_dispatched", |bencher| {
@@ -170,11 +161,15 @@ fn bench_dispatch_machine(criterion: &mut Criterion) {
 
     group.bench_function("settle_confirmed", |bencher| {
         let job_id = JobId::new();
-        let in_flight = DispatchedJob::<BenchJob>::InFlight { job_id };
+        let in_flight = DispatchedJob::<BenchJob>::InFlight {
+            job_id: job_id.clone(),
+        };
         bencher.iter(|| {
             ok(
                 in_flight.settle(black_box(DispatchOutcome::simulated_confirmed(
-                    job_id, 100, 1,
+                    job_id.clone(),
+                    100,
+                    1,
                 ))),
             )
         });
