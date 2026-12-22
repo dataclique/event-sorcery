@@ -301,7 +301,24 @@ impl std::fmt::Debug for Clock {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    proptest! {
+        #[test]
+        fn later_retries_never_shorten_the_wait_or_exceed_the_cap(
+            base in 1_u64..60_000, cap in 1_u64..600_000, attempt in 0_u32..40,
+            factor in 1.0_f32..4.0,
+        ) {
+            let policy = Backoff {base: Duration::from_millis(base), cap: Duration::from_millis(cap), factor};
+            let current = policy.delay(attempt).unwrap();
+            let next = policy.delay(attempt + 1).unwrap();
+            prop_assert!(current <= next);
+            prop_assert!(next <= policy.cap);
+        }
+    }
+
     #[test]
     fn invalid_backoff_configuration_is_rejected() {
         for factor in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.5] {

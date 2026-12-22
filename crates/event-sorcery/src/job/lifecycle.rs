@@ -417,7 +417,15 @@ impl EventSourced for JobState {
                     attempt,
                     ..
                 },
-                VerdictSealed { verdict },
+                VerdictSealed {
+                    verdict:
+                        verdict @ (Success(_)
+                        | Rejected(_)
+                        | Exhausted {
+                            reason: DeadReason::RetriesExhausted,
+                            ..
+                        }),
+                },
             ) => Pending {
                 route: Some(Delivery(verdict.clone())),
                 kind: kind.clone(),
@@ -625,5 +633,36 @@ impl EventSourced for JobState {
         }
 
         Ok(crate::Effect::Events(vec![event]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_cannot_seal_abandonment_or_disguise_a_rejection_as_exhaustion() {
+        use DeadReason::{Abandoned, Rejected};
+
+        let state = JobState::Claimed {
+            route: Some(Route::Entity),
+            kind: JobKind::new("confirm"),
+            payload: serde_json::json!({}),
+            worker: WorkerId::new("worker"),
+            claim_id: ClaimId::new(),
+            lease_until: DateTime::from_timestamp(60, 0).unwrap(),
+            run_at: DateTime::UNIX_EPOCH,
+            attempt: 1,
+            claims: 2,
+        };
+        for reason in [Abandoned, Rejected] {
+            let event = JobEvent::VerdictSealed {
+                verdict: Verdict::Exhausted {
+                    reason,
+                    detail: "failure".to_owned(),
+                },
+            };
+            assert_eq!(JobState::evolve(&state, &event).unwrap(), None);
+        }
     }
 }

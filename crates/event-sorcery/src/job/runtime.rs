@@ -557,3 +557,37 @@ fn valid_claim_deadline(now_ms: i64, lease_ms: i64) -> bool {
         .checked_add(lease_ms)
         .is_some_and(|millis| DateTime::from_timestamp_millis(millis).is_some())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::ClaimId;
+
+    #[test]
+    fn reclaim_after_a_crash_is_not_a_first_execution_even_without_a_recorded_failure() {
+        let first = JobClaimHandle {
+            route: None,
+            job_id: JobId::new(),
+            claim_seq: 2,
+            claim_id: ClaimId::new(),
+            lease_until_ms: 100,
+            attempt: 0,
+        };
+        assert!(first.is_first_execution());
+        let replacement = JobClaimHandle {
+            claim_seq: 3,
+            claim_id: ClaimId::new(),
+            lease_until_ms: 200,
+            ..first
+        };
+        assert!(!replacement.is_first_execution());
+    }
+
+    #[test]
+    fn a_claim_deadline_must_fit_both_the_clock_and_persisted_integer() {
+        let last = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
+        assert!(valid_claim_deadline(last - 1, 1));
+        assert!(!valid_claim_deadline(last, 1));
+        assert!(!valid_claim_deadline(i64::MAX, 1));
+    }
+}
