@@ -120,32 +120,46 @@ enum PollPage {
     ById { after: Option<QueueCursor> },
 }
 
-pub(super) fn poll_jobs<J: Job, Backend: EventBackend>(
-    poller: JobPoller<Backend>,
-) -> BoxStream<'static, Task<J>> {
-    use PollPage::{ById, Oldest};
+impl PollPage {
+    fn query(&self, kind: &str, now_ms: i64) -> (Predicate, Order) {
+        use PollPage::{ById, Oldest};
 
-    stream::unfold((poller, Oldest), |(backend, page)| async move {
-        let now_ms = backend.clock.now().timestamp_millis();
-        let mut predicate = poll_predicate(J::KIND, now_ms);
-        let order = match &page {
-            Oldest => poll_order(),
-            ById { after } => {
-                if let Some(QueueCursor(id)) = after {
-                    for group in &mut predicate.any_of {
-                        group.push(Term {
-                            column: "view_id".to_owned(),
-                            cmp: Cmp::Gt,
-                            value: Some(Value::Text(id.clone())),
-                        });
-                    }
-                }
+        match self {
+            Oldest => oldest_query(kind, now_ms),
+            ById { after } => (
+                poll_predicate(kind, now_ms, after.as_ref()),
                 Order {
                     column: "view_id".to_owned(),
                     ascending: true,
-                }
-            }
-        };
+                },
+            ),
+        }
+    }
+
+    fn next(self, candidates: &[String], limit: i64) -> Self {
+        use PollPage::{ById, Oldest};
+
+        if candidates.is_empty() || i64::try_from(candidates.len()) != Ok(limit) {
+            return Oldest;
+        }
+
+        match self {
+            Oldest => ById { after: None },
+            ById { .. } => ById {
+                after: candidates.last().cloned().map(QueueCursor),
+            },
+        }
+    }
+}
+
+pub(super) fn poll_jobs<J: Job, Backend: EventBackend>(
+    poller: JobPoller<Backend>,
+) -> BoxStream<'static, Task<J>> {
+    use PollPage::Oldest;
+
+    stream::unfold((poller, Oldest), |(backend, page)| async move {
+        let now_ms = backend.clock.now().timestamp_millis();
+        let (predicate, order) = page.query(J::KIND, now_ms);
 
         let candidates =
             match (backend.runtime.scan)(predicate, order, backend.config.scan_limit).await {
@@ -157,18 +171,7 @@ pub(super) fn poll_jobs<J: Job, Backend: EventBackend>(
                 }
             };
 
-        let next = if !candidates.is_empty()
-            && i64::try_from(candidates.len()) == Ok(backend.config.scan_limit)
-        {
-            match page {
-                Oldest => ById { after: None },
-                ById { .. } => ById {
-                    after: candidates.last().cloned().map(QueueCursor),
-                },
-            }
-        } else {
-            Oldest
-        };
+        let next = page.next(&candidates, backend.config.scan_limit);
 
         for view_id in candidates {
             use JobClaimResult::{Abandoned, Claimed, Contended, Skipped};
@@ -206,50 +209,42 @@ pub(super) fn poll_jobs<J: Job, Backend: EventBackend>(
     .boxed()
 }
 
-pub(in crate::job) fn poll_predicate(kind: &str, now_ms: i64) -> Predicate {
-    let kind_eq = || Term {
-        column: "kind".to_string(),
-        cmp: Cmp::Eq,
-        value: Some(Value::Text(kind.to_string())),
+fn poll_predicate(kind: &str, now_ms: i64, after: Option<&QueueCursor>) -> Predicate {
+    use Cmp::{Eq, Gt, Le, Lt};
+    use Value::{Int, Text};
+
+    let term = |column: &str, cmp, value| Term {
+        column: column.to_owned(),
+        cmp,
+        value: Some(value),
     };
 
-    let status_eq = |status: &str| Term {
-        column: "status".to_string(),
-        cmp: Cmp::Eq,
-        value: Some(Value::Text(status.to_string())),
+    let eligible = |status: &str, column, cmp| {
+        [
+            term("kind", Eq, Text(kind.to_owned())),
+            term("status", Eq, Text(status.to_owned())),
+            term(column, cmp, Int(now_ms)),
+        ]
+        .into_iter()
+        .chain(after.map(|QueueCursor(id)| term("view_id", Gt, Text(id.clone()))))
+        .collect()
     };
 
     Predicate {
         any_of: vec![
-            // Pending and due.
-            vec![
-                kind_eq(),
-                status_eq("pending"),
-                Term {
-                    column: "run_at".to_string(),
-                    cmp: Cmp::Le,
-                    value: Some(Value::Int(now_ms)),
-                },
-            ],
-            // Claimed with an expired lease.
-            vec![
-                kind_eq(),
-                status_eq("claimed"),
-                Term {
-                    column: "lease_until".to_string(),
-                    cmp: Cmp::Lt,
-                    value: Some(Value::Int(now_ms)),
-                },
-            ],
+            eligible("pending", "run_at", Le),
+            eligible("claimed", "lease_until", Lt),
         ],
     }
 }
 
-pub(in crate::job) fn poll_order() -> Order {
-    Order {
-        column: "run_at".to_string(),
+pub(in crate::job) fn oldest_query(kind: &str, now_ms: i64) -> (Predicate, Order) {
+    let order = Order {
+        column: "run_at".to_owned(),
         ascending: true,
-    }
+    };
+
+    (poll_predicate(kind, now_ms, None), order)
 }
 
 #[cfg(test)]
@@ -262,9 +257,13 @@ mod tests {
     use crate::{JobClaimHandle, StreamIdentity};
 
     fn delivery(payload: JsonValue) -> ClaimedJob {
+        claimed(payload, Some(Route::Delivery(Verdict::Success(json!(42)))))
+    }
+
+    fn claimed(payload: JsonValue, route: Option<Route>) -> ClaimedJob {
         ClaimedJob {
             handle: JobClaimHandle {
-                route: Some(Route::Delivery(Verdict::Success(json!(42)))),
+                route,
                 job_id: JobId::new(),
                 claim_seq: 4,
                 claim_id: ClaimId::new(),
@@ -300,11 +299,9 @@ mod tests {
         });
 
         for route in [None, Some(Route::Independent)] {
-            let mut claim = delivery(payload.clone());
-            claim.handle.route = route.clone();
-            let handle = &claim.handle;
-            let owner = handle.claim_id.clone();
-            let id = handle.job_id.clone();
+            let claim = claimed(payload.clone(), route.clone());
+            let owner = claim.handle.claim_id.clone();
+            let id = claim.handle.job_id.clone();
             let task = build_task::<JsonValue>(claim, &JobWorkerConfig::default()).unwrap();
             let ctx = JobContext::from_request(&task).await.unwrap();
 
@@ -320,8 +317,7 @@ mod tests {
     #[test]
     fn malformed_entity_work_never_falls_back_to_an_ordinary_task() {
         let config = JobWorkerConfig::default();
-        let mut claim = delivery(json!({"job": 9}));
-        claim.handle.route = Some(Route::Entity);
+        let claim = claimed(json!({"job": 9}), Some(Route::Entity));
         assert!(build_task::<JsonValue>(claim, &config).is_none());
 
         let invalid_job = delivery(json!({

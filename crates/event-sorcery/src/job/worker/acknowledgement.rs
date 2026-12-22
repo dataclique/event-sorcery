@@ -210,16 +210,10 @@ fn ack_plan<J: Job>(result: &Result<JobOutcome<()>, BoxDynError>) -> AckPlan {
 }
 
 fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-
-    message
+    std::iter::successors(error.source(), |cause| cause.source())
+        .fold(error.to_string(), |message, cause| {
+            message + ": " + &cause.to_string()
+        })
 }
 
 /// Records lease extensions for the same claim until it is cancelled, replaced,
@@ -584,14 +578,17 @@ mod tests {
 
         let clock = Clock::from_fn(|| DateTime::UNIX_EPOCH);
         let config = JobWorkerConfig::default();
-        let mut ctx = JobContext {
+        let ctx = JobContext {
             claim_id: ClaimId::new(),
             attempt: config.max_attempts - 1,
+            delivery: crate::DeliveryPolicy {
+                retry_delay: Duration::from_secs(17),
+                ..config.delivery
+            },
             route: Some(Delivery(Verdict::Success(42.into()))),
             ..JobContext::default()
         };
 
-        ctx.delivery.retry_delay = Duration::from_secs(17);
         let limit = config.execution_timeout;
         let failure = || AckPlan::Failed(FailureDetail::ExecutionTimeout { limit });
         let command = ack_command(&config, &clock, &ctx, failure()).unwrap();
@@ -603,7 +600,11 @@ mod tests {
         assert_eq!(claim_id, ctx.claim_id);
         assert_eq!(run_at, DateTime::UNIX_EPOCH + TimeDelta::seconds(17));
 
-        ctx.route = Some(Independent);
+        let ctx = JobContext {
+            route: Some(Independent),
+            ..ctx
+        };
+
         assert!(matches!(
             ack_command(&config, &clock, &ctx, failure()).unwrap(),
             Kill { claim_id, reason: DeadReason::RetriesExhausted, error }

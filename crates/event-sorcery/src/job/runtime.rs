@@ -12,7 +12,7 @@ use super::worker::acknowledgement::{
     SETTLEMENT_TIMEOUT, SettlementDeadlineElapsed, SettlementTimeoutOutOfRange, SettlementVerdict,
     report_fenced_settlement, settled_outcome, settlement_attempt,
 };
-use super::worker::polling::{poll_order, poll_predicate};
+use super::worker::polling::oldest_query;
 use super::{
     DeadReason, EnqueueRequest, FailureDetail, Job, JobCommand, JobId, JobKind, JobState,
     JobStoreError, Route, WorkerId, WorkerName, enqueue_request, enqueued_event,
@@ -278,8 +278,8 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         now_ms: i64,
         limit: u32,
     ) -> Result<Vec<String>, JobRuntimeError<Backend::Error>> {
-        let predicate = poll_predicate(&kind.0, now_ms);
-        Ok((self.scan)(predicate, poll_order(), i64::from(limit)).await?)
+        let (predicate, order) = oldest_query(&kind.0, now_ms);
+        Ok((self.scan)(predicate, order, i64::from(limit)).await?)
     }
 
     /// Claims one existing queue candidate through the canonical claim planner.
