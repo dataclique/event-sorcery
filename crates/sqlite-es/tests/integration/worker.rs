@@ -1106,7 +1106,11 @@ async fn polling_includes_claims_only_after_the_lease_deadline() {
 
     assert!(matches!(claim, JobClaimResult::Claimed(_)));
     for now in [6_000, 31_000] {
-        assert!(runtime.poll_jobs(&kind, now, 16).await.unwrap().is_empty());
+        assert_eq!(
+            runtime.poll_jobs(&kind, now, 16).await.unwrap(),
+            Vec::<String>::new(),
+            "lease is still held at {now} ms"
+        );
     }
 
     assert_eq!(
