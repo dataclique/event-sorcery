@@ -111,6 +111,7 @@ where
                 return async move { Err(Box::new(error) as BoxDynError) }.boxed();
             }
         };
+
         if let Err(error) = self.config.backoff.validate() {
             error!(
                 ?error,
@@ -125,6 +126,7 @@ where
                 return async move { Err(Box::new(error) as BoxDynError) }.boxed();
             }
         };
+
         if lease_until_ms < self.clock.now().timestamp_millis() {
             warn!(job_id = %ctx.job_id, "job lease expired before execution");
             return async { Err(Box::new(LeaseExpiredBeforeExecution) as BoxDynError) }.boxed();
@@ -160,16 +162,18 @@ where
                 match timeout(config.execution_timeout, run).await {
                     Ok(Ok(outcome)) => Ok(outcome),
                     Ok(Err(error)) => Err(error.into()),
-                    Err(_elapsed) => Err(format!(
-                        "job execution exceeded {:?}",
-                        config.execution_timeout
-                    )
-                    .into()),
+                    Err(_elapsed) => {
+                        Err(format!("job execution exceeded {:?}", config.execution_timeout).into())
+                    }
                 };
+
             let plan = ack_plan::<J, Mode>(&result);
 
             let settlement = if lost.load(Ordering::Relaxed) {
-                warn!(job_id = %ctx.job_id, "lease lost during execution; re-claimer owns the outcome");
+                warn!(
+                    job_id = %ctx.job_id,
+                    "lease lost during execution; re-claimer owns the outcome"
+                );
                 Ok(())
             } else {
                 ack(&jobs, &config, &clock, &ctx, plan).await
@@ -205,12 +209,16 @@ enum AckPlan {
 fn ack_plan<J: WorkerJob<Mode>, Mode>(
     result: &Result<JobOutcome<J::Output>, BoxDynError>,
 ) -> AckPlan {
+    use AckPlan::{Deferred, Failed, Rejected, Succeeded};
+    use JobFailure::{Terminal, Transient};
+    use JobOutcome::{Defer, Done};
+
     match result {
-        Ok(JobOutcome::Done(_)) => AckPlan::Succeeded,
-        Ok(JobOutcome::Defer(delay)) => AckPlan::Deferred(*delay),
+        Ok(Done(_)) => Succeeded,
+        Ok(Defer(delay)) => Deferred(*delay),
         Err(error) => match error.downcast_ref::<JobFailure<J::Error>>() {
-            Some(JobFailure::Terminal(_)) => AckPlan::Rejected(error_chain(&**error)),
-            Some(JobFailure::Transient(_)) | None => AckPlan::Failed(error_chain(&**error)),
+            Some(Terminal(_)) => Rejected(error_chain(&**error)),
+            Some(Transient(_)) | None => Failed(error_chain(&**error)),
         },
     }
 }
@@ -237,7 +245,10 @@ async fn renew_loop<Backend: EventBackend>(
     lost: Arc<AtomicBool>,
 ) {
     let job_id = ctx.job_id.to_string();
+
     loop {
+        use LeaseRenewal::{Held, Lost};
+
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -251,13 +262,18 @@ async fn renew_loop<Backend: EventBackend>(
             () = cancel.cancelled() => break,
             renewal = backend.renew(&job_id, ctx.claim_seq, new_lease.timestamp_millis()) => renewal,
         };
+
         match renewal {
-            Ok(LeaseRenewal::Lost) => {
-                error!(job_id = %ctx.job_id, claim_seq = ctx.claim_seq, "lease lost; stopping renewal");
+            Ok(Lost) => {
+                error!(
+                    job_id = %ctx.job_id,
+                    claim_seq = ctx.claim_seq,
+                    "lease lost; stopping renewal"
+                );
                 lost.store(true, Ordering::Relaxed);
                 break;
             }
-            Ok(LeaseRenewal::Held) => {}
+            Ok(Held) => {}
             Err(error) => {
                 warn!(?error, "lease renewal transient error");
             }
@@ -523,10 +539,12 @@ fn ack_command(
         }
         AckPlan::Failed(error_text) => error_text,
     };
+
     let failed = ctx
         .attempt
         .checked_add(1)
         .ok_or(JobScheduleError::AttemptOverflow)?;
+
     if failed >= config.max_attempts {
         return Ok(JobCommand::Kill {
             claim_id: ctx.claim_id.clone(),
@@ -621,12 +639,14 @@ mod tests {
                     SettlementVerdict::Applied
                 }))
             });
+
         tokio::pin!(settlement);
         assert!(futures_util::poll!(&mut settlement).is_pending());
         advance(Duration::from_millis(101)).await;
         let Poll::Ready(Err(error)) = futures_util::poll!(&mut settlement) else {
             panic!("expired settlement must return its last transient failure");
         };
+
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().to_string(),
             "first attempt"
@@ -647,6 +667,7 @@ mod tests {
         })
         .await
         .unwrap_err();
+
         assert_eq!(attempts, 1);
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
@@ -732,6 +753,7 @@ mod tests {
     fn ack_plan_maps_failure_classification() {
         let terminal: Result<JobOutcome<()>, BoxDynError> =
             Err(Box::new(JobFailure::Terminal(TestPerformError)));
+
         assert!(matches!(
             ack_plan::<FallibleJob, ()>(&terminal),
             AckPlan::Rejected(_)
@@ -739,6 +761,7 @@ mod tests {
 
         let transient: Result<JobOutcome<()>, BoxDynError> =
             Err(Box::new(JobFailure::Transient(TestPerformError)));
+
         assert!(matches!(
             ack_plan::<FallibleJob, ()>(&transient),
             AckPlan::Failed(_)

@@ -174,6 +174,7 @@ mod tests {
             let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
                 .await
                 .unwrap();
+
             let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap()
             else {
                 panic!("expected a new dispatch");
@@ -212,9 +213,11 @@ mod tests {
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
+
         let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
             panic!("expected a new dispatch");
         };
+
         run_claim(runtime.clone(), Submit, SystemTime::now()).await;
 
         // Simulate a partial read without modifying any persisted events.
@@ -388,9 +391,13 @@ mod tests {
         };
 
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-        let monitor = build_supervised_worker!(runtime.clone(), JobWorkerConfig::default(), Clock::system(), {
-            Registered<Candidate, JsonOutput> => JsonOutput(value)
-        }).on_event(move |_, event| {
+        let monitor = build_supervised_worker!(
+            runtime.clone(),
+            JobWorkerConfig::default(),
+            Clock::system(),
+            { Registered<Candidate, JsonOutput> => JsonOutput(value) }
+        )
+        .on_event(move |_, event| {
             if matches!(event, Success(_) | Error(_)) {
                 send.send(event.as_error()).unwrap();
             }
@@ -476,8 +483,14 @@ mod tests {
             .record_target(&SchemaTarget::new("job", 3, CompactionPolicy::Retain))
             .await
             .unwrap();
-        sqlx::query("UPDATE job_queue_projection SET payload = json_set(payload, '$.Live.Pending.run_at', 200)")
-            .execute(&pool).await.unwrap();
+
+        sqlx::query(
+            "UPDATE job_queue_projection \
+             SET payload = json_set(payload, '$.Live.Pending.run_at', 200)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let upgraded = JobRuntime::build(backend).await.unwrap();
         assert_eq!(
@@ -492,6 +505,7 @@ mod tests {
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
+
         assert!(runtime.load::<Receipt>(&9).await.unwrap().is_none());
 
         sqlx::query(
@@ -580,6 +594,7 @@ mod tests {
         let backend = SqliteBackend {
             pool: create_test_pool().await.unwrap(),
         };
+
         let runtime = JobRuntime::build(backend).await.unwrap();
         let Created(first) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
             panic!("expected a new receipt");
@@ -607,6 +622,7 @@ mod tests {
         let backend = SqliteBackend {
             pool: create_test_pool().await.unwrap(),
         };
+
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let peer = JobRuntime::build(backend.clone()).await.unwrap();
 

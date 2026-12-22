@@ -77,9 +77,11 @@ mod tests {
             .max_connections(1)
             .connect_with(pool.connect_options().as_ref().clone())
             .await?;
+
         let backend = PostgresBackend {
             pool: writer_pool.clone(),
         };
+
         backend.bootstrap_persistence().await?;
         let runtime = JobRuntime::build(backend).await?;
         let job_id = JobId::new();
@@ -128,10 +130,12 @@ mod tests {
         let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&writer_pool)
             .await?;
+
         let mut blocker = pool.begin().await?;
         let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await?;
+
         match delay {
             BeforePlanning => {
                 sqlx::query(
@@ -154,45 +158,67 @@ mod tests {
         let clock = Clock::from_fn(move || {
             (start + Duration::from_millis(observed.load(Ordering::Relaxed))).into()
         });
+
         let (sender, mut received) = mpsc::unbounded_channel::<JobId>();
         let config = JobWorkerConfig {
             lease_duration: Duration::from_millis(u64::try_from(lease_ms)?),
             max_concurrency: 1,
             ..JobWorkerConfig::default()
         };
+
         let monitor =
             build_supervised_worker!(runtime, config, clock, { ClaimClockProbe => sender });
+
         let mut worker = Box::pin(monitor.run());
-        timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            result = &mut worker => panic!("worker exited before its claim reached the blocking transaction: {result:?}"),
-            result = async {
-                loop {
-                    let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
-                        .bind(writer_pid).bind(blocker_pid).fetch_one(&pool).await?;
-                    if waiting { return Ok::<(), sqlx::Error>(()); }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+        let wait_for_blocker = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+                    .bind(writer_pid)
+                    .bind(blocker_pid)
+                    .fetch_one(&pool)
+                    .await?;
+
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
                 }
-            } => result,
-        }
-    })
-    .await??;
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut worker => {
+                    panic!("worker exited before its claim reached the blocker: {result:?}")
+                }
+                result = wait_for_blocker => result,
+            }
+        })
+        .await??;
+
         if matches!(delay, DuringCommit) {
             let statement: String =
                 sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid = $1")
                     .bind(writer_pid)
                     .fetch_one(&pool)
                     .await?;
+
             assert_eq!(statement, "COMMIT");
         }
+
         elapsed_ms.store(waited_ms, Ordering::Relaxed);
         blocker.rollback().await?;
+
         timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            result = &mut worker => panic!("worker exited before executing the claimed job: {result:?}"),
-            seen = received.recv() => assert_eq!(seen, Some(sentinel)),
-        }
-    }).await?;
+            tokio::select! {
+                result = &mut worker => {
+                    panic!("worker exited before executing the claimed job: {result:?}")
+                }
+                seen = received.recv() => assert_eq!(seen, Some(sentinel)),
+            }
+        })
+        .await?;
+
         drop(worker);
 
         let audit_deadline: i64 = sqlx::query_scalar(
@@ -202,10 +228,12 @@ mod tests {
         .bind(&job_key)
         .fetch_one(&pool)
         .await?;
+
         let expected_deadline = match delay {
             BeforePlanning => start_ms + i64::try_from(waited_ms)? + lease_ms,
             DuringCommit => start_ms + lease_ms,
         };
+
         assert_eq!(audit_deadline, expected_deadline);
         if matches!(delay, DuringCommit) {
             let checkpoint: (i64, i64) = sqlx::query_as(
@@ -214,6 +242,7 @@ mod tests {
             .bind(&job_key)
             .fetch_one(&pool)
             .await?;
+
             assert_eq!(checkpoint, (2, expected_deadline));
         }
         Ok(())

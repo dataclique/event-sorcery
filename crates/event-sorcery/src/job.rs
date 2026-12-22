@@ -812,6 +812,7 @@ fn plan_abandon(job_id: JobId, kind: &JobKind, claim_seq_usize: usize) -> ClaimD
         error!(%job_id, "failed to encode Dead{{Abandoned}}");
         return ClaimDecision::Skip;
     };
+
     ClaimDecision::Abandon {
         event,
         payload: payload_str,
@@ -967,15 +968,18 @@ pub(crate) fn prepare_pending() -> Result<PreparedPendingJobs, JobStoreError> {
                 })
             })
             .collect::<Result<Vec<_>, JobStoreError>>()?;
+
         let acknowledgements = pending
             .iter()
             .map(|entry| Arc::clone(&entry.committed))
             .collect();
+
         Ok::<_, JobStoreError>(PreparedPendingJobs {
             requests,
             acknowledgements,
         })
     });
+
     prepared.unwrap_or_else(|_| {
         Ok(PreparedPendingJobs {
             requests: Vec::new(),
@@ -1020,6 +1024,7 @@ fn resolve_run_at_ms(delay: Option<Duration>) -> Result<i64, JobStoreError> {
                 + chrono::Duration::from_std(delay).map_err(|_| JobStoreError::DelayOverflow)?
         }
     };
+
     Ok(run_at.timestamp_millis())
 }
 
@@ -1391,6 +1396,7 @@ mod tests {
         let welcome = SendEmail::Welcome {
             address: "a@example.com".to_string(),
         };
+
         let reminder = SendEmail::Reminder {
             address: "b@example.com".to_string(),
         };
@@ -1408,6 +1414,7 @@ mod tests {
                 claim_id: ClaimId("claim-b".to_string()),
             })
             .await;
+
         assert!(matches!(fenced, Err(JobError::Fenced)));
 
         let owned = state
@@ -1416,9 +1423,11 @@ mod tests {
             })
             .await
             .unwrap();
+
         let crate::Effect::Events(events) = owned else {
             panic!("expected events");
         };
+
         assert_eq!(events, vec![JobEvent::Succeeded]);
     }
 
@@ -1459,6 +1468,7 @@ mod tests {
         let Claimed { route, .. } = &mut state else {
             panic!("expected active claim")
         };
+
         *route = Some(Entity);
 
         let id = JobId::new();
@@ -1471,6 +1481,7 @@ mod tests {
                 payload,
                 lease_until_ms: None,
             };
+
             let ClaimDecision::Claim {
                 won,
                 payload: checkpoint,
@@ -1506,6 +1517,7 @@ mod tests {
                 claim_id: won.claim_id,
                 verdict: Success(serde_json::Value::Null),
             };
+
             assert!(matches!(
                 current.transition(contradictory).await,
                 Err(JobError::UnsupportedSettlement)
@@ -1524,6 +1536,7 @@ mod tests {
             attempt: 0,
             claims: 0,
         };
+
         let event = JobEvent::Claimed {
             exhaustion: None,
             worker: WorkerId::new("w"),
@@ -1545,6 +1558,7 @@ mod tests {
         else {
             panic!("expected Claimed");
         };
+
         assert_eq!(claims, 1);
         assert_eq!(claim_id, ClaimId("c".to_string()));
     }
@@ -1578,6 +1592,7 @@ mod tests {
         let JobState::Claimed { lease_until, .. } = &mut expected else {
             panic!("expected claimed state");
         };
+
         *lease_until = at(200);
 
         assert_eq!(JobState::evolve(&state, &renewal).unwrap(), Some(expected));
@@ -1662,6 +1677,7 @@ mod tests {
         else {
             panic!("expected Pending");
         };
+
         assert_eq!(claims, 3);
         assert_eq!(attempt, 1);
     }
@@ -1681,6 +1697,7 @@ mod tests {
                 attempt,
                 claims,
             };
+
             let event = JobEvent::Claimed {
                 exhaustion: None,
                 worker: WorkerId::new("property-worker"),
@@ -1750,6 +1767,7 @@ mod tests {
                 attempt,
                 claims,
             };
+
             let event = JobEvent::Rescheduled { run_at: at(run_at) };
 
             let evolved = JobState::evolve(&state, &event);

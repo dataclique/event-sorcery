@@ -549,6 +549,7 @@ impl EventSourced for JobState {
         else {
             return Err(JobError::Fenced);
         };
+
         if held != command.claim_id() {
             return Err(JobError::Fenced);
         }
@@ -680,6 +681,7 @@ mod tests {
             ClaimId::new(),
             u32::MAX,
         );
+
         assert_eq!(
             JobState::evolve(&delivering, &reclaim).unwrap(),
             Some(claimed(route, worker, replacement, u32::MAX))
@@ -754,6 +756,7 @@ mod tests {
                     detail: "failure".to_owned(),
                 },
             };
+
             assert_eq!(JobState::evolve(&state, &event).unwrap(), None);
         }
     }

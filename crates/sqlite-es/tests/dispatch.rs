@@ -147,6 +147,7 @@ mod tests {
             let error = || OrderRejected {
                 reason: "unavailable".to_owned(),
             };
+
             ready(match self.amount {
                 0 => Err(Terminal(error())),
                 1 => Err(Transient(error())),
@@ -236,9 +237,12 @@ mod tests {
 
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
-        let worker = build_supervised_worker!(runtime, config.clone(), Clock::from_fn(move || now.into()), {
-            PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), Arc::new(Hanging))
-        });
+        let worker = build_supervised_worker!(
+            runtime,
+            config.clone(),
+            Clock::from_fn(move || now.into()),
+            { PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), Arc::new(Hanging)) }
+        );
 
         timeout(
             Duration::from_secs(5),
@@ -250,9 +254,12 @@ mod tests {
 
         let later = now + config.delivery.retry_delay;
         let runtime = JobRuntime::build(backend).await.unwrap();
-        let worker = build_supervised_worker!(runtime, config, Clock::from_fn(move || later.into()), {
-            PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), origin.clone())
-        });
+        let worker = build_supervised_worker!(
+            runtime,
+            config,
+            Clock::from_fn(move || later.into()),
+            { PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), origin.clone()) }
+        );
 
         timeout(
             Duration::from_secs(5),
@@ -282,6 +289,7 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
+
             origin
                 .send(&7, DeskCommand::Place(PlaceOrder { amount, ..place() }))
                 .await
@@ -293,10 +301,14 @@ mod tests {
                 max_claims: 1,
                 ..JobWorkerConfig::default()
             };
+
             let runtime = JobRuntime::build(backend.clone()).await.unwrap();
-            let worker = build_supervised_worker!(runtime, config.clone(), Clock::from_fn(move || now.into()), {
-                PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), Arc::new(Offline))
-            });
+            let worker = build_supervised_worker!(
+                runtime,
+                config.clone(),
+                Clock::from_fn(move || now.into()),
+                { PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), Arc::new(Offline)) }
+            );
 
             timeout(
                 Duration::from_secs(5),
@@ -308,9 +320,12 @@ mod tests {
 
             let runtime = JobRuntime::build(backend).await.unwrap();
             let later = now + config.delivery.retry_delay;
-            let worker = build_supervised_worker!(runtime, config, Clock::from_fn(move || later.into()), {
-                PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), origin.clone())
-            });
+            let worker = build_supervised_worker!(
+                runtime,
+                config,
+                Clock::from_fn(move || later.into()),
+                { PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), origin.clone()) }
+            );
 
             timeout(
                 Duration::from_secs(5),
@@ -360,6 +375,7 @@ mod tests {
             .send(&7, DeskCommand::Place(place()))
             .await
             .unwrap_err();
+
         assert!(matches!(
             refused,
             AggregateError::UserError(LifecycleError::Apply(DeskError::Refused(
@@ -376,6 +392,7 @@ mod tests {
                     .claim_job(job_id, "ordinary", 2_000_000_000_000, 100, 1)
                     .await
                     .unwrap();
+
                 assert!(
                     matches!(claim, JobClaimResult::Skipped),
                     "an ordinary adapter cannot deliver a sealed verdict: {claim:?}"
@@ -393,6 +410,7 @@ mod tests {
                     acknowledged.notify_one();
                 }
             });
+
             timeout(
                 Duration::from_secs(5),
                 monitor.run_with_signal(async move {
@@ -415,6 +433,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
+
         assert_eq!(
             event_types,
             [
@@ -430,6 +449,7 @@ mod tests {
         let DispatchedJob::Confirmed(settled_order) = &settled.order else {
             panic!("expected Confirmed, got {:?}", settled.order);
         };
+
         assert_eq!(settled_order.job_id(), job_id);
         assert_eq!(settled_order.output(), "filled");
         assert_eq!(settled_order.attempts(), 1);

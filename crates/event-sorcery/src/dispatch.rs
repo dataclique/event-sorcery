@@ -290,6 +290,7 @@ where
         job_id,
         job: job.clone(),
     };
+
     JobDispatch {
         event: event.into(),
         pending: PendingPush {
@@ -718,6 +719,7 @@ fn delivery_deferral(ctx: &JobContext, delivery_error: &OriginDeliveryError) -> 
         .stream
         .as_ref()
         .map(|stream| stream.aggregate_type.as_str());
+
     match delivery_error {
         Transport(_) => {
             warn!(
@@ -1051,6 +1053,7 @@ mod tests {
         let DeskEvent::Dispatch(DispatchEvent::Dispatched { job_id, job }) = &dispatch.event else {
             panic!("expected a Dispatched event");
         };
+
         assert_eq!(dispatch.pending.job_id, *job_id);
         assert_eq!(*job, place());
     }
@@ -1060,9 +1063,11 @@ mod tests {
         let state = DispatchedJob::<PlaceOrder>::InFlight {
             job_id: JobId::new(),
         };
+
         let Err(refused) = state.dispatch(place()) else {
             panic!("expected the in-flight guard to refuse");
         };
+
         assert_eq!(refused, DispatchRefused::InFlight);
     }
 
@@ -1073,9 +1078,11 @@ mod tests {
             output: "filled".to_string(),
             attempts: 1,
         });
+
         let Err(refused) = state.dispatch(place()) else {
             panic!("expected the confirmed guard to refuse");
         };
+
         assert_eq!(refused, DispatchRefused::AlreadyConfirmed);
     }
 
@@ -1088,6 +1095,7 @@ mod tests {
             }),
             attempts: 1,
         });
+
         let dispatch = state.dispatch(place()).unwrap();
         assert!(matches!(
             dispatch.event,
@@ -1109,6 +1117,7 @@ mod tests {
         let DispatchedJob::Confirmed(settled) = settled else {
             panic!("expected Confirmed, got {settled:?}");
         };
+
         assert_eq!(settled.job_id(), job_id);
         assert_eq!(settled.output(), "filled");
         assert_eq!(settled.attempts(), 1);
@@ -1131,6 +1140,7 @@ mod tests {
         let state = DispatchedJob::<PlaceOrder>::InFlight {
             job_id: JobId::new(),
         };
+
         assert_eq!(
             state.settle(confirmed(JobId::new())).unwrap_err(),
             DispatchRefused::OutcomeMismatch
@@ -1154,6 +1164,7 @@ mod tests {
             output: "filled".to_string(),
             attempts: 1,
         });
+
         assert_eq!(
             DispatchedJob::<PlaceOrder>::Idle.evolve(&event),
             Err(DispatchReplay)
@@ -1170,6 +1181,7 @@ mod tests {
             },
             attempts: 3,
         });
+
         let encoded = serde_json::to_string(&state).unwrap();
         let decoded: DispatchedJob<PlaceOrder> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, state);
@@ -1184,6 +1196,7 @@ mod tests {
             take_pending().unwrap()
         })
         .await;
+
         assert!(inspected.is_empty());
     }
 

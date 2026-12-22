@@ -252,6 +252,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
             payload,
             run_at_ms,
         };
+
         let event = enqueued_event(&request).map_err(runtime_job_error)?;
         let projection = pending_seed_payload(&request).map_err(runtime_job_error)?;
         self.backend
@@ -403,10 +404,12 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
         let run_at = DateTime::from_timestamp_millis(run_at_ms)
             .ok_or(JobRuntimeError::InvalidInstant(run_at_ms))?;
+
         let attempt = claim
             .attempt
             .checked_add(1)
             .ok_or(JobRuntimeError::AttemptExhausted)?;
+
         self.settle_job(
             &claim.job_id,
             JobCommand::RetrySchedule {
@@ -427,6 +430,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
         let run_at = DateTime::from_timestamp_millis(run_at_ms)
             .ok_or(JobRuntimeError::InvalidInstant(run_at_ms))?;
+
         self.settle_job(
             &claim.job_id,
             JobCommand::Reschedule {
@@ -573,6 +577,7 @@ mod tests {
             lease_until_ms: 100,
             attempt: 0,
         };
+
         assert!(first.is_first_execution());
         let replacement = JobClaimHandle {
             claim_seq: 3,
@@ -580,6 +585,7 @@ mod tests {
             lease_until_ms: 200,
             ..first
         };
+
         assert!(!replacement.is_first_execution());
     }
 

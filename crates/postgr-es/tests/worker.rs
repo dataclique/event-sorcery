@@ -69,12 +69,17 @@ mod tests {
             })
             .await
             .unwrap();
+
         let job_key = job_id.to_string();
         let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
 
-        let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::system(), {
-            WorkerProbe => sender
-        });
+        let monitor = build_supervised_worker!(
+            runtime,
+            JobWorkerConfig::default(),
+            Clock::system(),
+            { WorkerProbe => sender }
+        );
+
         let stop_after_acknowledgement = async {
             loop {
                 let status: String = sqlx::query_scalar(
@@ -84,12 +89,14 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
+
                 if status == "done" {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+
         timeout(
             Duration::from_secs(5),
             monitor.run_with_signal(stop_after_acknowledgement),
@@ -110,6 +117,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
+
         assert_eq!(checkpoint, (3, None));
     }
 
@@ -139,6 +147,7 @@ mod tests {
         else {
             panic!("expected initial claim");
         };
+
         let retry_at = run_at + 10_000;
         assert_eq!(
             original
@@ -153,9 +162,11 @@ mod tests {
             .connect_with(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
+
         let restarted_backend = PostgresBackend {
             pool: restarted_pool,
         };
+
         let restarted = JobRuntime::build(restarted_backend.clone()).await.unwrap();
         assert_eq!(
             restarted
@@ -178,6 +189,7 @@ mod tests {
         else {
             panic!("expected retry claim");
         };
+
         assert_eq!(retry.handle.attempt(), 1);
         let defer_until = retry_at + 10_000;
         assert_eq!(
@@ -201,6 +213,7 @@ mod tests {
         else {
             panic!("expected deferred claim");
         };
+
         assert_eq!(stale.handle.attempt(), 1);
 
         let reclaimer = JobRuntime::build(restarted_backend.clone()).await.unwrap();
@@ -219,6 +232,7 @@ mod tests {
         else {
             panic!("expected expired claim to be reclaimed");
         };
+
         assert_eq!(current.handle.attempt(), 1);
         assert_eq!(
             restarted.acknowledge_job(stale.handle).await.unwrap(),
@@ -259,9 +273,11 @@ mod tests {
             .connect_with(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
+
         let backend = PostgresBackend {
             pool: writer_pool.clone(),
         };
+
         backend.bootstrap_persistence().await.unwrap();
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let job_id = JobId::new();
@@ -290,11 +306,13 @@ mod tests {
             .fetch_one(&writer_pool)
             .await
             .unwrap();
+
         let mut blocker = pool.begin().await.unwrap();
         let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
+
         install_success_blocker(&pool).await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
             .execute(&mut *blocker)
@@ -302,7 +320,10 @@ mod tests {
             .unwrap();
         let mut pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
         tokio::select! {
-            blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+            blocked = timeout(
+                Duration::from_secs(5),
+                Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid)),
+            ) => {
                 blocked.expect("settlement must reach its success-event insert").unwrap();
             },
             result = &mut pending => {
@@ -325,6 +346,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+
         assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
         assert_eq!(event_types(&pool, job_id).await.unwrap(), canonical_before);
 
@@ -336,6 +358,7 @@ mod tests {
         else {
             panic!("expected the interrupted job to be reclaimed after lease expiry");
         };
+
         assert_eq!(reclaimed.handle.attempt(), 0);
         assert!(!reclaimed.handle.is_first_execution());
         assert_eq!(
@@ -362,9 +385,11 @@ mod tests {
             .connect_with(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
+
         let backend = PostgresBackend {
             pool: writer_pool.clone(),
         };
+
         backend.bootstrap_persistence().await.unwrap();
         let runtime = JobRuntime::build(backend).await.unwrap();
         let run_at = 1_700_000_000_000_i64;
@@ -385,11 +410,13 @@ mod tests {
             .fetch_one(&writer_pool)
             .await
             .unwrap();
+
         let mut blocker = pool.begin().await.unwrap();
         let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
+
         sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
             .execute(&mut *blocker)
             .await
@@ -409,6 +436,7 @@ mod tests {
                 }
             }
         });
+
         let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
         let config = JobWorkerConfig {
             max_concurrency: 1,
@@ -416,10 +444,14 @@ mod tests {
             renew_interval: Duration::from_millis(25),
             ..JobWorkerConfig::default()
         };
+
         let monitor = build_supervised_worker!(runtime, config, clock, { WorkerProbe => sender });
         let mut worker = Box::pin(monitor.run());
         tokio::select! {
-            blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+            blocked = timeout(
+                Duration::from_secs(5),
+                Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid)),
+            ) => {
                 blocked.expect("worker must reach its success-event insert").unwrap();
             },
             result = &mut worker => panic!("worker exited before acknowledgement blocked: {result:?}"),
@@ -440,6 +472,7 @@ mod tests {
                 .fetch_one(&writer_pool)
                 .await
                 .unwrap();
+
         assert_eq!(
             lease_until,
             run_at + lease_ms,
@@ -458,9 +491,11 @@ mod tests {
             .connect_with(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
+
         let backend = PostgresBackend {
             pool: writer_pool.clone(),
         };
+
         backend.bootstrap_persistence().await.unwrap();
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let observer = JobRuntime::build(backend).await.unwrap();
@@ -484,6 +519,7 @@ mod tests {
         else {
             panic!("expected initial claim");
         };
+
         sqlx::raw_sql(
             "CREATE FUNCTION hold_settled_queue_row() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -501,18 +537,23 @@ mod tests {
             .fetch_one(&writer_pool)
             .await
             .unwrap();
+
         let mut blocker = pool.begin().await.unwrap();
         let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
+
         sqlx::query("SELECT pg_advisory_xact_lock(782341, 11)")
             .execute(&mut *blocker)
             .await
             .unwrap();
         let mut pending = tokio::spawn(async move { runtime.acknowledge_job(claim.handle).await });
         tokio::select! {
-            blocked = timeout(Duration::from_secs(5), Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid))) => {
+            blocked = timeout(
+                Duration::from_secs(5),
+                Box::pin(wait_for_success_block(&pool, writer_pid, blocker_pid)),
+            ) => {
                 blocked.expect("settlement must reach the queue update").unwrap();
             },
             result = &mut pending => panic!("settlement returned before blocking: {result:?}"),
@@ -530,6 +571,7 @@ mod tests {
         .fetch_one(&writer_pool)
         .await
         .unwrap();
+
         assert_eq!(stored, (2, "claimed".to_owned(), run_at + lease_ms));
         assert_eq!(
             event_types(&pool, job_id).await.unwrap(),
@@ -580,6 +622,7 @@ mod tests {
         else {
             panic!("expected an active claim");
         };
+
         sqlx::raw_sql(
             "CREATE FUNCTION reject_settlement_append() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -598,9 +641,11 @@ mod tests {
             .acknowledge_job(claim.handle.clone())
             .await
             .unwrap_err();
+
         let JobRuntimeError::Aggregate(source) = failure else {
             panic!("expected a transient aggregate error, got {failure:?}");
         };
+
         let sql_error = source.downcast_ref::<sqlx::Error>().unwrap();
         assert_eq!(
             sql_error.as_database_error().unwrap().code().as_deref(),
@@ -644,6 +689,7 @@ mod tests {
         else {
             panic!("expected an active claim");
         };
+
         // A marked store must use the protected lock, even before activation.
         sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
             .execute(&pool)
@@ -665,11 +711,13 @@ mod tests {
         let Err(JobRuntimeError::Aggregate(source)) = outcome else {
             panic!("expected the original transaction error, got {outcome:?}");
         };
+
         let error = source
             .downcast_ref::<sqlx::Error>()
             .unwrap()
             .as_database_error()
             .unwrap();
+
         assert_eq!(error.code().as_deref(), Some("40001"));
         assert_eq!(error.message(), "fixture feed fence abort");
         assert_eq!(
@@ -700,6 +748,7 @@ mod tests {
         else {
             panic!("expected a live claim");
         };
+
         sqlx::query("DELETE FROM job_queue_projection WHERE view_id = $1")
             .bind(job_id.to_string())
             .execute(&pool)
@@ -785,6 +834,7 @@ mod tests {
                 Duration::from_secs(3)
             }
         };
+
         for (job_id, run_at) in [(rejected, 1), (next, 2)] {
             runtime
                 .enqueue_job_payload(
@@ -801,13 +851,16 @@ mod tests {
             settlement_timeout: Duration::from_millis(250),
             ..JobWorkerConfig::default()
         };
+
         let monitor =
             build_supervised_worker!(runtime, config, Clock::system(), { WorkerProbe => sender });
+
         let completed_bodies = async {
             assert_eq!(received.recv().await, Some((rejected, 7)));
             assert_eq!(received.recv().await, Some((next, 7)));
             Ok(())
         };
+
         timeout(
             deadline,
             Box::pin(monitor.run_with_signal(completed_bodies)),
@@ -849,6 +902,7 @@ mod tests {
                 .bind(blocker_pid)
                 .fetch_one(pool)
                 .await?;
+
             if waiting {
                 return Ok(());
             }

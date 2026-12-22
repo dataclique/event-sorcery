@@ -35,6 +35,7 @@ impl<'de> Deserialize<'de> for DispatchKey {
         let encoded = String::deserialize(decoder)?;
         let (kind, caller): (String, String) =
             serde_json::from_str(&encoded).map_err(D::Error::custom)?;
+
         let key = Self::for_kind(&kind, &caller).map_err(D::Error::custom)?;
         if key.as_str() != encoded {
             return Err(D::Error::custom("noncanonical dispatch key"));
@@ -145,6 +146,7 @@ mod tests {
         for invalid in ["42", "not-json", r#"["order",42]"#, r#"["order", "42"]"#] {
             let error =
                 serde_json::from_value::<DispatchKey>(serde_json::json!(invalid)).unwrap_err();
+
             assert!(error.is_data(), "{invalid}: {error}");
         }
     }

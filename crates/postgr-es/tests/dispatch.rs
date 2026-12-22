@@ -191,6 +191,7 @@ mod tests {
             .build()
             .await
             .unwrap();
+
         let origin_id = 7;
         origin
             .send(
@@ -203,6 +204,7 @@ mod tests {
         let DispatchedJob::InFlight { job_id } = request.submission else {
             panic!("expected a durable dispatch");
         };
+
         let job_key = job_id.to_string();
         let external = Arc::new(ExternalProbe::default());
         let original = JobRuntime::build(backend.clone()).await.unwrap();
@@ -215,23 +217,29 @@ mod tests {
             observed_clock.notify_one();
             first_claim_at.into()
         });
+
         let renew_interval = Duration::from_millis(25);
         let config = JobWorkerConfig {
             renew_interval,
             ..JobWorkerConfig::default()
         };
+
         let monitor = build_supervised_worker!(original, config, clock, {
             SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
         });
+
         // Drop the worker after the fake service accepts the request, before it returns a verdict.
         timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            result = Box::pin(monitor.run()) => panic!("worker exited before acceptance: {result:?}"),
-            () = external.accepted.notified() => {},
-        }
-    })
-    .await
-    .expect("the original worker must reach the external submission");
+            tokio::select! {
+                result = Box::pin(monitor.run()) => {
+                    panic!("worker exited before acceptance: {result:?}")
+                }
+                () = external.accepted.notified() => {},
+            }
+        })
+        .await
+        .expect("the original worker must reach the external submission");
+
         assert_eq!(external.accepted_job.get(), Some(&job_id));
         assert_eq!(external.submissions.load(Ordering::Relaxed), 1);
         // Drain the claim-time clock notification before checking for a renewal tick.
@@ -250,14 +258,20 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
+
         assert_eq!(version, 2);
 
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let check_at =
             SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(lease_until).unwrap() + 1);
-        let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || check_at.into()), {
-            SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
-        });
+
+        let monitor = build_supervised_worker!(
+            runtime,
+            JobWorkerConfig::default(),
+            Clock::from_fn(move || check_at.into()),
+            { SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone()) }
+        );
+
         timeout(
             Duration::from_secs(5),
             monitor.run_with_signal(wait_for_queue_version(&pool, &job_key, 4)),
@@ -279,6 +293,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
+
         let check_at_ms = i64::try_from(
             check_at
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -286,6 +301,7 @@ mod tests {
                 .as_millis(),
         )
         .unwrap();
+
         assert_eq!(
             deferred,
             ("pending".to_owned(), check_at_ms + 10_000, "0".to_owned())
@@ -293,9 +309,13 @@ mod tests {
 
         let runtime = JobRuntime::build(backend).await.unwrap();
         let next_check = check_at + Duration::from_secs(10);
-        let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::from_fn(move || next_check.into()), {
-            SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
-        });
+        let monitor = build_supervised_worker!(
+            runtime,
+            JobWorkerConfig::default(),
+            Clock::from_fn(move || next_check.into()),
+            { SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone()) }
+        );
+
         timeout(
             Duration::from_secs(5),
             monitor.run_with_signal(wait_for_queue_version(&pool, &job_key, 8)),
@@ -309,6 +329,7 @@ mod tests {
         let DispatchedJob::Confirmed(verdict) = settled.submission else {
             panic!("expected the origin to receive its confirmed verdict");
         };
+
         assert_eq!(
             (verdict.job_id(), *verdict.output(), verdict.attempts()),
             (job_id, 42, 1)
@@ -321,6 +342,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
+
         assert_eq!(
             events,
             [
@@ -348,6 +370,7 @@ mod tests {
                     .fetch_one(pool)
                     .await
                     .map_err(std::io::Error::other)?;
+
             if version >= expected {
                 return Ok(());
             }

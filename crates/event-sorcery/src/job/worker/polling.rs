@@ -14,7 +14,7 @@ use indexed_query::{Cmp, Order, Predicate, Term, Value};
 
 use super::acknowledgement::InitialLeaseDeadline;
 use super::{Clock, JobWorkerConfig, WorkerJob};
-use crate::job::WorkerId;
+use crate::job::{EntityEnvelope, Route, WorkerId};
 use crate::{
     ClaimedJob, EventBackend, JobClaimResult, JobContext, JobId, JobRuntime, JobRuntimeError,
 };
@@ -44,6 +44,7 @@ impl<Backend: EventBackend> JobPoller<Backend> {
                 J::accepts,
             )
             .await?;
+
         match result {
             JobClaimResult::Claimed(claimed)
                 if claimed.handle.lease_until_ms < self.clock.now().timestamp_millis() =>
@@ -65,8 +66,8 @@ fn build_task<J: DeserializeOwned>(
 ) -> Option<Task<J>> {
     let ClaimedJob { handle, payload } = claimed;
     let job_id = handle.job_id;
-    let (stream, payload) = if crate::job::Route::for_entity(handle.route.as_ref()) {
-        match serde_json::from_value::<crate::job::EntityEnvelope>(payload) {
+    let (stream, payload) = if Route::for_entity(handle.route.as_ref()) {
+        match serde_json::from_value::<EntityEnvelope>(payload) {
             Ok(envelope) => (Some(envelope.stream), envelope.job),
             Err(error) => {
                 error!(?error, %job_id, "invalid entity dispatch envelope");
@@ -84,6 +85,7 @@ fn build_task<J: DeserializeOwned>(
             return None;
         }
     };
+
     let task = TaskBuilder::new(job)
         .data(InitialLeaseDeadline(handle.lease_until_ms))
         .data(JobContext {
@@ -99,6 +101,7 @@ fn build_task<J: DeserializeOwned>(
         })
         .task_id(TaskId::from_string(job_id.to_string()))
         .build();
+
     Some(task)
 }
 
@@ -167,6 +170,8 @@ pub(super) fn poll_jobs<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static
         };
 
         for view_id in candidates {
+            use JobClaimResult::{Abandoned, Claimed, Contended, Skipped};
+
             let job_id = match view_id.parse::<JobId>() {
                 Ok(job_id) => job_id,
                 Err(error) => {
@@ -177,16 +182,15 @@ pub(super) fn poll_jobs<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static
                     continue;
                 }
             };
+
             match backend.claim_one::<J, Mode>(job_id).await {
-                Ok(JobClaimResult::Claimed(claimed)) => {
+                Ok(Claimed(claimed)) => {
                     if let Some(task) = build_task::<J>(claimed, &backend.config) {
                         return Some((Some(task), (backend, Oldest)));
                     }
                 }
                 // An abandoned dead-letter freed the slot; contended/skip move on.
-                Ok(
-                    JobClaimResult::Abandoned | JobClaimResult::Contended | JobClaimResult::Skipped,
-                ) => {}
+                Ok(Abandoned | Contended | Skipped) => {}
                 Err(error) => {
                     warn!(?error, "job claim error; idling");
                     break;
@@ -207,11 +211,13 @@ pub(in crate::job) fn poll_predicate(kind: &str, now_ms: i64) -> Predicate {
         cmp: Cmp::Eq,
         value: Some(Value::Text(kind.to_string())),
     };
+
     let status_eq = |status: &str| Term {
         column: "status".to_string(),
         cmp: Cmp::Eq,
         value: Some(Value::Text(status.to_string())),
     };
+
     Predicate {
         any_of: vec![
             // Pending and due.
@@ -255,7 +261,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::job::{ClaimId, Route, Verdict};
+    use crate::job::{ClaimId, Verdict};
     use crate::{JobClaimHandle, StreamIdentity};
 
     fn delivery(payload: serde_json::Value) -> ClaimedJob {
@@ -274,8 +280,11 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_preserves_the_committed_stream_separately_from_the_job() {
-        let claim =
-            delivery(json!({"stream":{"aggregate_type":"Desk", "aggregate_id":"7"},"job":9}));
+        let claim = delivery(json!({
+            "stream": {"aggregate_type": "Desk", "aggregate_id": "7"},
+            "job": 9
+        }));
+
         let task = build_task::<u64>(claim, &JobWorkerConfig::default()).unwrap();
         let ctx = JobContext::from_request(&task).await.unwrap();
         assert_eq!(task.args, 9);

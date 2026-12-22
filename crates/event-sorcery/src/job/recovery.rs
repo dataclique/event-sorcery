@@ -354,6 +354,7 @@ impl<Backend: EventBackend + UnmaterializedStoreBackend> JobRuntime<Backend> {
             .recover::<J>(&index)
             .await?
             .ok_or(LoadError::MissingReservation(id))?;
+
         if terms != request {
             return Err(Conflict);
         }

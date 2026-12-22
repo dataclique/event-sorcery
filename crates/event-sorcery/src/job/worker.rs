@@ -51,6 +51,7 @@ impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> EventStoreBackend
             config: config.clone(),
             clock: clock.clone(),
         };
+
         Self {
             runtime,
             config,
@@ -311,7 +312,12 @@ mod tests {
             base in 1_u64..60_000, cap in 1_u64..600_000, attempt in 0_u32..40,
             factor in 1.0_f32..4.0,
         ) {
-            let policy = Backoff {base: Duration::from_millis(base), cap: Duration::from_millis(cap), factor};
+            let policy = Backoff {
+                base: Duration::from_millis(base),
+                cap: Duration::from_millis(cap),
+                factor,
+            };
+
             let current = policy.delay(attempt).unwrap();
             let next = policy.delay(attempt + 1).unwrap();
             prop_assert!(current <= next);
@@ -326,6 +332,7 @@ mod tests {
                 factor,
                 ..Backoff::default()
             };
+
             let error = backoff.validate().unwrap_err();
             assert!(matches!(error, JobScheduleError::InvalidFactor { .. }));
         }
@@ -338,6 +345,7 @@ mod tests {
             factor: 2.0,
             cap: Duration::from_mins(572_662_306),
         };
+
         for (attempt, seconds) in [
             (0, 1),
             (1, 2),
@@ -355,6 +363,7 @@ mod tests {
             factor: 1.5,
             cap: Duration::from_secs(6),
         };
+
         for (attempt, millis) in [(0, 2_000), (1, 3_000), (2, 4_500), (3, 6_000), (32, 6_000)] {
             assert_eq!(
                 custom.delay(attempt).unwrap(),
@@ -370,6 +379,7 @@ mod tests {
             factor: 1e20,
             cap: Duration::from_secs(1),
         };
+
         backoff.validate().unwrap();
         assert_eq!(backoff.delay(0).unwrap(), Duration::from_nanos(1));
         assert_eq!(backoff.delay(1).unwrap(), Duration::from_secs(1));
@@ -384,6 +394,7 @@ mod tests {
             factor: 1.0,
             cap: Duration::from_hours(24),
         };
+
         for attempt in [0, 1, 32, u32::MAX] {
             assert_eq!(backoff.delay(attempt).unwrap(), base);
         }
@@ -395,6 +406,7 @@ mod tests {
             cap: Duration::MAX,
             ..Backoff::default()
         };
+
         assert!(matches!(
             unrepresentable.validate().unwrap_err(),
             JobScheduleError::DelayOutOfRange(_)
@@ -404,6 +416,7 @@ mod tests {
             factor: f32::MAX,
             cap: Duration::from_secs(2),
         };
+
         assert!(matches!(
             overflow.validate().unwrap_err(),
             JobScheduleError::BackoffScale(_)
@@ -413,6 +426,7 @@ mod tests {
             cap: Duration::from_secs(1),
             ..Backoff::default()
         };
+
         assert_eq!(capped.delay(0).unwrap(), Duration::from_secs(1));
         assert_eq!(capped.delay(1).unwrap(), Duration::from_secs(1));
         let zero = Backoff {
@@ -420,6 +434,7 @@ mod tests {
             factor: f32::MAX,
             cap: Duration::from_secs(1),
         };
+
         assert_eq!(zero.delay(u32::MAX).unwrap(), Duration::ZERO);
     }
 }
