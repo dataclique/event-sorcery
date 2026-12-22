@@ -412,6 +412,28 @@ pub enum DeadReason {
     Abandoned,
 }
 
+/// Diagnostic attached to a retry or dead letter. Only external errors are free-form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "kind")]
+pub enum FailureDetail {
+    /// The worker could not confirm an outcome within the claim budget.
+    #[error("claim budget exhausted")]
+    ClaimBudgetExhausted,
+    /// The origin received a sealed business rejection.
+    #[error("operation rejected")]
+    OperationRejected,
+    /// The handler exceeded its execution deadline.
+    #[error("job execution exceeded {limit:?}")]
+    ExecutionTimeout {
+        /// Configured time allowed for this execution.
+        limit: Duration,
+    },
+    /// Application, binding or middleware diagnostic, including historical text-only errors.
+    #[serde(untagged)]
+    #[error("{0}")]
+    External(String),
+}
+
 /// Persisted worker authorization, absent for historical and lightweight jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Route {
@@ -435,7 +457,10 @@ impl Route {
 pub(crate) enum Verdict {
     Success(serde_json::Value),
     Rejected(serde_json::Value),
-    Exhausted { reason: DeadReason, detail: String },
+    Exhausted {
+        reason: DeadReason,
+        detail: FailureDetail,
+    },
 }
 
 /// Check the full envelope: the JSON text decoder counts the enclosing objects
@@ -829,7 +854,7 @@ pub(crate) fn plan_claim(
 fn plan_abandon(job_id: &JobId, kind: &JobKind, claim_seq_usize: usize) -> ClaimDecision<WonClaim> {
     let dead = JobEvent::Dead {
         reason: DeadReason::Abandoned,
-        error: "claim budget exhausted".to_string(),
+        error: FailureDetail::ClaimBudgetExhausted,
     };
 
     let (Ok(event), Ok(payload_str)) = (
@@ -1227,7 +1252,7 @@ mod tests {
         ] {
             let event = JobEvent::Dead {
                 reason,
-                error: "unexpected".to_owned(),
+                error: FailureDetail::External("unexpected".to_owned()),
             };
 
             assert!(JobState::evolve(state, &event).unwrap().is_none());
@@ -1611,7 +1636,7 @@ mod tests {
                 let event = JobEvent::RetryScheduled {
                     run_at: at(50),
                     attempt: recorded,
-                    error: "transient".to_owned(),
+                    error: FailureDetail::External("transient".to_owned()),
                 };
 
                 assert_eq!(
@@ -1629,7 +1654,7 @@ mod tests {
         let event = JobEvent::RetryScheduled {
             run_at: at(50),
             attempt: 1,
-            error: "boom".to_string(),
+            error: FailureDetail::External("boom".to_string()),
         };
 
         let next = JobState::evolve(&state, &event).unwrap().unwrap();
@@ -1694,7 +1719,7 @@ mod tests {
             let event = JobEvent::RetryScheduled {
                 run_at: at(run_at),
                 attempt: next_attempt,
-                error: "transient".to_string(),
+                error: FailureDetail::External("transient".to_string()),
             };
 
             let evolved = JobState::evolve(&state, &event);

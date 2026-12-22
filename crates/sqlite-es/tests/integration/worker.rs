@@ -1591,6 +1591,17 @@ async fn claim_budget_dead_letters_a_crash_loop() {
         .await
         .unwrap();
     assert!(matches!(outcome, JobClaimResult::Abandoned));
+
+    let event: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events \
+         WHERE aggregate_type = 'job' AND aggregate_id = ?1 AND event_type = 'JobDead'",
+    )
+    .bind(job_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(event["Dead"]["error"]["kind"], "ClaimBudgetExhausted");
     assert_eq!(queue_status(&pool, &job_id).await.as_deref(), Some("dead"));
     assert!(
         event_types(&pool, &job_id)

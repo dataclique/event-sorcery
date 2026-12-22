@@ -325,7 +325,13 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
         assert_eq!(settled.attempts(), 1);
         match (amount, settled.failure()) {
             (0, Rejected(error)) => assert_eq!(error.reason, "unavailable"),
-            (1, DeadLettered { reason, detail }) => {
+            (
+                1,
+                DeadLettered {
+                    reason,
+                    detail: FailureDetail::External(detail),
+                },
+            ) => {
                 assert_eq!(*reason, DeadReason::RetriesExhausted);
                 assert!(detail.contains("unavailable"), "{detail}");
             }

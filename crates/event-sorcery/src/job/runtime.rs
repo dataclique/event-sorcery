@@ -14,8 +14,9 @@ use super::worker::acknowledgement::{
 };
 use super::worker::polling::{poll_order, poll_predicate};
 use super::{
-    DeadReason, EnqueueRequest, Job, JobCommand, JobId, JobKind, JobState, JobStoreError, Route,
-    WorkerId, WorkerName, enqueue_request, enqueued_event, pending_seed_payload, plan_claim,
+    DeadReason, EnqueueRequest, FailureDetail, Job, JobCommand, JobId, JobKind, JobState,
+    JobStoreError, Route, WorkerId, WorkerName, enqueue_request, enqueued_event,
+    pending_seed_payload, plan_claim,
 };
 use crate::{
     ClaimOutcome, EventBackend, LeaseRenewal, MaterializedStoreBackend, MaterializedViewError,
@@ -419,7 +420,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 claim_id: claim.claim_id,
                 run_at,
                 attempt,
-                error,
+                error: FailureDetail::External(error),
             },
         )
         .await
@@ -456,7 +457,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
             JobCommand::Kill {
                 claim_id: claim.claim_id,
                 reason,
-                error,
+                error: FailureDetail::External(error),
             },
         )
         .await

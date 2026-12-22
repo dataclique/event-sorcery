@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use event_sorcery_core::JOB_AGGREGATE_TYPE;
 
 use super::{
-    ClaimId, DeadReason, JobId, JobKind, Route, Verdict, WorkerId, checked_json, contains_nul,
+    ClaimId, DeadReason, FailureDetail, JobId, JobKind, Route, Verdict, WorkerId, checked_json,
+    contains_nul,
 };
 use crate::{CompactionPolicy, EventSourced, Lifecycle, Nil, Table};
 
@@ -53,7 +54,7 @@ pub(crate) enum JobEvent {
         #[serde(with = "chrono::serde::ts_milliseconds")]
         run_at: DateTime<Utc>,
         attempt: u32,
-        error: String,
+        error: FailureDetail,
     },
     /// A successful defer: the job runs again at `run_at` without counting an
     /// attempt or recording a failure (ADR-0007). The claim budget resets.
@@ -62,7 +63,10 @@ pub(crate) enum JobEvent {
         run_at: DateTime<Utc>,
     },
     /// An attempt failed terminally (terminal).
-    Dead { reason: DeadReason, error: String },
+    Dead {
+        reason: DeadReason,
+        error: FailureDetail,
+    },
 }
 
 impl JobEvent {
@@ -115,6 +119,11 @@ impl DomainEvent for JobEvent {
         };
 
         match self {
+            RetryScheduled { error, .. } | Dead { error, .. }
+                if !matches!(error, FailureDetail::External(_)) =>
+            {
+                "2.0"
+            }
             Enqueued { route: Some(_), .. }
             | Claimed {
                 exhaustion: Some(_),
@@ -191,7 +200,7 @@ pub(crate) enum JobCommand {
         claim_id: ClaimId,
         run_at: DateTime<Utc>,
         attempt: u32,
-        error: String,
+        error: FailureDetail,
     },
     /// The attempt deferred (success): re-run at `run_at` without counting an
     /// attempt or recording a failure.
@@ -203,7 +212,7 @@ pub(crate) enum JobCommand {
     Kill {
         claim_id: ClaimId,
         reason: DeadReason,
-        error: String,
+        error: FailureDetail,
     },
 }
 
@@ -221,6 +230,14 @@ impl JobCommand {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub(crate) enum InvalidVerdict {
+    #[error("PostgreSQL JSONB cannot store U+0000")]
+    NullCharacter,
+    #[error("{0}")]
+    Json(String),
+}
+
 /// Domain error from a [`JobCommand`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub(crate) enum JobError {
@@ -233,7 +250,7 @@ pub(crate) enum JobError {
     UnsupportedSettlement,
     /// The verdict cannot be read back from the durable event or queue row.
     #[error("invalid persisted verdict: {0}")]
-    InvalidVerdict(String),
+    InvalidVerdict(#[source] InvalidVerdict),
     /// No further execution claims fit the persisted counter.
     #[error("job claim counter overflow")]
     ClaimOverflow,
@@ -241,7 +258,7 @@ pub(crate) enum JobError {
 
 impl From<serde_json::Error> for JobError {
     fn from(error: serde_json::Error) -> Self {
-        Self::InvalidVerdict(error.to_string())
+        Self::InvalidVerdict(InvalidVerdict::Json(error.to_string()))
     }
 }
 
@@ -368,7 +385,7 @@ impl EventSourced for JobState {
                     (Some(Entity), Some(DeadReason::Abandoned)) if *claims > 0 => {
                         Some(Delivery(Exhausted {
                             reason: DeadReason::Abandoned,
-                            detail: "claim budget exhausted".to_owned(),
+                            detail: FailureDetail::ClaimBudgetExhausted,
                         }))
                     }
                     (_, None) => route.clone(),
@@ -572,7 +589,7 @@ impl EventSourced for JobState {
             (_, Reschedule { run_at, .. }) => Rescheduled { run_at },
             (Some(Delivery(Rejected(_))), Succeed { .. }) => Dead {
                 reason: DeadReason::Rejected,
-                error: "operation rejected".to_owned(),
+                error: FailureDetail::OperationRejected,
             },
             (Some(Delivery(Exhausted { reason, detail })), Succeed { .. }) => Dead {
                 reason: reason.clone(),
@@ -623,13 +640,15 @@ impl EventSourced for JobState {
         if let Completed { verdict } | VerdictSealed { verdict } = &event {
             let has_nul = match verdict {
                 Success(value) | Rejected(value) => contains_nul(value),
-                Exhausted { detail, .. } => detail.contains('\0'),
+                Exhausted {
+                    detail: FailureDetail::External(text),
+                    ..
+                } => text.contains('\0'),
+                Exhausted { .. } => false,
             };
 
             if has_nul {
-                return Err(JobError::InvalidVerdict(
-                    "PostgreSQL JSONB cannot store U+0000".to_owned(),
-                ));
+                return Err(JobError::InvalidVerdict(InvalidVerdict::NullCharacter));
             }
 
             checked_json(&event)?;
@@ -694,7 +713,7 @@ mod tests {
                     let event = JobEvent::RetryScheduled {
                         run_at,
                         attempt: next,
-                        error: "timeout".to_owned(),
+                        error: FailureDetail::ExecutionTimeout { limit: std::time::Duration::from_secs(1) },
                     };
 
                     let advances_once = u64::from(next) == u64::from(attempt) + 1;
@@ -833,7 +852,7 @@ mod tests {
             let event = JobEvent::VerdictSealed {
                 verdict: Verdict::Exhausted {
                     reason,
-                    detail: "failure".to_owned(),
+                    detail: FailureDetail::External("failure".to_owned()),
                 },
             };
 

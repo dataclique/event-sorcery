@@ -19,7 +19,8 @@ use tracing::{error, warn};
 
 use super::{Clock, Job, JobScheduleError, JobWorkerConfig};
 use crate::job::{
-    DeadReason, JobCommand, JobContext, JobError, JobFailure, JobId, JobOutcome, JobState, Route,
+    DeadReason, FailureDetail, JobCommand, JobContext, JobError, JobFailure, JobId, JobOutcome,
+    JobState, Route,
 };
 use crate::{EventBackend, LeaseRenewal, LifecycleError, SendError, Store, WorkerSettlementError};
 
@@ -141,9 +142,10 @@ where
                 match timeout(config.execution_timeout, run).await {
                     Ok(Ok(outcome)) => Ok(outcome),
                     Ok(Err(error)) => Err(error.into()),
-                    Err(_elapsed) => {
-                        Err(format!("job execution exceeded {:?}", config.execution_timeout).into())
+                    Err(_elapsed) => Err(FailureDetail::ExecutionTimeout {
+                        limit: config.execution_timeout,
                     }
+                    .into()),
                 };
 
             let plan = ack_plan::<J>(&result);
@@ -175,10 +177,10 @@ enum AckPlan {
     /// Deferred (success): re-run after the delay -> `Reschedule`, no attempt.
     Deferred(Duration),
     /// Failed transiently with this error chain -> `RetrySchedule` or `Kill`.
-    Failed(String),
+    Failed(FailureDetail),
     /// Failed terminally ([`JobFailure::Terminal`]) -> immediate `Kill`, no
     /// retries.
-    Rejected(String),
+    Rejected(FailureDetail),
 }
 
 /// Maps an execution result to its ack, recovering the [`JobFailure`]
@@ -187,6 +189,7 @@ enum AckPlan {
 /// transient: only an explicit `Terminal` return skips the retry budget.
 fn ack_plan<J: Job>(result: &Result<JobOutcome<()>, BoxDynError>) -> AckPlan {
     use AckPlan::{Deferred, Failed, Rejected, Succeeded};
+    use FailureDetail::External;
     use JobFailure::{Terminal, Transient};
     use JobOutcome::{Defer, Done};
 
@@ -194,8 +197,14 @@ fn ack_plan<J: Job>(result: &Result<JobOutcome<()>, BoxDynError>) -> AckPlan {
         Ok(Done(())) => Succeeded,
         Ok(Defer(delay)) => Deferred(*delay),
         Err(error) => match error.downcast_ref::<JobFailure<J::Error>>() {
-            Some(Terminal(_)) => Rejected(error_chain(&**error)),
-            Some(Transient(_)) | None => Failed(error_chain(&**error)),
+            Some(Terminal(_)) => Rejected(External(error_chain(&**error))),
+            Some(Transient(_)) => Failed(External(error_chain(&**error))),
+            None => Failed(
+                error
+                    .downcast_ref::<FailureDetail>()
+                    .cloned()
+                    .unwrap_or_else(|| External(error_chain(&**error))),
+            ),
         },
     }
 }
@@ -583,7 +592,8 @@ mod tests {
         };
 
         ctx.delivery.retry_delay = Duration::from_secs(17);
-        let failure = || AckPlan::Failed("timeout".to_owned());
+        let limit = config.execution_timeout;
+        let failure = || AckPlan::Failed(FailureDetail::ExecutionTimeout { limit });
         let command = ack_command(&config, &clock, &ctx, failure()).unwrap();
 
         let Reschedule { claim_id, run_at } = command else {
@@ -597,7 +607,7 @@ mod tests {
         assert!(matches!(
             ack_command(&config, &clock, &ctx, failure()).unwrap(),
             Kill { claim_id, reason: DeadReason::RetriesExhausted, error }
-                if claim_id == ctx.claim_id && error == "timeout"
+                if claim_id == ctx.claim_id && error == FailureDetail::ExecutionTimeout { limit }
         ));
     }
 

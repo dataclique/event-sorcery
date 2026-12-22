@@ -157,9 +157,9 @@ pub use job::store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, Lease
 pub use job::worker::conformance::{process_test_task, test_job_poller};
 pub use job::worker::{Backoff, Clock, JobScheduleError, JobWorkerConfig, run_job};
 pub use job::{
-    DeadReason, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobSettlement,
-    JobSettlementFoldError, JobStatus, JobStoreError, PreparedJobRenewal, PreparedPendingJobs,
-    WorkerName, plan_job_renewal,
+    DeadReason, FailureDetail, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome,
+    JobSettlement, JobSettlementFoldError, JobStatus, JobStoreError, PreparedJobRenewal,
+    PreparedPendingJobs, WorkerName, plan_job_renewal,
 };
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};

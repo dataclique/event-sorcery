@@ -22,7 +22,7 @@ use tracing::{error, warn};
 
 use crate::EventSourced;
 use crate::Job;
-use crate::job::{DeadReason, JobContext, JobId, JobOutcome, PendingPush};
+use crate::job::{DeadReason, FailureDetail, JobContext, JobId, JobOutcome, PendingPush};
 
 /// What a command handler decided (ADR-0009): domain events, or exactly one
 /// job kicked off for a worker.
@@ -328,9 +328,11 @@ pub enum DispatchFailure<DomainError> {
     /// ([`JobFailure::Terminal`]).
     Rejected(DomainError),
     /// The job dead-lettered without a definitive answer (retries exhausted,
-    /// claim budget, undecodable payload); `detail` is the dead-letter error
-    /// chain. The dispatch needs operator attention.
-    DeadLettered { reason: DeadReason, detail: String },
+    /// claim budget, undecodable payload). Inspect `detail` for the cause.
+    DeadLettered {
+        reason: DeadReason,
+        detail: FailureDetail,
+    },
 }
 
 /// A settled verdict delivered by the framework onto the origin entity.
@@ -974,7 +976,7 @@ mod tests {
             job_id: JobId::new(),
             failure: DispatchFailure::DeadLettered {
                 reason: DeadReason::Abandoned,
-                detail: "claim budget exhausted".to_string(),
+                detail: FailureDetail::ClaimBudgetExhausted,
             },
             attempts: 3,
         });
@@ -1329,7 +1331,9 @@ mod tests {
             route: Some(crate::job::Route::Delivery(
                 crate::job::Verdict::Exhausted {
                     reason: DeadReason::RetriesExhausted,
-                    detail: "timeout".to_owned(),
+                    detail: FailureDetail::ExecutionTimeout {
+                        limit: Duration::from_secs(1),
+                    },
                 },
             )),
             attempt: 4,
