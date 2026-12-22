@@ -166,6 +166,35 @@ async fn invalid_backoff_is_rejected_before_claiming() {
 }
 
 #[tokio::test]
+async fn an_unrepresentable_lease_cannot_claim_with_a_fallback_duration() {
+    let pool = create_test_pool().await.unwrap();
+    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+        .await
+        .unwrap();
+
+    let id = enqueue(&runtime, 1_000).await;
+    let config = JobWorkerConfig {
+        lease_duration: Duration::MAX,
+        ..JobWorkerConfig::default()
+    };
+
+    let mut worker = EventStoreBackend::<TestJob, _>::new(
+        runtime,
+        "invalid-lease",
+        config,
+        Clock::from_fn(|| from_millis(1_000)),
+    );
+
+    let context = WorkerContext::new("invalid-lease");
+    let result = poll_fn(|cx| worker.poll_next(cx, &context)).await;
+    assert!(matches!(
+        result,
+        Some(Err(JobScheduleError::DelayOutOfRange(_)))
+    ));
+    assert_eq!(event_types(&pool, &id).await, ["JobEnqueued"]);
+}
+
+#[tokio::test]
 async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
     let pool = create_test_pool().await.unwrap();
     let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })

@@ -6,7 +6,6 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{error, warn};
 
@@ -34,13 +33,16 @@ impl<Backend: EventBackend> JobPoller<Backend> {
         &self,
         job_id: JobId,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
+        let lease_ms = i64::try_from(self.config.lease_duration.as_millis())
+            .map_err(|_| JobRuntimeError::InvalidClaimPolicy)?;
+
         let result = self
             .runtime
             .claim_job_as(
                 job_id.clone(),
                 &self.worker_id,
                 || self.clock.now().timestamp_millis(),
-                lease_millis(self.config.lease_duration),
+                lease_ms,
                 self.config.max_claims,
                 self.accepts,
             )
@@ -248,10 +250,6 @@ pub(in crate::job) fn poll_order() -> Order {
         column: "run_at".to_string(),
         ascending: true,
     }
-}
-
-fn lease_millis(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(30_000)
 }
 
 #[cfg(test)]

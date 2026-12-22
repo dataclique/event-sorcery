@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::time::error::Elapsed;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tower_layer::Layer;
@@ -90,11 +91,8 @@ where
             }
         };
 
-        if let Err(error) = self.config.backoff.validate() {
-            error!(
-                ?error,
-                "Invalid retry configuration; refusing job execution"
-            );
+        if let Err(error) = self.config.validate_schedule() {
+            error!(?error, "invalid worker schedule; refusing job execution");
             return async move { Err(Box::new(error) as BoxDynError) }.boxed();
         }
 
@@ -236,7 +234,15 @@ async fn renew_loop<Backend: EventBackend>(
             () = sleep(config.renew_interval) => {},
         }
 
-        let new_lease = clock.now() + lease_delta(config.lease_duration);
+        let new_lease = match schedule_time(&clock, config.lease_duration) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                // Only the backend can establish ownership loss. Settlement still checks the fence.
+                error!(?error, %job_id, "cannot represent the renewed lease deadline");
+                break;
+            }
+        };
+
         // This cancels a pending pool wait, not necessarily a write already sent to the database.
         let renewal = tokio::select! {
             biased;
@@ -272,6 +278,12 @@ pub(in crate::job) struct SettlementTimeoutOutOfRange;
 #[derive(Debug, thiserror::Error)]
 #[error("job settlement deadline elapsed")]
 pub(in crate::job) struct SettlementDeadlineElapsed;
+
+impl From<Elapsed> for SettlementDeadlineElapsed {
+    fn from(_: Elapsed) -> Self {
+        Self
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("could not encode verdict for job {job_id}")]
@@ -427,18 +439,13 @@ where
             return Err(SettlementDeadlineElapsed);
         }
 
-        match timeout_at(deadline, send())
-            .await
-            .map_err(|_| SettlementDeadlineElapsed)?
-        {
+        match timeout_at(deadline, send()).await? {
             Ok(()) => return Ok(SettlementVerdict::Applied),
             Err(UserError(LifecycleError::Apply(JobError::Fenced))) => {
                 return Ok(SettlementVerdict::Fenced);
             }
             Err(AggregateConflict) => {
-                timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY))
-                    .await
-                    .map_err(|_| SettlementDeadlineElapsed)?;
+                timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY)).await?;
             }
             Err(DatabaseConnectionError(error)) => {
                 return Ok(SettlementVerdict::Transient(error));
@@ -549,10 +556,6 @@ fn schedule_time(clock: &Clock, delay: Duration) -> Result<DateTime<Utc>, JobSch
         .now()
         .checked_add_signed(delta)
         .ok_or(JobScheduleError::TimestampOverflow)
-}
-
-fn lease_delta(duration: Duration) -> TimeDelta {
-    TimeDelta::from_std(duration).unwrap_or_else(|_| TimeDelta::seconds(30))
 }
 
 #[cfg(test)]

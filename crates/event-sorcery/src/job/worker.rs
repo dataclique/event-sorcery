@@ -86,7 +86,7 @@ impl<J: Job, Backend: EventBackend> ApalisBackend for EventStoreBackend<J, Backe
         _cx: &mut Context<'_>,
         _worker: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(self.config.backoff.validate())
+        Poll::Ready(self.config.validate_schedule())
     }
 
     fn poll_next(
@@ -94,7 +94,7 @@ impl<J: Job, Backend: EventBackend> ApalisBackend for EventStoreBackend<J, Backe
         cx: &mut Context<'_>,
         _worker: &WorkerContext,
     ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
-        if let Err(error) = self.config.backoff.validate() {
+        if let Err(error) = self.config.validate_schedule() {
             return Poll::Ready(Some(Err(error)));
         }
         self.tasks.poll_next_unpin(cx).map(|task| task.map(Ok))
@@ -157,6 +157,13 @@ pub struct JobWorkerConfig {
     pub backoff: Backoff,
     /// Deferrals after a failed verdict delivery to the origin entity.
     pub delivery: DeliveryPolicy,
+}
+
+impl JobWorkerConfig {
+    fn validate_schedule(&self) -> Result<(), JobScheduleError> {
+        TimeDelta::from_std(self.lease_duration)?;
+        self.backoff.validate()
+    }
 }
 
 impl Default for JobWorkerConfig {
