@@ -13,7 +13,7 @@ use tracing::{error, warn};
 use indexed_query::{Cmp, Order, Predicate, Term, Value};
 
 use super::acknowledgement::InitialLeaseDeadline;
-use super::{Clock, JobWorkerConfig, WorkerJob};
+use super::{Clock, Job, JobWorkerConfig};
 use crate::job::{EntityEnvelope, Route, WorkerId};
 use crate::{
     ClaimedJob, EventBackend, JobClaimResult, JobContext, JobId, JobRuntime, JobRuntimeError,
@@ -22,6 +22,7 @@ use crate::{
 pub(super) struct JobPoller<Backend: EventBackend> {
     pub(super) runtime: JobRuntime<Backend>,
     pub(super) worker_id: WorkerId,
+    pub(super) accepts: fn(Option<&Route>) -> bool,
     pub(super) config: JobWorkerConfig,
     pub(super) clock: Clock,
 }
@@ -29,7 +30,7 @@ pub(super) struct JobPoller<Backend: EventBackend> {
 impl<Backend: EventBackend> JobPoller<Backend> {
     /// Claims one candidate through the shared facade claim, reusing this
     /// worker's stable identity rather than minting one per attempt.
-    async fn claim_one<J: WorkerJob<Mode>, Mode>(
+    async fn claim_one(
         &self,
         job_id: JobId,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
@@ -41,7 +42,7 @@ impl<Backend: EventBackend> JobPoller<Backend> {
                 || self.clock.now().timestamp_millis(),
                 lease_millis(self.config.lease_duration),
                 self.config.max_claims,
-                J::accepts,
+                self.accepts,
             )
             .await?;
 
@@ -115,7 +116,7 @@ enum PollPage {
     ById { after: Option<QueueCursor> },
 }
 
-pub(super) fn poll_jobs<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static>(
+pub(super) fn poll_jobs<J: Job, Backend: EventBackend>(
     poller: JobPoller<Backend>,
 ) -> BoxStream<'static, Task<J>> {
     use PollPage::{ById, Oldest};
@@ -183,7 +184,7 @@ pub(super) fn poll_jobs<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static
                 }
             };
 
-            match backend.claim_one::<J, Mode>(job_id).await {
+            match backend.claim_one(job_id).await {
                 Ok(Claimed(claimed)) => {
                     if let Some(task) = build_task::<J>(claimed, &backend.config) {
                         return Some((Some(task), (backend, Oldest)));

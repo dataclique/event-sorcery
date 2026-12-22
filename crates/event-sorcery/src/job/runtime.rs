@@ -8,15 +8,14 @@ use tokio::time::Instant;
 
 use indexed_query::{Order, Predicate};
 
-use super::recovery::Reservation;
 use super::worker::acknowledgement::{
     SETTLEMENT_TIMEOUT, SettlementTimeoutOutOfRange, SettlementVerdict, report_fenced_settlement,
     settled_outcome, settlement_attempt,
 };
 use super::worker::polling::{poll_order, poll_predicate};
 use super::{
-    DeadReason, EnqueueRequest, JobCommand, JobId, JobKind, JobState, JobStoreError, Route,
-    StandaloneJob, WorkerId, enqueue_request, enqueued_event, pending_seed_payload, plan_claim,
+    DeadReason, EnqueueRequest, Job, JobCommand, JobId, JobKind, JobState, JobStoreError, Route,
+    WorkerId, enqueue_request, enqueued_event, pending_seed_payload, plan_claim,
 };
 use crate::{
     ClaimOutcome, EventBackend, LeaseRenewal, MaterializedStoreBackend, MaterializedView,
@@ -32,7 +31,7 @@ pub struct JobRuntime<Backend: EventBackend> {
     pub(super) backend: Backend,
     pub(super) jobs: Arc<Store<JobState, Backend>>,
     pub(super) queue: Arc<dyn JobQueueIndex>,
-    pub(super) reservations: Arc<tokio::sync::OnceCell<Arc<Store<Reservation, Backend>>>>,
+    pub(super) recipients: Arc<super::delivery::Recipients>,
 }
 
 impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
@@ -47,7 +46,7 @@ impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
             backend,
             jobs,
             queue,
-            reservations: Arc::default(),
+            recipients: Arc::default(),
         })
     }
 }
@@ -231,7 +230,7 @@ impl<Backend: EventBackend> Clone for JobRuntime<Backend> {
             backend: self.backend.clone(),
             jobs: self.jobs.clone(),
             queue: self.queue.clone(),
-            reservations: self.reservations.clone(),
+            recipients: self.recipients.clone(),
         }
     }
 }
@@ -510,16 +509,13 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     /// for entity jobs and [`Self::dispatch`] for keyed jobs. A standalone
     /// enqueue is its own transaction -- NOT atomic with whatever event or poll
     /// prompted it (that has already committed).
-    pub async fn enqueue<J: StandaloneJob>(
-        &self,
-        job: J,
-    ) -> Result<JobId, JobEnqueueError<Backend::Error>> {
+    pub async fn enqueue<J: Job>(&self, job: J) -> Result<JobId, JobEnqueueError<Backend::Error>> {
         self.enqueue_resolved(job, None).await
     }
 
     /// Like [`enqueue`](Self::enqueue) but the job becomes runnable only after
     /// `delay` from now -- for self-rescheduling pollers and deferred work.
-    pub async fn enqueue_with_delay<J: StandaloneJob>(
+    pub async fn enqueue_with_delay<J: Job>(
         &self,
         job: J,
         delay: std::time::Duration,
@@ -529,7 +525,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
 
     // Takes `job` by value (not `&J`): an owned `Job` is `Send` and so the future
     // is `Send`, whereas a `&J` held across the await would demand `J: Sync`.
-    async fn enqueue_resolved<J: StandaloneJob>(
+    async fn enqueue_resolved<J: Job>(
         &self,
         job: J,
         delay: Option<std::time::Duration>,

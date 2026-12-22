@@ -37,8 +37,8 @@ The FFI crate uses that adapter directly. Custom view backends can classify
 retryable storage errors through `ViewBackend::is_retryable_error`.
 
 `EventSourced` implementations must declare `SNAPSHOT_SIZE` and
-`COMPACTION_POLICY`; `StandaloneJob` implementations must declare
-`TERMINAL_FAILURE_MSG`. These settings have no inherited defaults. See
+`COMPACTION_POLICY`. Jobs implement `Job::perform` and `Job::check` whether
+dispatched by an entity or independently. See
 [implementing an entity](docs/cqrs.md#implement-eventsourced) for configuration.
 
 ## Status

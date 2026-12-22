@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobStatus, Label, Never, Nil, fx,
+    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobStatus, Never, Nil, fx,
 };
 
 use crate::inventory::Sku;
@@ -151,8 +151,7 @@ pub struct SendOrderConfirmation {
     pub quantity: u32,
 }
 
-/// Dependency bundle the worker injects (alongside the origin store, via
-/// `JobInput`). A real app would hold an email/SMS client; here it prints.
+/// Worker dependency. A real app would hold an email/SMS client; here it prints.
 #[derive(Clone, Default)]
 pub struct Confirmer;
 
@@ -160,18 +159,9 @@ impl Job for SendOrderConfirmation {
     type Input = Confirmer;
     type Output = ();
     type Error = Never;
-    type Origin = Order;
+    type Key = OrderId;
 
-    const WORKER_NAME: &'static str = "send-order-confirmation";
     const KIND: &'static str = "send-order-confirmation";
-
-    fn label(&self) -> Label {
-        Label::new(format!("send-order-confirmation:{}", self.item))
-    }
-
-    fn origin_id(&self) -> OrderId {
-        self.order
-    }
 
     fn perform(
         &self,

@@ -16,9 +16,9 @@ mod tests {
 
     use event_sorcery::{
         Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
-        DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobInput,
-        JobOutcome, JobRuntime, JobStatus, JobWorkerConfig, Label, Nil, PersistenceBackend,
-        StoreBuilder, build_supervised_worker, fx, jobs,
+        DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome,
+        JobRuntime, JobStatus, JobWorkerConfig, Nil, PersistenceBackend, build_supervised_worker,
+        fx, jobs,
     };
     use postgr_es::PostgresBackend;
 
@@ -137,18 +137,9 @@ mod tests {
         type Input = Arc<ExternalProbe>;
         type Output = u32;
         type Error = Rejected;
-        type Origin = Request;
+        type Key = u64;
 
-        const WORKER_NAME: &'static str = "submit-request";
         const KIND: &'static str = "submit-request";
-
-        fn label(&self) -> Label {
-            Label::new(<Self as Job>::KIND)
-        }
-
-        fn origin_id(&self) -> u64 {
-            self.origin
-        }
 
         fn perform(
             &self,
@@ -187,11 +178,8 @@ mod tests {
     async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict(pool: PgPool) {
         let backend = PostgresBackend { pool: pool.clone() };
         backend.bootstrap_persistence().await.unwrap();
-        let origin = StoreBuilder::<Request, _>::with_backend(backend.clone())
-            .build()
-            .await
-            .unwrap();
-
+        let original = JobRuntime::build(backend.clone()).await.unwrap();
+        let origin = original.store::<Request>().build().await.unwrap();
         let origin_id = 7;
         origin
             .send(
@@ -207,7 +195,6 @@ mod tests {
 
         let job_key = job_id.to_string();
         let external = Arc::new(ExternalProbe::default());
-        let original = JobRuntime::build(backend.clone()).await.unwrap();
         // The test drops a worker, not its process. Any surviving renewal must
         // write the same deadline, so it cannot race the replacement's clock.
         let first_claim_at = SystemTime::now();
@@ -225,7 +212,7 @@ mod tests {
         };
 
         let monitor = build_supervised_worker!(original, config, clock, {
-            SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone())
+            SubmitRequest => external.clone()
         });
 
         // Drop the worker after the fake service accepts the request, before it returns a verdict.
@@ -269,7 +256,7 @@ mod tests {
             runtime,
             JobWorkerConfig::default(),
             Clock::from_fn(move || check_at.into()),
-            { SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone()) }
+            { SubmitRequest => external.clone() }
         );
 
         timeout(
@@ -308,12 +295,13 @@ mod tests {
         );
 
         let runtime = JobRuntime::build(backend).await.unwrap();
+        runtime.store::<Request>().build().await.unwrap();
         let next_check = check_at + Duration::from_secs(10);
         let monitor = build_supervised_worker!(
             runtime,
             JobWorkerConfig::default(),
             Clock::from_fn(move || next_check.into()),
-            { SubmitRequest => JobInput::<SubmitRequest>::new(external.clone(), origin.clone()) }
+            { SubmitRequest => external.clone() }
         );
 
         timeout(

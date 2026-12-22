@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome, JobStatus, Label, Never, Nil,
-    Settled, fx, jobs,
+    EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome, JobStatus, Never, Nil, Settled,
+    fx, jobs,
 };
 
 fn ok<Value, Error: Debug>(result: Result<Value, Error>) -> Value {
@@ -114,18 +114,9 @@ impl Job for BenchJob {
     type Input = ();
     type Output = u64;
     type Error = Never;
-    type Origin = BenchEntity;
+    type Key = u64;
 
-    const WORKER_NAME: &'static str = "bench-job";
     const KIND: &'static str = "bench-job";
-
-    fn label(&self) -> Label {
-        Label::new("bench-job")
-    }
-
-    fn origin_id(&self) -> u64 {
-        self.origin
-    }
 
     fn perform(
         &self,
@@ -156,7 +147,7 @@ fn bench_dispatch_machine(criterion: &mut Criterion) {
 
     group.bench_function("dispatch_guarded_kickoff", |bencher| {
         let idle = DispatchedJob::<BenchJob>::Idle;
-        bencher.iter(|| ok(idle.dispatch(black_box(job()))));
+        bencher.iter(|| ok(idle.dispatch::<BenchEntity, _>(black_box(job()))));
     });
 
     group.bench_function("evolve_dispatched", |bencher| {

@@ -12,25 +12,34 @@ mod tests {
     use tokio::{sync::mpsc, time::timeout};
 
     use event_sorcery::{
-        Clock, JobContext, JobFailure, JobId, JobOutcome, JobRuntime, JobWorkerConfig, Label,
-        PersistenceBackend, StandaloneJob, build_supervised_worker,
+        Clock, Job, JobContext, JobFailure, JobId, JobOutcome, JobRuntime, JobStatus,
+        JobWorkerConfig, PersistenceBackend, build_supervised_worker,
     };
     use postgr_es::PostgresBackend;
 
-    #[derive(Deserialize, Serialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+    #[error("probe channel closed")]
+    struct ChannelClosed;
+
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     struct ClaimClockProbe;
 
-    impl StandaloneJob for ClaimClockProbe {
+    impl Job for ClaimClockProbe {
         type Input = mpsc::UnboundedSender<JobId>;
         type Output = ();
-        type Error = mpsc::error::SendError<JobId>;
+        type Error = ChannelClosed;
 
-        const WORKER_NAME: &'static str = "claim-clock-probe";
         const KIND: &'static str = "claim-clock-probe";
-        const TERMINAL_FAILURE_MSG: &'static str = "claim clock probe failed";
 
-        fn label(&self) -> Label {
-            Label::new(Self::KIND)
+        type Key = u64;
+
+        fn check(
+            &self,
+            _: &JobContext,
+            _input: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send
+        {
+            std::future::ready(Ok(JobStatus::NotStarted))
         }
 
         fn perform(
@@ -43,7 +52,7 @@ mod tests {
                 input
                     .send(context.job_id())
                     .map(|()| JobOutcome::Done(()))
-                    .map_err(JobFailure::Terminal),
+                    .map_err(|_| JobFailure::Terminal(ChannelClosed)),
             )
         }
     }

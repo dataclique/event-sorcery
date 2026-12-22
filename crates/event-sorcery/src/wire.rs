@@ -49,6 +49,10 @@ use crate::{
     Table, UnmaterializedStoreBackend,
 };
 
+type BindJobs<Entity, Backend> = Box<
+    dyn FnOnce(Arc<Store<Entity, Backend>>) -> futures_util::future::BoxFuture<'static, ()> + Send,
+>;
+
 /// Builder for a single CQRS framework.
 ///
 /// Parameterized on an [`EventSourced`] entity type. The
@@ -66,6 +70,7 @@ pub struct StoreBuilder<
 > {
     backend: Backend,
     queries: Vec<Box<dyn Query<Lifecycle<Entity>>>>,
+    pub(crate) bind_jobs: Option<BindJobs<Entity, Backend>>,
     _materialized: std::marker::PhantomData<Materialized>,
 }
 
@@ -75,6 +80,7 @@ impl<Entity: EventSourced, Backend: PersistenceBackend> StoreBuilder<Entity, Bac
         Self {
             backend,
             queries: vec![],
+            bind_jobs: None,
             _materialized: std::marker::PhantomData,
         }
     }
@@ -147,14 +153,23 @@ where
         }));
 
         let Self {
-            backend, queries, ..
+            backend,
+            queries,
+            bind_jobs,
+            ..
         } = self;
         let event_store = PersistedEventStore::new_snapshot_store(
             backend.persistence_repo(Entity::COMPACTION_POLICY),
             Entity::SNAPSHOT_SIZE,
         );
         let cqrs = es_cqrs(event_store, queries);
-        Ok((Arc::new(Store::new(cqrs, &backend)), projection))
+        let store = Arc::new(Store::new(cqrs, &backend));
+
+        if let Some(bind) = bind_jobs {
+            bind(store.clone()).await;
+        }
+
+        Ok((store, projection))
     }
 }
 
@@ -166,14 +181,23 @@ impl<Entity: EventSourced<Materialized = Nil>, Backend: UnmaterializedStoreBacke
         self.backend.reconcile_unmaterialized::<Entity>().await?;
 
         let Self {
-            backend, queries, ..
+            backend,
+            queries,
+            bind_jobs,
+            ..
         } = self;
         let event_store = PersistedEventStore::new_snapshot_store(
             backend.persistence_repo(Entity::COMPACTION_POLICY),
             Entity::SNAPSHOT_SIZE,
         );
         let cqrs = es_cqrs(event_store, queries);
-        Ok(Arc::new(Store::new(cqrs, &backend)))
+        let store = Arc::new(Store::new(cqrs, &backend));
+
+        if let Some(bind) = bind_jobs {
+            bind(store.clone()).await;
+        }
+
+        Ok(store)
     }
 }
 

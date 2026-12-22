@@ -13,7 +13,6 @@ mod tests {
     use sqlx::SqlitePool;
     use std::{
         cell::Cell,
-        convert::Infallible,
         future::{Future, poll_fn, ready},
         sync::{
             Arc, Mutex,
@@ -29,22 +28,27 @@ mod tests {
     use event_sorcery::*;
     use sqlite_es::{SqliteBackend, insert_serialized_events_batch, testing::create_test_pool};
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct TestJob {
         n: u32,
     }
 
-    impl StandaloneJob for TestJob {
+    impl Job for TestJob {
         type Input = ();
         type Output = ();
         type Error = TestPerformError;
 
-        const WORKER_NAME: &'static str = "test-worker";
         const KIND: &'static str = "test-job";
-        const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
 
-        fn label(&self) -> Label {
-            Label::new(format!("test:{}", self.n))
+        type Key = u64;
+
+        fn check(
+            &self,
+            _: &JobContext,
+            _input: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send
+        {
+            ready(Ok(JobStatus::NotStarted))
         }
 
         fn perform(
@@ -56,30 +60,34 @@ mod tests {
         }
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct WorkerProbe {
         value: Cell<u32>,
     }
 
-    impl StandaloneJob for WorkerProbe {
+    impl Job for WorkerProbe {
         type Input = tokio::sync::mpsc::UnboundedSender<(JobId, u32)>;
         type Output = Cell<u32>;
-        type Error = Infallible;
+        type Error = Never;
 
-        const WORKER_NAME: &'static str = "worker-probe";
         const KIND: &'static str = "worker-probe";
-        const TERMINAL_FAILURE_MSG: &'static str = "Worker probe failed";
 
-        fn label(&self) -> Label {
-            Label::new("worker-probe")
+        type Key = u64;
+
+        fn check(
+            &self,
+            _: &JobContext,
+            _: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send
+        {
+            ready(Ok(JobStatus::NotStarted))
         }
 
         fn perform(
             &self,
             context: &JobContext,
             input: &Self::Input,
-        ) -> impl Future<Output = Result<JobOutcome<Cell<u32>>, JobFailure<Infallible>>> + Send
-        {
+        ) -> impl Future<Output = Result<JobOutcome<Cell<u32>>, JobFailure<Never>>> + Send {
             let value = self.value.get();
             poll_fn(move |_| {
                 input.send((context.job_id(), value)).unwrap();
@@ -971,7 +979,7 @@ mod tests {
         ));
     }
 
-    #[derive(Debug, thiserror::Error)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
     #[error("external system said no")]
     struct TestPerformError;
 

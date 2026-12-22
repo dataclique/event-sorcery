@@ -112,7 +112,13 @@ mod tests {
         async fn transition(&self, command: DeskCommand) -> Result<Effect<Self>, DeskError> {
             match command {
                 DeskCommand::Place(job) => fx(self.order.dispatch(job)?),
-                DeskCommand::Settle(outcome) => fx(self.order.settle(outcome)?),
+                DeskCommand::Settle(outcome) => {
+                    if HANG_ONCE.replace(false) {
+                        std::future::pending::<()>().await;
+                    }
+
+                    fx(self.order.settle(outcome)?)
+                }
             }
         }
     }
@@ -121,18 +127,9 @@ mod tests {
         type Input = Arc<std::sync::Mutex<Vec<&'static str>>>;
         type Output = String;
         type Error = OrderRejected;
-        type Origin = Desk;
+        type Key = u64;
 
-        const WORKER_NAME: &'static str = "place-order";
         const KIND: &'static str = "place-order";
-
-        fn label(&self) -> Label {
-            Label::new(format!("place-order:{}", self.amount))
-        }
-
-        fn origin_id(&self) -> u64 {
-            self.origin
-        }
 
         fn perform(
             &self,
@@ -177,6 +174,11 @@ mod tests {
         DispatchOutcome::simulated_confirmed(job_id, "filled".to_string(), 1)
     }
 
+    // These tests run on isolated current-thread Tokio runtimes.
+    thread_local! {
+        static HANG_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     async fn wait_for_version(pool: &sqlx::SqlitePool, expected: i64) -> std::io::Result<()> {
         loop {
             let version: i64 = sqlx::query_scalar("SELECT version FROM job_queue_projection")
@@ -191,27 +193,12 @@ mod tests {
         }
     }
 
-    struct Hanging;
-
-    #[async_trait::async_trait]
-    impl OriginPort<PlaceOrder> for Hanging {
-        async fn deliver(
-            &self,
-            _: &u64,
-            _: DispatchOutcome<PlaceOrder>,
-        ) -> Result<(), OriginDeliveryError> {
-            std::future::pending().await
-        }
-    }
-
     #[tokio::test]
     async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
         let pool = create_test_pool().await.unwrap();
         let backend = SqliteBackend { pool: pool.clone() };
-        let origin = StoreBuilder::<Desk, _>::with_backend(backend.clone())
-            .build()
-            .await
-            .unwrap();
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let origin = runtime.store::<Desk>().build().await.unwrap();
 
         origin.send(&7, DeskCommand::Place(place())).await.unwrap();
         let now = SystemTime::now();
@@ -222,13 +209,14 @@ mod tests {
             ..JobWorkerConfig::default()
         };
 
+        HANG_ONCE.set(true);
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+
         let worker = build_supervised_worker!(
             runtime,
             config.clone(),
             Clock::from_fn(move || now.into()),
-            { PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), Arc::new(Hanging)) }
+            { PlaceOrder => calls.clone() }
         );
 
         timeout(
@@ -241,11 +229,12 @@ mod tests {
 
         let later = now + config.delivery.retry_delay;
         let runtime = JobRuntime::build(backend).await.unwrap();
+        runtime.store::<Desk>().build().await.unwrap();
         let worker = build_supervised_worker!(
             runtime,
             config,
             Clock::from_fn(move || later.into()),
-            { PlaceOrder => JobInput::<PlaceOrder>::new(calls.clone(), origin.clone()) }
+            { PlaceOrder => calls.clone() }
         );
 
         timeout(
@@ -272,11 +261,8 @@ mod tests {
         for amount in [0, 1] {
             let pool = create_test_pool().await.unwrap();
             let backend = SqliteBackend { pool: pool.clone() };
-            let origin = StoreBuilder::<Desk, _>::with_backend(backend.clone())
-                .build()
-                .await
-                .unwrap();
-
+            let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+            let origin = runtime.store::<Desk>().build().await.unwrap();
             origin
                 .send(&7, DeskCommand::Place(PlaceOrder { amount, ..place() }))
                 .await
@@ -298,12 +284,11 @@ mod tests {
             .await
             .unwrap();
 
-            let runtime = JobRuntime::build(backend.clone()).await.unwrap();
             let worker = build_supervised_worker!(
                 runtime,
                 config.clone(),
                 Clock::from_fn(move || now.into()),
-                { PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), origin.clone()) }
+                { PlaceOrder => Arc::default() }
             );
 
             timeout(
@@ -321,11 +306,12 @@ mod tests {
 
             let runtime = JobRuntime::build(backend).await.unwrap();
             let later = now + config.delivery.retry_delay;
+            runtime.store::<Desk>().build().await.unwrap();
             let worker = build_supervised_worker!(
                 runtime,
                 config,
                 Clock::from_fn(move || later.into()),
-                { PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), origin.clone()) }
+                { PlaceOrder => Arc::default() }
             );
 
             timeout(
@@ -357,13 +343,17 @@ mod tests {
     async fn dispatched_job_settles_through_a_real_store() {
         let pool = create_test_pool().await.unwrap();
         let backend = SqliteBackend { pool: pool.clone() };
-        let desk_store = StoreBuilder::<Desk, _>::with_backend(backend.clone())
-            .build()
-            .await
-            .unwrap();
+        let original = JobRuntime::build(backend.clone()).await.unwrap();
+        let desk_store = original.store::<Desk>().build().await.unwrap();
+
+        // Delivery must follow the dispatching stream, not an ID in the operation.
+        let operation = PlaceOrder {
+            origin: 9,
+            ..place()
+        };
 
         desk_store
-            .send(&7, DeskCommand::Place(place()))
+            .send(&7, DeskCommand::Place(operation))
             .await
             .unwrap();
         let desk = desk_store.load(&7).await.unwrap().unwrap();
@@ -394,9 +384,10 @@ mod tests {
             )))
         ));
 
-        // Interrupt after the first successful claim. The second worker must deliver
-        // the original output, not the distinct value returned by reconciliation.
-        for stage in 0..2 {
+        // A replacement runtime must not borrow the store from the first runtime.
+        // Only after binding its own store can it deliver the sealed output.
+        let now = SystemTime::now();
+        for stage in 0..3 {
             let runtime = JobRuntime::build(backend.clone()).await.unwrap();
             if stage == 1 {
                 let claim = runtime
@@ -412,9 +403,13 @@ mod tests {
 
             let finished = Arc::new(Notify::new());
             let acknowledged = Arc::clone(&finished);
+            if stage == 2 {
+                runtime.store::<Desk>().build().await.unwrap();
+            }
+            let at = now + Duration::from_secs(stage * 10);
             let monitor = build_supervised_worker!(
-                runtime, JobWorkerConfig::default(), Clock::system(),
-                {PlaceOrder => JobInput::<PlaceOrder>::new(Arc::default(), desk_store.clone())}
+                runtime, JobWorkerConfig::default(), Clock::from_fn(move || at.into()),
+                {PlaceOrder => Arc::default()}
             )
             .on_event(move |_context, event| {
                 if matches!(event, Event::Success(_)) {
@@ -451,6 +446,8 @@ mod tests {
                 "JobEnqueued",
                 "JobClaimed",
                 "JobVerdictSealed",
+                "JobClaimed",
+                "JobRescheduled",
                 "JobClaimed",
                 "JobSucceeded"
             ]

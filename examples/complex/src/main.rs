@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 
 use event_sorcery::{
-    Clock, JobInput, JobRuntime, JobWorkerConfig, PersistenceBackend, StoreBuilder,
-    build_supervised_worker, load_entity,
+    DispatchError, DispatchResult, DispatchStatus, JobRuntime, PersistenceBackend, StoreBuilder,
+    load_entity, worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -61,7 +61,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let audit = Arc::new(AuditLog::new());
 
     // Order is Materialized = Nil -- no projection tuple in the return type.
-    let orders = StoreBuilder::<Order, _>::with_backend(backend.clone())
+    let runtime = JobRuntime::build(backend.clone()).await?;
+    let orders = runtime
+        .store::<Order>()
         .with(stock_alert.clone())
         .with(audit.clone())
         .build()
@@ -107,14 +109,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .await?;
     }
 
-    let runtime = JobRuntime::build(backend.clone()).await?;
-    let config = JobWorkerConfig {
-        poll_interval: Duration::from_millis(25),
-        ..JobWorkerConfig::default()
+    // The same operation can confirm an independently imported order.
+    let imported = OrderId(3);
+    let confirmation = SendOrderConfirmation {
+        order: imported,
+        item: widgets.clone(),
+        quantity: 2,
     };
-    let monitor = build_supervised_worker!(runtime, config, Clock::system(), {
-        SendOrderConfirmation => JobInput::<SendOrderConfirmation>::new(Confirmer, orders.clone()),
-    });
+    let DispatchResult::Created(dispatch) =
+        runtime.dispatch(imported, confirmation.clone()).await?
+    else {
+        return Err("expected a new confirmation".into());
+    };
+    assert!(matches!(
+        runtime
+            .dispatch(
+                imported,
+                SendOrderConfirmation {
+                    quantity: 4,
+                    ..confirmation
+                }
+            )
+            .await,
+        Err(DispatchError::Conflict)
+    ));
+
+    let monitor = worker! { SendOrderConfirmation => Confirmer }(runtime.clone());
     let worker = tokio::spawn(monitor.run());
 
     println!("running the confirmation worker until both orders settle...");
@@ -122,7 +142,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     loop {
         let one = orders.load(&order_one).await?.ok_or("order one missing")?;
         let two = orders.load(&order_two).await?.ok_or("order two missing")?;
-        if one.status == OrderStatus::Placed && two.status == OrderStatus::Placed {
+        let independent = runtime
+            .load::<SendOrderConfirmation>(&imported)
+            .await?
+            .ok_or("confirmation missing")?;
+        assert_eq!(independent.id, dispatch.id);
+        if one.status == OrderStatus::Placed
+            && two.status == OrderStatus::Placed
+            && independent.status == DispatchStatus::Succeeded(())
+        {
             break;
         }
         if Instant::now() > deadline {

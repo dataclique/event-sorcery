@@ -7,37 +7,66 @@ mod tests {
 
     use event_sorcery::DispatchResult::{Created, Existing};
     use event_sorcery::{
-        DispatchError, DispatchStatus, JobId, JobRuntime, KeyedJob, Never, PersistenceBackend,
+        DispatchError, DispatchStatus, Job, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
+        JobStatus, Never, PersistenceBackend,
     };
     use postgr_es::PostgresBackend;
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     struct Report(JobId);
 
-    impl KeyedJob for Report {
+    impl Job for Report {
         const KIND: &'static str = "report";
         type Key = u64;
-        type Request = u32;
+        type Input = ();
         type Output = u64;
         type Error = Never;
 
-        fn generate(_: &u64, _: &u32, _: JobId) -> Self {
-            Self(JobId::new())
+        fn perform(
+            &self,
+            _: &JobContext,
+            _input: &Self::Input,
+        ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<Never>>> + Send
+        {
+            std::future::ready(Ok(JobOutcome::Done(0)))
+        }
+
+        fn check(
+            &self,
+            _: &JobContext,
+            _input: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Never>>> + Send
+        {
+            std::future::ready(Ok(JobStatus::NotStarted))
         }
     }
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     struct Measurement(serde_json::Value);
 
-    impl KeyedJob for Measurement {
+    impl Job for Measurement {
         const KIND: &'static str = "measurement";
         type Key = u64;
-        type Request = serde_json::Value;
+        type Input = ();
         type Output = ();
         type Error = Never;
 
-        fn generate(_: &u64, request: &Self::Request, _: JobId) -> Self {
-            Self(request.clone())
+        fn perform(
+            &self,
+            _: &JobContext,
+            _input: &Self::Input,
+        ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<Never>>> + Send
+        {
+            std::future::ready(Ok(JobOutcome::Done(())))
+        }
+
+        fn check(
+            &self,
+            _: &JobContext,
+            _input: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Never>>> + Send
+        {
+            std::future::ready(Ok(JobStatus::NotStarted))
         }
     }
 
@@ -53,8 +82,8 @@ mod tests {
         let request = serde_json::json!({"samples": [1e18]});
 
         assert!(matches!(
-            runtime.dispatch::<Measurement>(1, request).await,
-            Err(DispatchError::LossyRequest)
+            runtime.dispatch(1, Measurement(request)).await,
+            Err(DispatchError::LossyPayload)
         ));
         assert!(runtime.load::<Measurement>(&1).await.unwrap().is_none());
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM job_queue_projection")
@@ -70,7 +99,7 @@ mod tests {
         let runtime = runtime(pool).await;
         let request = serde_json::json!([0.845_512_408_225_570_1_f64, f64::MIN_POSITIVE]);
         let Created(first) = runtime
-            .dispatch::<Measurement>(1, request.clone())
+            .dispatch(1, Measurement(request.clone()))
             .await
             .unwrap()
         else {
@@ -78,7 +107,7 @@ mod tests {
         };
 
         let Existing(retry) = runtime
-            .dispatch::<Measurement>(1, request.clone())
+            .dispatch(1, Measurement(request.clone()))
             .await
             .unwrap()
         else {
@@ -93,12 +122,12 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn different_kinds_recover_independently_under_the_same_key(pool: PgPool) {
         let runtime = runtime(pool).await;
-        let Created(first) = runtime.dispatch::<Report>(1, 10).await.unwrap() else {
+        let Created(first) = runtime.dispatch(1, Report(JobId::new())).await.unwrap() else {
             panic!("expected a new report");
         };
 
         let Created(second) = runtime
-            .dispatch::<Measurement>(1, serde_json::json!(10))
+            .dispatch(1, Measurement(serde_json::json!(10)))
             .await
             .unwrap()
         else {
@@ -125,10 +154,9 @@ mod tests {
         assert!(left.load::<Report>(&1).await.unwrap().is_none());
         assert!(right.load::<Report>(&1).await.unwrap().is_none());
 
-        let (left_result, right_result) = tokio::join!(
-            left.dispatch::<Report>(1, 10),
-            right.dispatch::<Report>(1, 10)
-        );
+        let report = Report(JobId::new());
+        let (left_result, right_result) =
+            tokio::join!(left.dispatch(1, report.clone()), right.dispatch(1, report));
 
         let ((Created(winner), Existing(retry)) | (Existing(retry), Created(winner))) =
             (left_result.unwrap(), right_result.unwrap())
@@ -148,6 +176,6 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(counts, (1, 1, 1));
+        assert_eq!(counts, (0, 1, 1));
     }
 }

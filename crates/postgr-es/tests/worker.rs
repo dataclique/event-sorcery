@@ -20,28 +20,37 @@ mod tests {
     };
 
     use event_sorcery::{
-        Clock, DeadReason, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
-        JobRuntimeError, JobSettlementResult, JobWorkerConfig, Label, PersistenceBackend,
-        StandaloneJob, build_supervised_worker,
+        Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome,
+        JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig,
+        PersistenceBackend, build_supervised_worker,
     };
     use postgr_es::PostgresBackend;
 
-    #[derive(Deserialize, Serialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+    #[error("probe channel closed")]
+    struct ChannelClosed;
+
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     struct WorkerProbe {
         value: Cell<u32>,
     }
 
-    impl StandaloneJob for WorkerProbe {
+    impl Job for WorkerProbe {
         type Input = mpsc::UnboundedSender<(JobId, u32)>;
         type Output = Cell<u32>;
-        type Error = mpsc::error::SendError<(JobId, u32)>;
+        type Error = ChannelClosed;
 
-        const WORKER_NAME: &'static str = "postgres-worker-probe";
         const KIND: &'static str = "postgres-worker-probe";
-        const TERMINAL_FAILURE_MSG: &'static str = "PostgreSQL worker probe failed";
 
-        fn label(&self) -> Label {
-            Label::new(Self::KIND)
+        type Key = u64;
+
+        fn check(
+            &self,
+            _: &JobContext,
+            _: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send
+        {
+            ready(Ok(JobStatus::NotStarted))
         }
 
         fn perform(
@@ -53,7 +62,7 @@ mod tests {
             let value = self.value.get();
             ready(match input.send((context.job_id(), value)) {
                 Ok(()) => Ok(JobOutcome::Done(Cell::new(value))),
-                Err(error) => Err(JobFailure::Terminal(error)),
+                Err(_) => Err(JobFailure::Terminal(ChannelClosed)),
             })
         }
     }

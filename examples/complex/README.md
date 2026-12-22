@@ -29,6 +29,8 @@ createdb --host "$PGHOST" --username event_sorcery_test event_sorcery_complex
 
 Placing an order dispatches `SendOrderConfirmation`. The example waits for the
 worker verdict to move `PendingConfirmation` to `Placed` before filling it.
+The same worker confirms an imported order independently. Reusing its key
+with a different quantity returns `DispatchError::Conflict`.
 
 ## Run
 

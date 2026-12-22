@@ -52,9 +52,9 @@ expression or filter the loaded rows in Rust.
 ## Job execution
 
 The `Close` handler uses `fx(self.notify.dispatch(...))`. The dispatch and
-enqueue commit together. The worker receives a `JobInput` containing the
-notifier and the origin store for verdict delivery. `SweepStaleTickets` has no
-origin and uses `runtime.enqueue` independently.
+enqueue commit together. The runtime delivers the verdict through the configured ticket store.
+The worker receives only the notifier. The example dispatches `SweepStaleTickets`
+independently, retries with the same key and recovers its result after restart.
 
 See [main.rs](src/main.rs) for the two worker registrations and
 [support_ticket.rs](src/support_ticket.rs) for command handling.

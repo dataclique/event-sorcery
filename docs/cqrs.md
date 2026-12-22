@@ -110,24 +110,24 @@ returns a successful verdict to the origin store.
 
 - In `transition`, use the embedded `DispatchedJob` guard to dispatch the job.
   In `initialize`, use `Effect::kickoff` for an initial dispatch.
-- Implement `Job::perform` and `Job::check`. A later claim must determine
-  what happened to the first request before issuing another. Supply the origin
-  store and dependencies through `JobInput`.
-- For independent work, implement `StandaloneJob::perform` and enqueue through
-  `JobRuntime`. Do not enqueue an entity job this way: the origin would have no
-  dispatch to settle.
+- Build the store with `runtime.store::<SupportTicket>().build().await?` on
+  each startup. The runtime delivers verdicts through that store, including its
+  reactors. The job need not declare a destination.
+- Implement `Job::perform` and `Job::check`. Register only the dependencies:
+  `worker! { NotifyClosed => Notifier, SweepStaleTickets }`.
 
-For standalone work whose result must survive a lost response, implement
-`KeyedJob`. Pass the same key and immutable request to
-`runtime.dispatch::<Receipt>(key, request)` on every retry. Both
-`DispatchResult::Created` and `DispatchResult::Existing` carry the committed `Dispatch`.
-`runtime.load::<Receipt>(&key)` returns `Ok(None)` only for an unknown key.
-`DispatchStatus` distinguishes pending work, success, rejection and exhaustion.
+For independent work, choose and save the key and the complete job before
+calling `runtime.dispatch(key, job)`. Include any external operation ID in
+that job. The same implementation can also run on behalf of an entity.
+`DispatchResult::Created` and `DispatchResult::Existing` both carry the
+committed `Dispatch`. `runtime.load::<Receipt>(&key)` returns `Ok(None)` only
+for an unknown key. `DispatchStatus` distinguishes pending work, success,
+rejection and exhaustion.
 
-Changing the request for a reserved key returns `DispatchError::Conflict`.
+Changing the job for an existing key returns `DispatchError::Conflict`.
 `DispatchError::Commit` does not prove rollback, and `DispatchError::Load` can
 occur when reading back a committed job. A failed read does not prove absence.
-Keep the original key and request. Retry the same dispatch or load that key
+Keep the original key and job. Retry the same dispatch or load that key
 rather than risk starting a second operation under a new key.
 
 `DispatchStatus::Exhausted` means the worker stopped trying. It does not establish
@@ -151,28 +151,23 @@ submissions and let the old workers finish delivery. The new entity worker
 skips those jobs even after a queue rebuild, leaving their origins in flight.
 
 Use a stable, injective `Display` for keys. Keep the kind unique across all
-workers. While dispatch history is retained, keep the request, generated
-payload, success and rejection codecs compatible. Recovery decodes the payload
+workers. While dispatch history is retained, keep the job, success and rejection codecs compatible. Recovery decodes the payload
 even for completed jobs.
 
 A verdict must survive a JSON round trip and fit PostgreSQL JSONB. Neither
-strings nor object keys may contain U+0000. A codec failure surfaces as a
-worker error, not a business result. Repair the codec before claims run out or
-reconcile the operation by job ID after exhaustion.
-
-`generate` can run for losing contenders, so never submit work there. Implement
-`JobHandler<Receipt>` on the dependency bundle and register
-`Registered<Receipt, Client> => client` with `build_supervised_worker!`. A
-replacement worker can register another handler type for the same payload.
+strings nor object keys may contain U+0000. If encoding fails before settlement, repair the codec before claims run out
+or reconcile the operation by job ID after exhaustion. If a worker cannot decode
+an already sealed verdict, delivery defers until a compatible reader is restored.
+The operation must not run again.
 
 `Job::check` returns `Completed` only for an established outcome. `NotStarted`
 permits submission; `Unknown` defers it. Duplicate tolerance alone is not
 proof of success. The examples use a simulated notification result, not a
 delivery check.
 
-Build `JobRuntime` over the same storage and register the jobs with
-`build_supervised_worker!`. The example runs both `NotifyClosed` and a
-standalone `SweepStaleTickets` worker. See the
+The [ticket example](../examples/simple/src/main.rs) recovers a sweep after
+restarting the runtime. The [order example](../examples/complex/src/main.rs)
+uses one confirmation job for both entity and independent dispatch. See the
 [durable job contract](../SPEC.md#durable-jobs-and-apalis) for lease ownership
 and retry rules.
 

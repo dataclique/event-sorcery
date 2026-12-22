@@ -966,19 +966,27 @@ current binding limitation.
 the originating command's events and any snapshot. A failed commit MUST leave
 neither the command nor the job partially published. Standalone
 `JobRuntime::enqueue` and `enqueue_with_delay` commit the job event and row in
-their own transaction. They require `StandaloneJob`. Implementing `Job` or
-registering a keyed handler MUST NOT make a type eligible for standalone
-enqueue, which cannot supply an origin or reserve a key.
-They cannot make a previous event or external effect atomic with the enqueue.
+their own transaction. Implementing `Job` alone MUST NOT make a type eligible
+for standalone enqueue, which cannot supply an origin or reserve a key.
+An enqueue cannot make a previous event or external effect atomic with it.
+
+The same `Job` implementation supports independent `JobRuntime::dispatch` and
+entity `Effect::Dispatch`. Both use `worker!` with the operation's dependencies.
 
 `JobRuntime::dispatch` reserves a key within one job kind and commits its
-job ID, immutable request, generated payload and queue seed atomically. Reusing
-that key with equal terms returns the original ID and payload, including after
+job ID, complete caller-supplied job and queue seed atomically. Backends MUST
+enforce uniqueness on the encoded kind and key in sequence-one job events.
+`EventBackend::dispatched_job` takes `&DispatchKey`, not a caller string or
+job ID. The runtime constructs this value from `Job::KIND` and the stable
+`Display` representation of `Job::Key`. The backend binds its canonical
+encoding unchanged and reads the matching stream ID from that same history.
+No second aggregate owns the key. Reusing
+that key with an equal job returns the original ID and payload, including after
 restart. Different terms conflict. `JobRuntime::load` reads retained history,
 not the polling row. It distinguishes absence from failure, pending work, typed
 success, definitive rejection and operational exhaustion. Historical success
 without output MUST NOT be interpreted as a typed result. Workers bind concrete
-handlers at registration. Ordinary pollers need no output codec.
+inputs at registration. Every native job has a durable output codec.
 
 A poll identifies candidates, not owners. The backend MUST recheck eligibility
 inside the claim transaction. A pending job is eligible when its scheduled time
@@ -1022,6 +1030,17 @@ claims, keyed and entity workers MUST reconcile before submitting again. Only
 
 ### Routed jobs
 
+All native jobs implement `Job`. The job declares its dependency input, output,
+error and stable kind. `perform` starts the operation and `check` resolves an
+uncertain attempt. Origins belong to the dispatch, not the job type. A command
+uses its own aggregate identity for delivery. An independent caller supplies a
+stable key and job to `dispatch`; `load` returns the committed job and status.
+
+Build dispatching stores through `runtime.store::<Entity>()`. Building the
+store binds delivery for its declared jobs to that configured store, including
+reactors. A worker takes only the operation dependencies. A missing store MUST
+NOT allow a different entity to accept delivery.
+
 Native entity jobs created by `Effect::Dispatch` and keyed jobs created by
 `JobRuntime::dispatch` record a route. Only a matching native worker can claim
 these jobs. A keyed worker MUST NOT execute an unrouted payload, even when the
@@ -1041,7 +1060,7 @@ guarantees as Rust. After the engine records an entity job's verdict, a
 replacement worker MUST retry only delivery, even after the execution limit.
 It MUST NOT submit or reconcile the external operation again.
 
-Before reservation, keyed requests and generated payloads MUST round-trip
+Before dispatch, caller-supplied jobs MUST round-trip
 unchanged through the owned JSON values used for recovery. Workers MUST apply
 that same check to typed successes and rejections before recording a verdict.
 A codec failure cannot establish an authoritative result.
@@ -1054,12 +1073,8 @@ exhaustion. Delivery-only claims may exceed the
 execution claim limit. They MUST retry only the sealed verdict, never submit or
 reconcile the operation, and may acknowledge it only under the current fence.
 
-Worker registration selects the claim and execution protocol from the job
-type. A standalone handler MUST NOT select a routed protocol or write a
-verdict on behalf of its enclosing worker.
-
-Native entity workers MUST claim only entity execution and delivery routes.
-They MUST NOT infer an origin from an unrouted job's kind or payload. Historical
+A worker MUST follow the recorded route, not infer an origin from a job kind
+or payload. A handler cannot settle its enclosing worker. Historical
 events remain replayable, but replay does not grant entity execution rights.
 
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
@@ -1308,8 +1323,7 @@ facade while keeping its behavioral suite green.
 
 Starting with Rust workspace version 0.5.0, native configuration MUST be
 explicit: `EventSourced` implementations MUST state `SNAPSHOT_SIZE` and
-`COMPACTION_POLICY`, and `StandaloneJob` implementations MUST state
-`TERMINAL_FAILURE_MSG`. These public trait constants MUST NOT provide default
+`COMPACTION_POLICY`. These public trait constants MUST NOT provide default
 values. Existing implementations MUST preserve their selected values during
 migration. This is a Rust source-compatibility change, not a change to persisted
 data, the C ABI, or runtime choices. Test-only const-generic defaults remain

@@ -7,7 +7,7 @@ use apalis_core::worker::builder::WorkerBuilder;
 use std::future::{Future, ready};
 use std::sync::Arc;
 
-use super::{Clock, EventStoreBackend, JobWorkerConfig, WorkerJob};
+use super::{Clock, EventStoreBackend, Job, JobWorkerConfig};
 use crate::{EventBackend, JobContext, JobRuntime};
 
 /// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
@@ -33,7 +33,7 @@ impl<Args, Input: Send + Sync + 'static> FromRequest<Task<Args>> for JobInput<In
 
 /// Register a job using the execution path inferred from its implementation.
 #[doc(hidden)]
-pub fn register<J: WorkerJob<Mode>, Mode: 'static, Backend: EventBackend + Unpin>(
+pub fn register<J: Job, Backend: EventBackend + Unpin>(
     monitor: Monitor,
     runtime: JobRuntime<Backend>,
     config: JobWorkerConfig,
@@ -43,38 +43,45 @@ pub fn register<J: WorkerJob<Mode>, Mode: 'static, Backend: EventBackend + Unpin
     let input = Arc::new(input);
 
     monitor.register(move |index| {
-        let name = format!("{}-{index}", J::WORKER_NAME);
-        let backend = EventStoreBackend::<J, _, Mode>::new(
+        let name = format!("{}-{index}", J::KIND);
+        let backend = EventStoreBackend::<J, _>::configured(
             runtime.clone(),
             &name,
             config.clone(),
             clock.clone(),
+            |route| route.is_some(),
         );
 
         WorkerBuilder::new(name)
             .backend(backend)
             .data(input.clone())
-            .build(|job: J, context, input: JobInput<J::Input>| job.execute(context, input.0))
+            .data(runtime.recipients.clone())
+            .build(
+                |job: J,
+                 context,
+                 input: JobInput<J::Input>,
+                 recipients: JobInput<crate::job::delivery::Recipients>| {
+                    super::execution::execute(job, context, input.0, recipients.0)
+                },
+            )
     })
 }
 
-/// Wire a supervised apalis [`Monitor`](crate::__worker::Monitor) with one worker
-/// per job type over a shared [`JobRuntime`].
-///
-/// Use `J => input` for a [`crate::StandaloneJob`], `J => JobInput::new(input, origin)`
-/// for an entity [`crate::Job`], or `Registered<J, Handler> => handler` for a
-/// [`crate::KeyedJob`]. The macro builds an [`EventStoreBackend`]
-/// per job (named `"{WORKER_NAME}-{index}"`, supervised/restartable) and returns
-/// the `Monitor`; call `.run().await` to start processing.
-///
-/// ```ignore
-/// let runtime = JobRuntime::build(backend).await?;
-/// let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::system(), {
-///     SendEmail => email_client.clone(),
-///     ChargeCard => billing_client.clone(),
-/// });
-/// monitor.run().await?;
-/// ```
+/// Register jobs with their operation dependencies, omitting unit inputs.
+#[macro_export]
+macro_rules! worker {
+    (@input) => { () };
+    (@input $input:expr) => { $input };
+    ($($job:ty $(=> $input:expr)?),+ $(,)?) => {
+        move |runtime| $crate::build_supervised_worker!(
+            runtime, $crate::JobWorkerConfig::default(), $crate::Clock::system(), {
+                $($job => $crate::worker!(@input $($input)?)),+
+            }
+        )
+    };
+}
+
+/// Build a supervised monitor with explicit scheduling policy and clock.
 #[macro_export]
 macro_rules! build_supervised_worker {
     ($runtime:expr, $config:expr, $clock:expr, { $($job:ty => $input:expr),+ $(,)? }) => {{
@@ -83,7 +90,7 @@ macro_rules! build_supervised_worker {
         let clock = $clock;
         let monitor = $crate::__worker::Monitor::new();
         $(
-            let monitor = $crate::__worker::register::<$job, _, _>(
+            let monitor = $crate::__worker::register::<$job, _>(
                 monitor,
                 ::std::clone::Clone::clone(&runtime),
                 ::std::clone::Clone::clone(&config),

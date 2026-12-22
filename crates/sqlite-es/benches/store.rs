@@ -17,8 +17,8 @@ use tokio::runtime::Runtime;
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobRuntime, JobStatus, Label, Never,
-    Nil, StandaloneJob, Store, StoreBuilder, fx, jobs,
+    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobRuntime, JobStatus, Never, Nil,
+    Store, StoreBuilder, fx, jobs,
 };
 
 use sqlite_es::SqliteBackend;
@@ -167,18 +167,9 @@ impl Job for BenchJob {
     type Input = ();
     type Output = u64;
     type Error = Never;
-    type Origin = BenchEntity;
+    type Key = u64;
 
-    const WORKER_NAME: &'static str = "bench-job";
     const KIND: &'static str = "bench-job";
-
-    fn label(&self) -> Label {
-        Label::new("bench-job")
-    }
-
-    fn origin_id(&self) -> u64 {
-        self.origin
-    }
 
     fn perform(
         &self,
@@ -198,20 +189,24 @@ impl Job for BenchJob {
 }
 
 /// Origin-less job for the ADR-0007 standalone enqueue path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct BenchSweep;
 
-impl StandaloneJob for BenchSweep {
+impl Job for BenchSweep {
     type Input = ();
     type Output = ();
     type Error = Never;
 
-    const WORKER_NAME: &'static str = "bench-sweep";
     const KIND: &'static str = "bench-sweep";
-    const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
 
-    fn label(&self) -> Label {
-        Label::new("bench-sweep")
+    type Key = u64;
+
+    fn check(
+        &self,
+        _: &JobContext,
+        _input: &Self::Input,
+    ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send {
+        std::future::ready(Ok(JobStatus::NotStarted))
     }
 
     fn perform(

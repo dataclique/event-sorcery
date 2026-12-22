@@ -14,6 +14,7 @@
 //!
 //! [ADR-0006]: ../../adrs/0006-cqrs-native-durable-jobs.md
 
+pub(crate) mod delivery;
 mod lifecycle;
 pub(super) mod recovery;
 pub(super) mod runtime;
@@ -26,6 +27,7 @@ use cqrs_es::persist::SerializedEvent;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::fmt::Debug;
 use std::future::Future;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -36,71 +38,79 @@ use ulid::Ulid;
 
 use event_sorcery_core::JOB_AGGREGATE_TYPE;
 
-use crate::EventSourced;
 use crate::dispatch::DeliveryPolicy;
 use crate::lifecycle::Lifecycle;
+use crate::{DispatchKey, EventSourced};
 use store::{ClaimDecision, ClaimRead};
 
 pub(crate) use lifecycle::{JobCommand, JobError, JobEvent, JobState};
 
-/// A durable, retryable worker job with no origin entity.
-///
-/// This is the ADR-0007 standalone path: reactors, pollers, job chains, and
-/// startup recovery enqueue these directly on [`crate::JobRuntime`] -- there
-/// is no command commit to ride and no entity waiting on the outcome. A job
-/// an ENTITY kicks off implements [`crate::Job`] instead (submit/reconcile +
-/// verdict delivery) and is dispatched from a command handler.
-///
-/// Entity dispatch cannot be bypassed through standalone enqueue.
-/// ```compile_fail,E0277
-/// use event_sorcery::{EventBackend, Job, JobRuntime};
-/// async fn bypass<Backend: EventBackend, Payload: Job>(
-///     runtime: &JobRuntime<Backend>, job: Payload,
-/// ) {
-///     let _ = runtime.enqueue(job).await;
-/// }
-/// ```
-pub trait StandaloneJob: Serialize + DeserializeOwned + Send + 'static {
-    /// Dependency bundle injected into [`perform`](StandaloneJob::perform).
+/// A persisted operation. The worker checks uncertain earlier attempts before repeating it.
+pub trait Job: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send + 'static {
+    /// Dependency bundle injected into [`perform`](Self::perform) and
+    /// [`check`](Self::check).
     type Input: Send + Sync + 'static;
 
-    /// Value produced on successful completion.
-    type Output: Send + 'static;
+    /// Value produced when the job settles successfully. Lives inside the
+    /// origin entity's events and state, so it must be event-grade data.
+    type Output: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send + 'static;
 
-    /// Error returned when [`perform`](StandaloneJob::perform) fails.
-    type Error: std::error::Error + Send + Sync + 'static;
+    /// Domain error produced when the job is definitively rejected. Lives
+    /// inside the origin entity's events and state.
+    type Error: std::error::Error
+        + Clone
+        + Debug
+        + PartialEq
+        + Serialize
+        + DeserializeOwned
+        + Send
+        + Sync
+        + 'static;
 
-    /// Worker name prefix; the registered worker name is
-    /// `format!("{WORKER_NAME}-{index}")`.
-    const WORKER_NAME: &'static str;
+    /// Caller-defined key within this kind. Its display must be stable and injective.
+    type Key: std::fmt::Display + Sync + Send;
 
-    /// Stable identifier for this job kind, recorded on the `Enqueued` event and
-    /// used to route a job to the worker that runs it.
+    /// Stable identifier for this job kind, recorded on the `Enqueued` event
+    /// and used to route a job to the worker that runs it.
     const KIND: &'static str;
 
-    /// Message for reporting exhausted retries, selected explicitly by the implementation.
-    const TERMINAL_FAILURE_MSG: &'static str;
-
-    /// Human-readable label for structured logging.
-    fn label(&self) -> Label;
-
-    /// Execute this job against the injected input.
+    /// Make the external call for the FIRST time. Only ever invoked when no
+    /// prior execution of this job can have reached the external system.
     ///
-    /// Return [`JobOutcome::Done`] when finished, or [`JobOutcome::Defer`] to
-    /// re-run later without counting an attempt (a poll-while-pending or
-    /// external-wait snooze). Failures state their retry class explicitly at
-    /// the return site: [`JobFailure::Transient`] counts an attempt and is
-    /// retried with backoff; [`JobFailure::Terminal`] dead-letters immediately.
-    ///
-    /// `ctx` carries the job's durable identity: derive external-boundary
-    /// idempotency keys from [`JobContext::job_id`] (never from the attempt
-    /// number, which changes across retries) so every retry presents the same
-    /// key and the external system deduplicates.
+    /// Return [`JobOutcome::Done`] when the outcome is known immediately, or
+    /// [`JobOutcome::Defer`] when the call was submitted and the outcome must
+    /// be polled ([`check`](Self::check) runs next). Derive the
+    /// external-boundary idempotency key from [`JobContext::job_id`], never
+    /// the attempt number.
     fn perform(
         &self,
         ctx: &JobContext,
         input: &Self::Input,
     ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<Self::Error>>> + Send;
+
+    /// Determine the fate of an earlier execution -- typically by querying the
+    /// external system with the idempotency key. Invoked instead of
+    /// [`perform`](Self::perform) whenever a prior execution might have reached
+    /// the external system.
+    fn check(
+        &self,
+        ctx: &JobContext,
+        input: &Self::Input,
+    ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send;
+}
+
+/// The verdict of [`Job::check`]: what happened to the earlier execution
+/// whose fate was unknown.
+#[derive(Debug)]
+pub enum JobStatus<Output> {
+    /// The earlier submission landed; this is its outcome.
+    Completed(Output),
+    /// The earlier execution provably never reached the external system; the
+    /// framework authorizes a fresh [`perform`](Job::perform).
+    NotStarted,
+    /// Cannot tell yet -- re-run reconciliation after this delay, without
+    /// counting an attempt (maps onto [`JobOutcome::Defer`]).
+    Unknown(Duration),
 }
 
 /// Identity of a durable job -- a ULID minted at enqueue time.
@@ -149,7 +159,7 @@ impl std::str::FromStr for JobId {
     }
 }
 
-/// Durable execution context a worker hands to [`StandaloneJob::perform`], captured at
+/// Durable execution context a worker hands to [`Job::perform`], captured at
 /// claim time; the ack reads it from the task's `parts.ctx`.
 #[derive(Clone, Default)]
 pub struct JobContext {
@@ -288,7 +298,7 @@ impl JobContext {
     }
 }
 
-/// What a [`StandaloneJob::perform`] reports back to the worker (ADR-0007).
+/// What a [`Job::perform`] reports back to the worker (ADR-0007).
 #[derive(Debug)]
 pub enum JobOutcome<Output> {
     /// The job finished; the worker records success and acks it (terminal).
@@ -300,7 +310,7 @@ pub enum JobOutcome<Output> {
     Defer(Duration),
 }
 
-/// How a failed [`StandaloneJob::perform`] must be treated -- chosen explicitly at every
+/// How a failed [`Job::perform`] must be treated -- chosen explicitly at every
 /// failure return (ADR-0008).
 ///
 /// There is deliberately NO `From<Error>` impl: `?` cannot silently classify a
@@ -320,23 +330,6 @@ pub enum JobFailure<PerformError> {
     /// immediately -- no retries.
     #[error("terminal job failure")]
     Terminal(#[source] PerformError),
-}
-
-/// Human-readable identifier for a job instance, used in logs.
-#[derive(Debug, Clone)]
-pub struct Label(String);
-
-impl Label {
-    /// Wraps a string-like value as a label.
-    pub fn new(label: impl Into<String>) -> Self {
-        Self(label.into())
-    }
-}
-
-impl std::fmt::Display for Label {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
 }
 
 /// Stable identifier for a job kind -- the [`Job::KIND`].
@@ -387,17 +380,10 @@ pub enum DeadReason {
     Abandoned,
 }
 
-/// Stable kind and caller key encoded together for the reservation stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DispatchKey(pub(crate) String);
-
 /// Persisted worker authorization, absent for historical and lightweight jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Route {
-    Keyed {
-        key: DispatchKey,
-        request: serde_json::Value,
-    },
+    Keyed(DispatchKey),
     Entity,
     Delivery(Verdict),
 }
@@ -733,10 +719,10 @@ pub(crate) fn plan_claim(
 
     let exhaustion = match route {
         Some(Entity) if claims >= max_claims => Some(DeadReason::Abandoned),
-        None | Some(Keyed { .. }) if claims >= max_claims => {
+        None | Some(Keyed(_)) if claims >= max_claims => {
             return plan_abandon(job_id, kind, claim_seq_usize);
         }
-        None | Some(Entity | Keyed { .. } | Delivery(_)) => None,
+        None | Some(Entity | Keyed(_) | Delivery(_)) => None,
     };
 
     let Some(lease_until_ms) = now_ms.checked_add(lease_ms) else {
@@ -1002,7 +988,7 @@ pub(crate) fn take_pending() -> Result<Vec<EnqueueRequest>, JobStoreError> {
 /// Builds a standalone [`EnqueueRequest`] (fresh ULID, resolved `run_at`) for one
 /// `job` -- the reactor / poller / job-chain enqueue path, without the
 /// command-scope buffer [`prepare_pending`] flushes.
-pub(crate) fn enqueue_request<J: StandaloneJob>(
+pub(crate) fn enqueue_request<J: Job>(
     job: &J,
     delay: Option<Duration>,
 ) -> Result<EnqueueRequest, JobStoreError> {
@@ -1030,8 +1016,6 @@ fn resolve_run_at_ms(delay: Option<Duration>) -> Result<i64, JobStoreError> {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-    use std::future::ready;
 
     use proptest::prelude::*;
     use serde::{Deserialize, Serialize};
@@ -1133,14 +1117,10 @@ mod tests {
 
     #[test]
     fn enqueue_rejects_unreadable_json_envelopes() {
-        use serde_json::Value::Null;
-
-        for (request, payload) in [(deep_value(), Null), (Null, deep_value())] {
+        let payload = deep_value();
+        {
             let seed = EnqueueRequest {
-                route: Some(Route::Keyed {
-                    key: DispatchKey("receipt".to_owned()),
-                    request,
-                }),
+                route: Some(Route::Keyed(DispatchKey::for_kind("receipt", &1).unwrap())),
                 job_id: JobId::new(),
                 kind: JobKind::new("receipt"),
                 payload,
@@ -1158,13 +1138,7 @@ mod tests {
     async fn unreadable_verdict_envelopes_cannot_settle_a_claim() {
         use Route::{Entity, Keyed};
 
-        for stage in [
-            Entity,
-            Keyed {
-                key: DispatchKey("receipt".to_owned()),
-                request: serde_json::Value::Null,
-            },
-        ] {
+        for stage in [Entity, Keyed(DispatchKey::for_kind("receipt", &1).unwrap())] {
             let mut state = claimed("worker", 1);
             let JobState::Claimed { route, .. } = &mut state else {
                 panic!("expected a claim");
@@ -1190,10 +1164,7 @@ mod tests {
         use Route::{Delivery, Keyed};
 
         let pending = Pending {
-            route: Some(Keyed {
-                key: DispatchKey("receipt".to_owned()),
-                request: serde_json::Value::Null,
-            }),
+            route: Some(Keyed(DispatchKey::for_kind("receipt", &1).unwrap())),
             kind: JobKind::new("receipt"),
             payload: serde_json::Value::Null,
             run_at: at(0),
@@ -1248,12 +1219,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
-    enum SendEmail {
-        Welcome { address: String },
-        Reminder { address: String },
-    }
-
     struct TestPendingJob;
 
     impl ErasedJob for TestPendingJob {
@@ -1263,31 +1228,6 @@ mod tests {
 
         fn encode(&self) -> Result<serde_json::Value, serde_json::Error> {
             Ok(serde_json::json!({ "payload": "test" }))
-        }
-    }
-
-    impl StandaloneJob for SendEmail {
-        type Input = ();
-        type Output = ();
-        type Error = Infallible;
-
-        const WORKER_NAME: &'static str = "send-email";
-        const KIND: &'static str = "send-email";
-        const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
-
-        fn label(&self) -> Label {
-            match self {
-                Self::Welcome { address } => Label::new(format!("welcome:{address}")),
-                Self::Reminder { address } => Label::new(format!("reminder:{address}")),
-            }
-        }
-
-        fn perform(
-            &self,
-            _ctx: &JobContext,
-            _input: &(),
-        ) -> impl Future<Output = Result<JobOutcome<()>, JobFailure<Infallible>>> + Send {
-            ready(Ok(JobOutcome::Done(())))
         }
     }
 
@@ -1389,20 +1329,6 @@ mod tests {
 
         prepared.mark_committed();
         assert_eq!(take_pending().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn label_reflects_variant_and_renders_via_display() {
-        let welcome = SendEmail::Welcome {
-            address: "a@example.com".to_string(),
-        };
-
-        let reminder = SendEmail::Reminder {
-            address: "b@example.com".to_string(),
-        };
-
-        assert_eq!(welcome.label().to_string(), "welcome:a@example.com");
-        assert_eq!(reminder.label().to_string(), "reminder:b@example.com");
     }
 
     #[tokio::test]
@@ -1617,13 +1543,7 @@ mod tests {
         use JobState::{Claimed, Pending};
         use Route::{Entity, Keyed};
 
-        for execution in [
-            Entity,
-            Keyed {
-                key: DispatchKey("receipt".to_owned()),
-                request: serde_json::Value::Null,
-            },
-        ] {
+        for execution in [Entity, Keyed(DispatchKey::for_kind("receipt", &1).unwrap())] {
             let pending = Pending {
                 route: Some(execution.clone()),
                 kind: JobKind::new("send-email"),

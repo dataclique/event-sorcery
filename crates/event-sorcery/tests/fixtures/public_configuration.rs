@@ -7,8 +7,8 @@ use std::num::ParseIntError;
 use std::str::FromStr;
 
 use event_sorcery::{
-    CompactionPolicy, DomainEvent, Effect, EventSourced, JobContext, JobFailure, JobOutcome, Label,
-    Never, Nil, StandaloneJob,
+    CompactionPolicy, DomainEvent, Effect, EventSourced, JobContext, JobFailure, JobOutcome, JobStatus,
+    Never, Nil, Job,
 };
 
 #[derive(Debug, Clone)]
@@ -83,23 +83,22 @@ macro_rules! entity_configuration {
     };
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ConfigurationJob;
 
 macro_rules! job_configuration {
     ($($configuration:item)*) => {
-        impl StandaloneJob for ConfigurationJob {
+        impl Job for ConfigurationJob {
             type Input = ();
             type Output = ();
             type Error = Never;
 
-            const WORKER_NAME: &'static str = "configuration-job";
             const KIND: &'static str = "configuration-job";
 
             $($configuration)*
 
-            fn label(&self) -> Label {
-                Label::new("configuration-job")
+            async fn check(&self, _: &JobContext, _: &()) -> Result<JobStatus<()>, JobFailure<Never>> {
+                Ok(JobStatus::NotStarted)
             }
 
             async fn perform(

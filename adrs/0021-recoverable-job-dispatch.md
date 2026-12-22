@@ -13,38 +13,37 @@ system for the verdict again.
 
 ## Decision
 
-Keep one `job` stream per operation. For keyed standalone work, SQLite and
-PostgreSQL enforce a unique mapping from job kind and stable key to job ID.
-Commit the mapping, a versioned enqueue event containing the key, immutable
-request and generated payload, and the initial queue row together. The mapping
-is an index, not a second job state. Retain it with the stream independently of
-queue cleanup. Use one retained `JobKeyReserved` event per `job_key` stream.
-The stream ID encodes the pair of kind and key. This reuses the repository's
-atomic enqueue path and stream uniqueness constraint. Restore both streams
-together from backup.
+Keep one `job` stream per operation. SQLite and PostgreSQL index the encoded
+pair of kind and caller key in the first event. A unique expression index
+prevents two streams from owning the same key. The initial event contains the
+complete caller-supplied job and commits with the queue seed. The backend
+looks up the stream ID in retained events, not a separate aggregate or table.
 
-On contention, read the winning stream. Compare the decoded request for equality,
-not the generated payload. Return the original ID and payload on a match and a
-conflict on a mismatch. Generation must not perform external work: a losing
-candidate can be discarded.
+On contention, compare the whole decoded job with the caller-supplied job.
+Return the original dispatch on equality and a conflict otherwise. The caller
+chooses and saves external identifiers before dispatch.
 
 `JobRuntime::load` looks up the kind and key and reads the job stream. It
 returns the committed payload, job ID and status: pending, typed success,
 definitive rejection or operational exhaustion. Only an absent mapping in a
 healthy index means not found. An empty referenced stream, a sequence gap or
-an invalid event is a read error. The reservation does not record the last
+an invalid event is a read error. The index does not record the last
 job sequence. If a restore loses the final events, a valid prefix can look
 like pending work. Replay never invents a missing result.
 
-Bind a handler to the persisted job type at worker registration. Ordinary
-`StandaloneJob` pollers keep `perform` and need no output codec. For keyed and
-entity jobs, reconcile by job ID on later executions without a recorded verdict.
-Submit again only on `NotStarted`. Defer on `Unknown`.
+Use one `Job` implementation for both dispatch paths. Workers receive only
+operation dependencies. After an uncertain attempt call `check`, repeating
+`perform` only on `NotStarted`. Defer on `Unknown`.
+
+Capture the originating stream from the command, not from the job payload.
+`runtime.store::<Entity>()` binds the configured store and its reactors to
+that runtime for each job in the entity declaration. Repeat this setup at
+startup. If the store is missing, defer delivery rather than guessing a target.
 
 Record success or rejection in a versioned job event under the current claim
 fence. For keyed standalone work this ends execution. For entity jobs keep
 `Effect::Dispatch` atomic with the originating event. Record the verdict and
-attempt count before calling the origin port. This seals the operation but
+attempt count before sending the typed outcome to the store. This seals the operation but
 leaves delivery outstanding. Carry the sealed verdict through deferral, renewal
 and reclaim. A replacement worker retries only delivery. Acknowledge delivery
 under the current claim. Neither a stale claim nor a later failure can overwrite

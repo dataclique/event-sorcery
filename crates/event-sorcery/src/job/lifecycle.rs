@@ -250,7 +250,7 @@ impl JobState {
             (Pending { route: None, .. } | Claimed { route: None, .. }, _)
             | (
                 Claimed {
-                    route: Some(Keyed { .. }),
+                    route: Some(Keyed(_)),
                     ..
                 },
                 RetriesExhausted,
@@ -264,12 +264,12 @@ impl JobState {
             ) => true,
             (
                 Pending {
-                    route: Some(Keyed { .. }),
+                    route: Some(Keyed(_)),
                     claims,
                     ..
                 }
                 | Claimed {
-                    route: Some(Keyed { .. }),
+                    route: Some(Keyed(_)),
                     claims,
                     ..
                 },
@@ -437,7 +437,7 @@ impl EventSourced for JobState {
             (
                 Claimed {
                     kind,
-                    route: Some(Keyed { .. }),
+                    route: Some(Keyed(_)),
                     ..
                 },
                 Completed {
@@ -455,7 +455,7 @@ impl EventSourced for JobState {
             (
                 Claimed {
                     kind,
-                    route: Some(Keyed { .. }),
+                    route: Some(Keyed(_)),
                     ..
                 },
                 Completed {
@@ -479,7 +479,7 @@ impl EventSourced for JobState {
                 },
             ) if match route {
                 None => true,
-                Some(Entity | Keyed { .. }) => previous.checked_add(1) == Some(*attempt),
+                Some(Entity | Keyed(_)) => previous.checked_add(1) == Some(*attempt),
                 Some(Delivery(_)) => false,
             } =>
             {
@@ -556,7 +556,7 @@ impl EventSourced for JobState {
         let event = match (route, command) {
             (Some(Entity), Record { verdict, .. }) => VerdictSealed { verdict },
             (
-                Some(Keyed { .. }),
+                Some(Keyed(_)),
                 Record {
                     verdict: verdict @ (Success(_) | Rejected(_)),
                     ..
@@ -586,7 +586,7 @@ impl EventSourced for JobState {
                 },
             },
             (
-                None | Some(Keyed { .. }),
+                None | Some(Keyed(_)),
                 Kill {
                     reason: RetriesExhausted,
                     error,
@@ -598,7 +598,7 @@ impl EventSourced for JobState {
             },
             (None, Kill { reason, error, .. }) => Dead { reason, error },
             (
-                None | Some(Entity | Keyed { .. }),
+                None | Some(Entity | Keyed(_)),
                 RetrySchedule {
                     run_at,
                     attempt,

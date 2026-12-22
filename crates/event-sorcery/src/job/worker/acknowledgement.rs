@@ -13,12 +13,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
-use tower::util::MapResponse;
 use tower_layer::Layer;
 use tower_service::Service;
 use tracing::{error, warn};
 
-use super::{Clock, JobScheduleError, JobWorkerConfig, WorkerJob};
+use super::{Clock, Job, JobScheduleError, JobWorkerConfig};
 use crate::job::{
     DeadReason, JobCommand, JobContext, JobError, JobFailure, JobId, JobOutcome, JobState, Route,
 };
@@ -26,47 +25,26 @@ use crate::{EventBackend, LeaseRenewal, LifecycleError, SendError, Store, Worker
 
 /// Layer that wraps the worker's execution service to durably record each job's
 /// outcome and hold its lease for the duration of the run.
-///
-/// [`AckService`] retains the job's output through settlement. Only its completed
-/// response is mapped to a unit output for Apalis, whose monitor requires `Sync`
-/// responses even though [`crate::StandaloneJob::Output`] requires only `Send`.
-pub struct AckLayer<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> {
+pub struct AckLayer<J: Job, Backend: EventBackend> {
     pub(super) jobs: Arc<Store<JobState, Backend>>,
     pub(super) backend: Backend,
     pub(super) config: JobWorkerConfig,
     pub(super) clock: Clock,
-    pub(super) _job: PhantomData<fn() -> (J, Mode)>,
+    pub(super) _job: PhantomData<fn() -> J>,
 }
 
-impl<S, J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> Layer<S>
-    for AckLayer<J, Backend, Mode>
-{
-    type Service =
-        MapResponse<AckService<S, J, Backend, Mode>, fn(JobOutcome<J::Output>) -> JobOutcome<()>>;
+impl<S, J: Job, Backend: EventBackend> Layer<S> for AckLayer<J, Backend> {
+    type Service = AckService<S, J, Backend>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        MapResponse::new(
-            AckService {
-                inner,
-                jobs: self.jobs.clone(),
-                backend: self.backend.clone(),
-                config: self.config.clone(),
-                clock: self.clock.clone(),
-                _job: PhantomData,
-            },
-            settled_worker_outcome::<J::Output> as fn(JobOutcome<J::Output>) -> JobOutcome<()>,
-        )
-    }
-}
-
-fn settled_worker_outcome<Output>(outcome: JobOutcome<Output>) -> JobOutcome<()> {
-    use JobOutcome::{Defer, Done};
-    match outcome {
-        Done(output) => {
-            drop(output);
-            Done(())
+        AckService {
+            inner,
+            jobs: self.jobs.clone(),
+            backend: self.backend.clone(),
+            config: self.config.clone(),
+            clock: self.clock.clone(),
+            _job: PhantomData,
         }
-        Defer(delay) => Defer(delay),
     }
 }
 
@@ -78,26 +56,26 @@ pub(super) struct InitialLeaseDeadline(pub(super) i64);
 struct LeaseExpiredBeforeExecution;
 
 /// See [`AckLayer`].
-pub struct AckService<S, J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> {
+pub struct AckService<S, J: Job, Backend: EventBackend> {
     inner: S,
     jobs: Arc<Store<JobState, Backend>>,
     backend: Backend,
     config: JobWorkerConfig,
     clock: Clock,
-    _job: PhantomData<fn() -> (J, Mode)>,
+    _job: PhantomData<fn() -> J>,
 }
 
-impl<S, J, Backend, Mode: 'static> Service<Task<J>> for AckService<S, J, Backend, Mode>
+impl<S, J, Backend> Service<Task<J>> for AckService<S, J, Backend>
 where
-    J: WorkerJob<Mode>,
+    J: Job,
     Backend: EventBackend,
-    S: Service<Task<J>, Response = JobOutcome<J::Output>>,
+    S: Service<Task<J>, Response = JobOutcome<()>>,
     S::Error: Into<BoxDynError> + Send + Sync + 'static,
     S::Future: Send + 'static,
 {
-    type Response = JobOutcome<J::Output>;
+    type Response = JobOutcome<()>;
     type Error = BoxDynError;
-    type Future = BoxFuture<'static, Result<JobOutcome<J::Output>, BoxDynError>>;
+    type Future = BoxFuture<'static, Result<JobOutcome<()>, BoxDynError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx).map_err(Into::into)
@@ -158,7 +136,7 @@ where
             // Normalize to a single boxed-error result up front (the inner stack's
             // error type is apalis's BoxDynError, not a concrete Error), so the
             // ack and the returned future share one type.
-            let result: Result<JobOutcome<J::Output>, BoxDynError> =
+            let result: Result<JobOutcome<()>, BoxDynError> =
                 match timeout(config.execution_timeout, run).await {
                     Ok(Ok(outcome)) => Ok(outcome),
                     Ok(Err(error)) => Err(error.into()),
@@ -167,7 +145,7 @@ where
                     }
                 };
 
-            let plan = ack_plan::<J, Mode>(&result);
+            let plan = ack_plan::<J>(&result);
 
             let settlement = if lost.load(Ordering::Relaxed) {
                 warn!(
@@ -206,15 +184,13 @@ enum AckPlan {
 /// classification from the type-erased tower error. An error that is not a
 /// `JobFailure` (the execution timeout, middleware failures) is treated as
 /// transient: only an explicit `Terminal` return skips the retry budget.
-fn ack_plan<J: WorkerJob<Mode>, Mode>(
-    result: &Result<JobOutcome<J::Output>, BoxDynError>,
-) -> AckPlan {
+fn ack_plan<J: Job>(result: &Result<JobOutcome<()>, BoxDynError>) -> AckPlan {
     use AckPlan::{Deferred, Failed, Rejected, Succeeded};
     use JobFailure::{Terminal, Transient};
     use JobOutcome::{Defer, Done};
 
     match result {
-        Ok(Done(_)) => Succeeded,
+        Ok(Done(())) => Succeeded,
         Ok(Defer(delay)) => Deferred(*delay),
         Err(error) => match error.downcast_ref::<JobFailure<J::Error>>() {
             Some(Terminal(_)) => Rejected(error_chain(&**error)),
@@ -581,7 +557,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::job::{ClaimId, Label, StandaloneJob};
+    use crate::job::{ClaimId, JobStatus};
 
     #[test]
     #[tracing_test::traced_test]
@@ -719,24 +695,28 @@ mod tests {
         ));
     }
 
-    #[derive(Debug, thiserror::Error)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, thiserror::Error)]
     #[error("external system said no")]
     struct TestPerformError;
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct FallibleJob;
 
-    impl StandaloneJob for FallibleJob {
+    impl Job for FallibleJob {
         type Input = ();
         type Output = ();
         type Error = TestPerformError;
 
-        const WORKER_NAME: &'static str = "fallible-worker";
+        type Key = u64;
         const KIND: &'static str = "fallible-job";
-        const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
 
-        fn label(&self) -> Label {
-            Label::new("fallible")
+        fn check(
+            &self,
+            _: &JobContext,
+            _input: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<()>, JobFailure<TestPerformError>>> + Send
+        {
+            std::future::ready(Ok(JobStatus::NotStarted))
         }
 
         fn perform(
@@ -755,7 +735,7 @@ mod tests {
             Err(Box::new(JobFailure::Terminal(TestPerformError)));
 
         assert!(matches!(
-            ack_plan::<FallibleJob, ()>(&terminal),
+            ack_plan::<FallibleJob>(&terminal),
             AckPlan::Rejected(_)
         ));
 
@@ -763,7 +743,7 @@ mod tests {
             Err(Box::new(JobFailure::Transient(TestPerformError)));
 
         assert!(matches!(
-            ack_plan::<FallibleJob, ()>(&transient),
+            ack_plan::<FallibleJob>(&transient),
             AckPlan::Failed(_)
         ));
 
@@ -772,7 +752,7 @@ mod tests {
         // immediate dead-letter.
         let unclassified: Result<JobOutcome<()>, BoxDynError> = Err("execution timed out".into());
         assert!(matches!(
-            ack_plan::<FallibleJob, ()>(&unclassified),
+            ack_plan::<FallibleJob>(&unclassified),
             AckPlan::Failed(_)
         ));
     }

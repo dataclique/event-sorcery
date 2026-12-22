@@ -20,8 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     Column, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob,
-    Effect, EventSourced, Job, JobContext, JobFailure, JobOutcome, JobStatus, Label, Never,
-    StandaloneJob, Table, fx,
+    Effect, EventSourced, Job, JobContext, JobFailure, JobOutcome, JobStatus, Never, Table, fx,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -159,8 +158,7 @@ pub struct NotifyClosed {
     pub closed_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Dependency bundle the worker injects (alongside the origin store, via
-/// `JobInput`). A real app would hold an email client; here it prints.
+/// Worker dependency. A real app would hold an email client; here it prints.
 #[derive(Clone, Default)]
 pub struct Notifier;
 
@@ -168,18 +166,9 @@ impl Job for NotifyClosed {
     type Input = Notifier;
     type Output = ();
     type Error = Never;
-    type Origin = SupportTicket;
+    type Key = TicketId;
 
-    const WORKER_NAME: &'static str = "notify-closed";
     const KIND: &'static str = "notify-closed";
-
-    fn label(&self) -> Label {
-        Label::new(format!("notify-closed:{}", self.subject))
-    }
-
-    fn origin_id(&self) -> TicketId {
-        self.ticket
-    }
 
     fn perform(
         &self,
@@ -206,23 +195,25 @@ impl Job for NotifyClosed {
     }
 }
 
-/// A standalone job (ADR-0007): origin-less background work enqueued directly
-/// on the `JobRuntime` by reactors, pollers, or startup code -- never from a
-/// command handler.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A repeatable sweep dispatched independently at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepStaleTickets;
 
-impl StandaloneJob for SweepStaleTickets {
+impl Job for SweepStaleTickets {
     type Input = ();
     type Output = ();
     type Error = Never;
 
-    const WORKER_NAME: &'static str = "sweep-stale-tickets";
     const KIND: &'static str = "sweep-stale-tickets";
-    const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
 
-    fn label(&self) -> Label {
-        Label::new("sweep-stale-tickets")
+    type Key = u64;
+
+    fn check(
+        &self,
+        _ctx: &JobContext,
+        _input: &(),
+    ) -> impl Future<Output = Result<JobStatus<()>, JobFailure<Never>>> + Send {
+        ready(Ok(JobStatus::NotStarted))
     }
 
     fn perform(

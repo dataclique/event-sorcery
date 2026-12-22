@@ -1,6 +1,6 @@
 //! Worker configuration and Apalis integration.
 pub(super) mod acknowledgement;
-mod execution;
+pub(crate) mod execution;
 pub(super) mod polling;
 mod registration;
 
@@ -20,23 +20,23 @@ use tower::limit::ConcurrencyLimitLayer;
 use tower_layer::Stack;
 
 use super::WorkerId;
+use crate::Job;
 use crate::{DeliveryPolicy, EventBackend, JobRuntime};
 use acknowledgement::{AckLayer, SETTLEMENT_TIMEOUT};
-pub use execution::{WorkerJob, run_job};
+pub use execution::run_job;
 use polling::{JobPoller, poll_jobs};
 pub use registration::register;
 
 /// The event-sourced job backend for a single job type `J` over an
 /// [`EventBackend`].
-pub struct EventStoreBackend<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static = ()> {
-    registration: PhantomData<fn() -> Mode>,
+pub struct EventStoreBackend<J: Job, Backend: EventBackend> {
     runtime: JobRuntime<Backend>,
     config: JobWorkerConfig,
     clock: Clock,
     tasks: BoxStream<'static, Task<J>>,
 }
 
-impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> EventStoreBackend<J, Backend, Mode> {
+impl<J: Job, Backend: EventBackend> EventStoreBackend<J, Backend> {
     /// Builds a worker for job type `J` over `runtime`.
     #[must_use]
     pub fn new(
@@ -45,7 +45,24 @@ impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> EventStoreBackend
         config: JobWorkerConfig,
         clock: Clock,
     ) -> Self {
+        Self::configured(
+            runtime,
+            worker_name,
+            config,
+            clock,
+            crate::job::Route::for_standalone,
+        )
+    }
+
+    fn configured(
+        runtime: JobRuntime<Backend>,
+        worker_name: &str,
+        config: JobWorkerConfig,
+        clock: Clock,
+        accepts: fn(Option<&crate::job::Route>) -> bool,
+    ) -> Self {
         let poller = JobPoller {
+            accepts,
             runtime: runtime.clone(),
             worker_id: WorkerId::new(worker_name),
             config: config.clone(),
@@ -56,15 +73,12 @@ impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> EventStoreBackend
             runtime,
             config,
             clock,
-            tasks: poll_jobs::<J, Backend, Mode>(poller),
-            registration: PhantomData,
+            tasks: poll_jobs::<J, Backend>(poller),
         }
     }
 }
 
-impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> ApalisBackend
-    for EventStoreBackend<J, Backend, Mode>
-{
+impl<J: Job, Backend: EventBackend> ApalisBackend for EventStoreBackend<J, Backend> {
     type Task = Task<J>;
     type Error = JobScheduleError;
 
@@ -97,15 +111,13 @@ impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> ApalisBackend
     }
 }
 
-impl<J: WorkerJob<Mode>, Backend: EventBackend, Mode: 'static> BackendConfig
-    for EventStoreBackend<J, Backend, Mode>
-{
+impl<J: Job, Backend: EventBackend> BackendConfig for EventStoreBackend<J, Backend> {
     type Args = J;
     type Id = String;
     // Tasks are already decoded; the event store and AckLayer own durability.
     type Kind = Ephemeral;
     type Config = JobWorkerConfig;
-    type Layer = Stack<AckLayer<J, Backend, Mode>, ConcurrencyLimitLayer>;
+    type Layer = Stack<AckLayer<J, Backend>, ConcurrencyLimitLayer>;
 
     fn config(&self) -> &Self::Config {
         &self.config

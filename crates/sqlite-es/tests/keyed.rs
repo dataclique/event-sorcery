@@ -2,96 +2,77 @@
 
 #[cfg(test)]
 mod tests {
+    use Client::{Recover, Submit};
     use apalis_core::worker::event::Event;
     use serde::{Deserialize, Serialize};
-    use std::future::ready;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
     use tokio::{sync::Notify, time::timeout};
 
     use event_sorcery::{
         Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus,
-        EventBackend, JobClaimResult, JobContext, JobFailure, JobHandler, JobId, JobOutcome,
-        JobRuntime, JobStatus, JobWorkerConfig, KeyedJob, LoadError, Registered, SchemaTarget,
-        WorkerSettlementError, build_supervised_worker, plan_test_claim,
+        EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
+        JobStatus, JobWorkerConfig, LoadError, SchemaTarget, WorkerSettlementError,
+        build_supervised_worker, plan_test_claim,
     };
     use sqlite_es::{SqliteBackend, testing::create_test_pool};
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct Receipt(JobId);
 
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+    fn receipt() -> Receipt {
+        Receipt("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap())
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
     #[error("invalid receipt")]
     struct InvalidReceipt;
 
-    impl KeyedJob for Receipt {
+    enum Client {
+        Submit,
+        Recover(Result<u64, InvalidReceipt>),
+    }
+
+    impl Job for Receipt {
         const KIND: &'static str = "receipt";
         type Key = u64;
-        type Request = u32;
+        type Input = Client;
         type Output = u64;
         type Error = InvalidReceipt;
 
-        fn generate(_: &u64, _: &u32, _: JobId) -> Self {
-            Self(JobId::new())
-        }
-    }
-
-    fn forbidden<T>(message: &str) -> std::future::Ready<T> {
-        panic!("{message}")
-    }
-
-    struct Submit;
-
-    impl JobHandler<Receipt> for Submit {
-        fn submit(
+        fn perform(
             &self,
-            _: &Receipt,
             _: &JobContext,
+            client: &Client,
         ) -> impl Future<Output = Result<JobOutcome<u64>, JobFailure<InvalidReceipt>>> + Send
         {
-            ready(Ok(JobOutcome::Defer(Duration::from_secs(60))))
+            assert!(
+                matches!(client, Submit),
+                "the replacement must not resubmit"
+            );
+            std::future::ready(Ok(JobOutcome::Defer(Duration::from_secs(60))))
         }
 
-        fn reconcile(
+        fn check(
             &self,
-            _: &Receipt,
             _: &JobContext,
+            client: &Client,
         ) -> impl Future<Output = Result<JobStatus<u64>, JobFailure<InvalidReceipt>>> + Send
         {
-            forbidden("the first worker must only submit")
+            let Recover(result) = client else {
+                panic!("the first worker must only submit")
+            };
+
+            std::future::ready(
+                result
+                    .clone()
+                    .map(JobStatus::Completed)
+                    .map_err(JobFailure::Terminal),
+            )
         }
     }
 
-    struct Recover(Result<u64, InvalidReceipt>);
-
-    impl JobHandler<Receipt> for Recover {
-        fn submit(
-            &self,
-            _: &Receipt,
-            _: &JobContext,
-        ) -> impl Future<Output = Result<JobOutcome<u64>, JobFailure<InvalidReceipt>>> + Send
-        {
-            forbidden("the replacement must not resubmit")
-        }
-
-        fn reconcile(
-            &self,
-            _: &Receipt,
-            _: &JobContext,
-        ) -> impl Future<Output = Result<JobStatus<u64>, JobFailure<InvalidReceipt>>> + Send
-        {
-            ready(match self.0 {
-                Ok(value) => Ok(JobStatus::Completed(value)),
-                Err(InvalidReceipt) => Err(JobFailure::Terminal(InvalidReceipt)),
-            })
-        }
-    }
-
-    async fn run_claim<Handler: JobHandler<Receipt>>(
-        runtime: JobRuntime<SqliteBackend>,
-        handler: Handler,
-        now: SystemTime,
-    ) {
+    async fn run_claim(runtime: JobRuntime<SqliteBackend>, handler: Client, now: SystemTime) {
         let finished = Arc::new(Notify::new());
         let acknowledged = Arc::clone(&finished);
         let config = JobWorkerConfig {
@@ -101,7 +82,7 @@ mod tests {
 
         let monitor =
             build_supervised_worker!(runtime, config, Clock::from_fn(move || now.into()), {
-                Registered<Receipt, Handler> => handler
+                Receipt => handler
             })
             .on_event(move |_, event| {
                 if matches!(event, Event::Success(_)) {
@@ -139,7 +120,7 @@ mod tests {
             )
             .await
             .unwrap();
-        runtime.dispatch::<Receipt>(9, 7).await.unwrap();
+        runtime.dispatch::<Receipt>(9, receipt()).await.unwrap();
         run_claim(runtime.clone(), Submit, SystemTime::now()).await;
         let event_sorcery::JobClaimResult::Claimed(job) = runtime
             .claim_job(ordinary, "ordinary", 2_000_000_000_000, 1000, 50)
@@ -175,7 +156,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap()
+            let DispatchResult::Created(job) =
+                runtime.dispatch::<Receipt>(9, receipt()).await.unwrap()
             else {
                 panic!("expected a new dispatch");
             };
@@ -214,7 +196,8 @@ mod tests {
             .await
             .unwrap();
 
-        let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+        let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap()
+        else {
             panic!("expected a new dispatch");
         };
 
@@ -245,7 +228,7 @@ mod tests {
             let pool = create_test_pool().await.unwrap();
             let backend = SqliteBackend { pool: pool.clone() };
             let runtime = JobRuntime::build(backend.clone()).await.unwrap();
-            let Created(original) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+            let Created(original) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
                 panic!("expected a new job");
             };
 
@@ -268,7 +251,8 @@ mod tests {
 
             assert_eq!(removed.rows_affected(), 1);
 
-            let Existing(replay) = restarted.dispatch::<Receipt>(9, 7).await.unwrap() else {
+            let Existing(replay) = restarted.dispatch::<Receipt>(9, receipt()).await.unwrap()
+            else {
                 panic!("cleanup must not release the key");
             };
 
@@ -282,25 +266,7 @@ mod tests {
         <&str>::deserialize(decoder).map(str::to_owned)
     }
 
-    #[derive(PartialEq, Serialize, Deserialize)]
-    struct RequestProbe;
-
-    #[derive(PartialEq, Eq, Serialize, Deserialize)]
-    struct BorrowedRequest(#[serde(deserialize_with = "borrowed_text")] String);
-
-    impl KeyedJob for RequestProbe {
-        const KIND: &'static str = "request-probe";
-        type Key = u64;
-        type Request = BorrowedRequest;
-        type Output = ();
-        type Error = InvalidReceipt;
-
-        fn generate(_: &u64, _: &Self::Request, _: JobId) -> Self {
-            Self
-        }
-    }
-
-    #[derive(PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     enum Candidate {
         Borrowed(#[serde(deserialize_with = "borrowed_text")] String),
         Valid,
@@ -312,45 +278,29 @@ mod tests {
         WriteOnly,
     }
 
-    impl KeyedJob for Candidate {
+    impl Job for Candidate {
         const KIND: &'static str = "candidate";
         type Key = u64;
-        type Request = Option<Option<u32>>;
+        type Input = serde_json::Value;
         type Output = serde_json::Value;
         type Error = InvalidReceipt;
 
-        fn generate(_: &u64, request: &Self::Request, _: JobId) -> Self {
-            use Candidate::{Borrowed, Lossy, Valid, WriteOnly};
-
-            match request {
-                Some(Some(3)) => Borrowed("receipt".to_owned()),
-                Some(Some(2)) => Lossy { amount: 2 },
-                Some(Some(_)) => WriteOnly,
-                _ => Valid,
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    struct JsonOutput(serde_json::Value);
-
-    impl JobHandler<Candidate> for JsonOutput {
-        fn submit(
+        fn perform(
             &self,
-            _: &Candidate,
             _: &JobContext,
-        ) -> impl Future<Output = Result<JobOutcome<serde_json::Value>, JobFailure<InvalidReceipt>>> + Send
+            value: &Self::Input,
+        ) -> impl Future<Output = Result<JobOutcome<Self::Output>, JobFailure<InvalidReceipt>>> + Send
         {
-            ready(Ok(JobOutcome::Done(self.0.clone())))
+            std::future::ready(Ok(JobOutcome::Done(value.clone())))
         }
 
-        fn reconcile(
+        fn check(
             &self,
-            _: &Candidate,
             _: &JobContext,
-        ) -> impl Future<Output = Result<JobStatus<serde_json::Value>, JobFailure<InvalidReceipt>>> + Send
+            _: &Self::Input,
+        ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<InvalidReceipt>>> + Send
         {
-            forbidden("only the initial claim should run")
+            std::future::poll_fn(|_| panic!("only the initial claim should run"))
         }
     }
 
@@ -385,7 +335,7 @@ mod tests {
         .await
         .unwrap();
 
-        let DispatchResult::Created(job) = runtime.dispatch::<Candidate>(9, None).await.unwrap()
+        let DispatchResult::Created(job) = runtime.dispatch(9, Candidate::Valid).await.unwrap()
         else {
             panic!("expected a new dispatch");
         };
@@ -395,7 +345,7 @@ mod tests {
             runtime.clone(),
             JobWorkerConfig::default(),
             Clock::system(),
-            { Registered<Candidate, JsonOutput> => JsonOutput(value) }
+            { Candidate => value }
         )
         .on_event(move |_, event| {
             if matches!(event, Success(_) | Error(_)) {
@@ -422,40 +372,29 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_codecs_cannot_reserve_a_key_or_enqueue() {
-        use DispatchError::{InvalidPayload, InvalidRequest, LossyPayload, LossyRequest};
+        use DispatchError::{InvalidPayload, LossyPayload};
 
         let pool = create_test_pool().await.unwrap();
         let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
             .await
             .unwrap();
 
-        let request = BorrowedRequest("receipt".to_owned());
         assert!(matches!(
-            runtime.dispatch::<RequestProbe>(9, request).await,
-            Err(InvalidRequest(error)) if error.is_data()
-        ));
-        assert!(runtime.load::<RequestProbe>(&9).await.unwrap().is_none());
-
-        assert!(matches!(
-            runtime.dispatch::<Candidate>(9, Some(None)).await,
-            Err(LossyRequest)
-        ));
-        assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
-
-        assert!(matches!(
-            runtime.dispatch::<Candidate>(9, Some(Some(1))).await,
+            runtime.dispatch::<Candidate>(9, Candidate::WriteOnly).await,
             Err(InvalidPayload(_))
         ));
         assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
 
         assert!(matches!(
-            runtime.dispatch::<Candidate>(9, Some(Some(2))).await,
+            runtime.dispatch(9, Candidate::Lossy { amount: 2 }).await,
             Err(LossyPayload)
         ));
         assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
 
         assert!(matches!(
-            runtime.dispatch::<Candidate>(9, Some(Some(3))).await,
+            runtime
+                .dispatch(9, Candidate::Borrowed("receipt".to_owned()))
+                .await,
             Err(InvalidPayload(_))
         ));
         assert!(runtime.load::<Candidate>(&9).await.unwrap().is_none());
@@ -520,7 +459,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            runtime.dispatch::<Receipt>(9, 7).await,
+            runtime.dispatch::<Receipt>(9, receipt()).await,
             Err(DispatchError::Commit(_))
         ));
         assert!(runtime.load::<Receipt>(&9).await.unwrap().is_none());
@@ -544,7 +483,8 @@ mod tests {
 
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
 
-        let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+        let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap()
+        else {
             panic!("expected a new dispatch");
         };
 
@@ -596,11 +536,11 @@ mod tests {
         };
 
         let runtime = JobRuntime::build(backend).await.unwrap();
-        let Created(first) = runtime.dispatch::<Receipt>(9, 7).await.unwrap() else {
+        let Created(first) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
             panic!("expected a new receipt");
         };
 
-        let Created(second) = runtime.dispatch::<Candidate>(9, None).await.unwrap() else {
+        let Created(second) = runtime.dispatch(9, Candidate::Valid).await.unwrap() else {
             panic!("distinct kinds must reserve independently");
         };
 
@@ -616,6 +556,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caller_chosen_identifier_is_part_of_the_immutable_job() {
+        use DispatchResult::{Created, Existing};
+
+        let runtime = JobRuntime::build(SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        })
+        .await
+        .unwrap();
+
+        let original = Receipt(JobId::new());
+
+        let Created(first) = runtime
+            .dispatch::<Receipt>(9, original.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected new job")
+        };
+
+        assert_eq!(first.job, original);
+
+        let Existing(retry) = runtime
+            .dispatch::<Receipt>(9, original.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected same job")
+        };
+
+        assert_eq!(retry.id, first.id);
+        assert_eq!(retry.job, original);
+
+        assert!(matches!(
+            runtime.dispatch::<Receipt>(9, Receipt(JobId::new())).await,
+            Err(DispatchError::Conflict)
+        ));
+        assert_eq!(
+            runtime.load::<Receipt>(&9).await.unwrap().unwrap().job,
+            original
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_retries_recover_the_committed_identifiers() {
         use DispatchResult::{Created, Existing};
 
@@ -627,8 +610,8 @@ mod tests {
         let peer = JobRuntime::build(backend.clone()).await.unwrap();
 
         let (left, right) = tokio::join!(
-            runtime.dispatch::<Receipt>(9, 7),
-            peer.dispatch::<Receipt>(9, 7)
+            runtime.dispatch::<Receipt>(9, receipt()),
+            peer.dispatch::<Receipt>(9, receipt())
         );
 
         let ((Created(original), Existing(retry)) | (Existing(retry), Created(original))) =
@@ -648,7 +631,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(counts, (1, 1, 1));
+        assert_eq!(counts, (0, 1, 1));
         let restarted = JobRuntime::build(backend).await.unwrap();
         let loaded = restarted.load::<Receipt>(&9).await.unwrap().unwrap();
         assert_eq!(loaded.id, original.id);
@@ -656,7 +639,9 @@ mod tests {
         assert_eq!(loaded.status, DispatchStatus::Pending);
 
         assert!(matches!(
-            restarted.dispatch::<Receipt>(9, 8).await,
+            restarted
+                .dispatch::<Receipt>(9, Receipt(JobId::new()))
+                .await,
             Err(DispatchError::Conflict)
         ));
     }

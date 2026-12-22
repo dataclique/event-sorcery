@@ -139,18 +139,15 @@ pub use deterministic_projection::Projection;
 pub use dispatch::fx_marker;
 pub use dispatch::{
     Contains, DeliveryPolicy, DispatchEvent, DispatchFailure, DispatchOutcome, DispatchRefused,
-    DispatchReplay, DispatchedJob, Effect, Fx, Here, Job, JobDispatch, JobInput, JobList,
-    JobStatus, OriginDeliveryError, OriginPort, Settled, SettledFailure, There, fx, uneventful,
+    DispatchReplay, DispatchedJob, Effect, Fx, Here, JobDispatch, JobList, OriginDeliveryError,
+    Settled, SettledFailure, There, fx, uneventful,
 };
 pub use engine::{
     CheckedCommit, CommitRequest, EngineError, JobSeed, OpaqueCommitRequest, OpaqueProposedEvent,
     OpaqueStoredEvent, PreparedCommit, PreparedJob, PreparedSnapshot, SnapshotUpdate,
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
-pub use job::recovery::{
-    Dispatch, DispatchError, DispatchResult, DispatchStatus, JobHandler, KeyedJob, LoadError,
-    Registered,
-};
+pub use job::recovery::{Dispatch, DispatchError, DispatchResult, DispatchStatus, LoadError};
 pub use job::runtime::{
     ClaimedJob, JobClaimHandle, JobClaimResult, JobEnqueueError, JobLeaseResult, JobRuntime,
     JobRuntimeError, JobSettlementResult, WorkerSettlementError,
@@ -160,8 +157,9 @@ pub use job::worker::{
     Backoff, Clock, EventStoreBackend, JobScheduleError, JobWorkerConfig, run_job,
 };
 pub use job::{
-    DeadReason, JobContext, JobFailure, JobId, JobOutcome, JobSettlement, JobSettlementFoldError,
-    JobStoreError, Label, PreparedJobRenewal, PreparedPendingJobs, StandaloneJob, plan_job_renewal,
+    DeadReason, Job, JobContext, JobFailure, JobId, JobOutcome, JobSettlement,
+    JobSettlementFoldError, JobStatus, JobStoreError, PreparedJobRenewal, PreparedPendingJobs,
+    plan_job_renewal,
 };
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};

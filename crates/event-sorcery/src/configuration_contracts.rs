@@ -10,7 +10,7 @@
 //!     const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
 //! }
 //! job_configuration! {
-//!     const TERMINAL_FAILURE_MSG: &'static str = "Job failed after retries";
+//!     type Key = u64;
 //! }
 //! ```
 //!
@@ -34,7 +34,7 @@
 //! }
 //! ```
 //!
-//! The standalone job's terminal-failure message cannot be omitted.
+//! The caller key type cannot be omitted.
 //!
 //! ```compile_fail,E0046
 //! # fn main() {}
