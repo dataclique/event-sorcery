@@ -185,6 +185,36 @@ async fn an_unrepresentable_lease_cannot_claim_with_a_fallback_duration() {
 }
 
 #[tokio::test]
+async fn a_timed_out_settlement_cannot_authorize_an_automatic_retry() {
+    let pool = create_test_pool().await.unwrap();
+    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+        .await
+        .unwrap();
+
+    let id = enqueue(&runtime, 1_000).await;
+    let JobClaimResult::Claimed(claim) = runtime
+        .claim_job(id.clone(), WorkerName::new("sender"), 1_000, 30_000, 2)
+        .await
+        .unwrap()
+    else {
+        panic!("expected the sender to own the job");
+    };
+
+    // Hold the pool's only connection so the store cannot confirm the write.
+    let connection = pool.acquire().await.unwrap();
+    tokio::time::pause();
+    let error = runtime.acknowledge_job(claim.handle).await.unwrap_err();
+    tokio::time::resume();
+    drop(connection);
+
+    assert!(
+        matches!(error, JobRuntimeError::SettlementUnknown { ref job_id, .. } if job_id == &id),
+        "an in-flight timeout must preserve job identity and uncertainty: {error:?}"
+    );
+    assert_eq!(event_types(&pool, &id).await, ["JobEnqueued", "JobClaimed"]);
+}
+
+#[tokio::test]
 async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
     let pool = create_test_pool().await.unwrap();
     let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })

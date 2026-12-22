@@ -173,7 +173,7 @@ pub enum JobRuntimeError<BackendError> {
     SettlementUnknown {
         /// Job whose outcome could not be confirmed.
         job_id: JobId,
-        /// Backend failure while awaiting commit acknowledgement.
+        /// Timeout or backend failure while awaiting commit acknowledgement.
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -468,7 +468,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
         job_id: &JobId,
         command: JobCommand,
     ) -> Result<JobSettlementResult, JobRuntimeError<Backend::Error>> {
-        use SettlementVerdict::{Applied, Fenced, Rejected, Transient, Unconfirmed};
+        use SettlementVerdict::{Applied, Fenced, Rejected, TimedOut, Transient, Unconfirmed};
 
         let settled = settled_outcome(&command, None);
 
@@ -485,6 +485,10 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
                 Ok(JobSettlementResult::Fenced)
             }
             Transient(error) => Err(JobRuntimeError::Aggregate(error)),
+            TimedOut(elapsed) => Err(JobRuntimeError::SettlementUnknown {
+                job_id: job_id.clone(),
+                source: Box::new(elapsed),
+            }),
             Unconfirmed(source) if Backend::settlement_outcome_unknown(source.as_ref()) => {
                 Err(JobRuntimeError::SettlementUnknown {
                     job_id: job_id.clone(),

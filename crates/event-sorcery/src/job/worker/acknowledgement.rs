@@ -345,7 +345,7 @@ where
     Attempt: Future<Output = Result<SettlementVerdict, SettlementDeadlineElapsed>> + Send,
 {
     loop {
-        use SettlementVerdict::{Applied, Fenced, Rejected, Transient, Unconfirmed};
+        use SettlementVerdict::{Applied, Fenced, Rejected, TimedOut, Transient, Unconfirmed};
 
         match send().await? {
             Applied => return Ok(()),
@@ -364,6 +364,7 @@ where
 
                 warn!(?error, %job_id, "ack transient error; retrying settlement");
             }
+            TimedOut(elapsed) => return Err(Box::new(elapsed)),
             Unconfirmed(error) => return Err(error),
             Rejected(error) => {
                 use WorkerSettlementError::InvalidVerdict;
@@ -400,6 +401,8 @@ pub(in crate::job) enum SettlementVerdict {
     Fenced,
     /// The transaction failed for a reason that resending can still resolve.
     Transient(Box<dyn std::error::Error + Send + Sync>),
+    /// The send was cancelled without knowing whether the transaction committed.
+    TimedOut(Elapsed),
     /// Persistence returned an unexpected error; the result cannot be confirmed.
     Unconfirmed(BoxDynError),
     /// The aggregate refused the command; resending cannot help.
@@ -438,23 +441,27 @@ where
             AggregateConflict, DatabaseConnectionError, UnexpectedError, UserError,
         };
 
+        use SettlementVerdict::{Applied, Fenced, Rejected, TimedOut, Transient, Unconfirmed};
+
         if Instant::now() >= deadline {
             return Err(SettlementDeadlineElapsed);
         }
 
-        match timeout_at(deadline, send()).await? {
-            Ok(()) => return Ok(SettlementVerdict::Applied),
-            Err(UserError(LifecycleError::Apply(JobError::Fenced))) => {
-                return Ok(SettlementVerdict::Fenced);
-            }
+        // Expiry between attempts is safe to retry. Cancelling a send is not.
+        let result = match timeout_at(deadline, send()).await {
+            Ok(result) => result,
+            Err(elapsed) => return Ok(TimedOut(elapsed)),
+        };
+
+        match result {
+            Ok(()) => return Ok(Applied),
+            Err(UserError(LifecycleError::Apply(JobError::Fenced))) => return Ok(Fenced),
             Err(AggregateConflict) => {
                 timeout_at(deadline, sleep(SETTLEMENT_RETRY_DELAY)).await?;
             }
-            Err(DatabaseConnectionError(error)) => {
-                return Ok(SettlementVerdict::Transient(error));
-            }
-            Err(UnexpectedError(error)) => return Ok(SettlementVerdict::Unconfirmed(error)),
-            Err(error) => return Ok(SettlementVerdict::Rejected(error)),
+            Err(DatabaseConnectionError(error)) => return Ok(Transient(error)),
+            Err(UnexpectedError(error)) => return Ok(Unconfirmed(error)),
+            Err(error) => return Ok(Rejected(error)),
         }
     }
 }
