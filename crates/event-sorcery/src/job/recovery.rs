@@ -370,6 +370,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn caller_identity_has_one_canonical_stream_spelling() {
+        let id = JobId::for_job::<Export>(&23).unwrap();
+        let canonical = r#"["export","23"]"#;
+
+        assert_eq!(id.to_string(), canonical);
+        assert_eq!(JobId::from_stream_key(canonical).unwrap(), id);
+        assert_eq!(
+            serde_json::from_value::<JobId>(json!(canonical)).unwrap(),
+            id
+        );
+
+        for invalid in [
+            "23",
+            r#"["export",23]"#,
+            r#"["export", "23"]"#,
+            r#"["export","23","extra"]"#,
+        ] {
+            assert!(matches!(
+                JobId::from_stream_key(invalid),
+                Err(crate::JobSettlementFoldError::InvalidJobId)
+            ));
+            assert!(
+                serde_json::from_value::<JobId>(json!(invalid))
+                    .unwrap_err()
+                    .is_data()
+            );
+        }
+    }
+
     fn history(id: &JobId, verdict: Verdict) -> Vec<SerializedEvent> {
         let events = [
             JobEvent::Enqueued {

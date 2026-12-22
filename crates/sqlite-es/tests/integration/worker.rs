@@ -650,18 +650,51 @@ async fn closing_the_native_backend_prevents_further_claims() {
 }
 
 #[tokio::test]
-async fn build_supervised_worker_wires_a_monitor() {
+async fn worker_macro_routes_each_job_to_its_own_dependency() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool }).await.unwrap();
-    // Build (but do not run) a supervised monitor: this type-checks the whole
-    // worker wiring -- EventStoreBackend + its claim/ack middleware +
-    // WorkerBuilder + run_job + Monitor::register's bounds all line up.
-    let _monitor = build_supervised_worker!(
-        runtime,
-        JobWorkerConfig::default(),
-        Clock::system(),
-        { TestJob => () }
-    );
+    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+        .await
+        .unwrap();
+
+    let ordinary = runtime.enqueue(TestJob { n: 1 }).await.unwrap();
+    let probe = runtime
+        .enqueue(WorkerProbe {
+            value: Cell::new(7),
+        })
+        .await
+        .unwrap();
+
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (finished, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    let monitor = worker! { TestJob, WorkerProbe => sender }(runtime).on_event(move |_, event| {
+        if matches!(event, Event::Success(_)) {
+            finished.send(()).unwrap();
+        }
+    });
+
+    let signal = async move {
+        for _ in 0..2 {
+            completions
+                .recv()
+                .await
+                .expect("worker stopped before settlement");
+        }
+
+        Ok::<(), std::io::Error>(())
+    };
+
+    timeout(Duration::from_secs(5), monitor.run_with_signal(signal))
+        .await
+        .expect("both registrations must settle")
+        .unwrap();
+
+    assert_eq!(receiver.try_recv().unwrap(), (probe.clone(), 7));
+    for id in [ordinary, probe] {
+        assert_eq!(
+            event_types(&pool, &id).await,
+            ["JobEnqueued", "JobClaimed", "JobSucceeded"]
+        );
+    }
 }
 
 #[tokio::test]

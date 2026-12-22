@@ -639,6 +639,9 @@ impl EventSourced for JobState {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use serde_json::json;
+
     use super::*;
 
     fn claimed(route: Route, worker: WorkerId, claim_id: ClaimId, claims: u32) -> JobState {
@@ -652,6 +655,55 @@ mod tests {
             run_at: DateTime::UNIX_EPOCH,
             attempt: 1,
             claims,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn routed_retries_advance_exactly_one_failure_and_never_reopen_delivery(
+            attempt in prop_oneof![Just(u32::MAX), Just(0), any::<u32>()],
+            claims in any::<u32>(),
+        ) {
+            use JobState::{Claimed, Pending};
+            use Route::{Delivery, Entity, Independent};
+
+            let run_at = DateTime::from_timestamp(90, 0).unwrap();
+            for route in [Entity, Independent, Delivery(Verdict::Success(json!(42)))] {
+                let state = Claimed {
+                    route: Some(route.clone()),
+                    kind: JobKind::new("confirm"),
+                    payload: json!({"order": 7}),
+                    worker: WorkerId::new("owner"),
+                    claim_id: ClaimId::new(),
+                    lease_until: DateTime::from_timestamp(60, 0).unwrap(),
+                    run_at: DateTime::UNIX_EPOCH,
+                    attempt,
+                    claims,
+                };
+
+                // Include corrupt counters that wrapped at the storage boundary.
+                for next in [attempt, attempt.wrapping_add(1), attempt.wrapping_add(2)] {
+                    let event = JobEvent::RetryScheduled {
+                        run_at,
+                        attempt: next,
+                        error: "timeout".to_owned(),
+                    };
+
+                    let advances_once = u64::from(next) == u64::from(attempt) + 1;
+                    let expected = (advances_once && !matches!(route, Delivery(_))).then(|| {
+                        Pending {
+                            route: Some(route.clone()),
+                            kind: JobKind::new("confirm"),
+                            payload: json!({"order": 7}),
+                            run_at,
+                            attempt: next,
+                            claims,
+                        }
+                    });
+
+                    prop_assert_eq!(JobState::evolve(&state, &event).unwrap(), expected);
+                }
+            }
         }
     }
 
