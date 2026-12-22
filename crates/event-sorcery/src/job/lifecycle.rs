@@ -640,21 +640,113 @@ impl EventSourced for JobState {
 mod tests {
     use super::*;
 
+    fn claimed(route: Route, worker: WorkerId, claim_id: ClaimId, claims: u32) -> JobState {
+        JobState::Claimed {
+            route: Some(route),
+            kind: JobKind::new("confirm"),
+            payload: serde_json::json!({"order": 7}),
+            worker,
+            claim_id,
+            lease_until: DateTime::from_timestamp(60, 0).unwrap(),
+            run_at: DateTime::UNIX_EPOCH,
+            attempt: 1,
+            claims,
+        }
+    }
+
+    #[test]
+    fn only_execution_reclaims_consume_the_claim_budget() {
+        use Route::{Delivery, Entity};
+
+        let replacement = ClaimId::new();
+        let worker = WorkerId::new("replacement");
+        let reclaim = JobEvent::Claimed {
+            worker: worker.clone(),
+            claim_id: replacement.clone(),
+            lease_until: DateTime::from_timestamp(60, 0).unwrap(),
+            exhaustion: None,
+        };
+
+        let executing = claimed(Entity, WorkerId::new("original"), ClaimId::new(), u32::MAX);
+        assert_eq!(
+            JobState::evolve(&executing, &reclaim),
+            Err(JobError::ClaimOverflow)
+        );
+
+        let route = Delivery(Verdict::Success(serde_json::json!(42)));
+        let delivering = claimed(
+            route.clone(),
+            WorkerId::new("original"),
+            ClaimId::new(),
+            u32::MAX,
+        );
+        assert_eq!(
+            JobState::evolve(&delivering, &reclaim).unwrap(),
+            Some(claimed(route, worker, replacement, u32::MAX))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_current_owner_can_seal_and_delivery_cannot_change_the_verdict() {
+        use JobCommand::{Record, Succeed};
+        use JobError::{Fenced, UnsupportedSettlement};
+        use JobEvent::{Succeeded, VerdictSealed};
+        use Route::{Delivery, Entity};
+        use Verdict::{Rejected, Success};
+
+        let owner = ClaimId::new();
+        let execution = claimed(Entity, WorkerId::new("original"), owner.clone(), 2);
+        let verdict = Success(serde_json::json!(42));
+        let record = |claim_id| Record {
+            claim_id,
+            verdict: verdict.clone(),
+        };
+
+        assert!(matches!(
+            execution.transition(record(ClaimId::new())).await,
+            Err(Fenced)
+        ));
+        assert_eq!(JobState::evolve(&execution, &Succeeded).unwrap(), None);
+        let crate::Effect::Events(events) =
+            execution.transition(record(owner.clone())).await.unwrap()
+        else {
+            panic!("recording a result must emit a seal");
+        };
+
+        assert_eq!(
+            events,
+            [VerdictSealed {
+                verdict: verdict.clone()
+            }]
+        );
+
+        let delivery = claimed(Delivery(verdict), WorkerId::new("worker"), owner.clone(), 0);
+        let replacement = Record {
+            claim_id: owner.clone(),
+            verdict: Rejected(serde_json::json!("declined")),
+        };
+
+        assert!(matches!(
+            delivery.transition(replacement).await,
+            Err(UnsupportedSettlement)
+        ));
+        assert_eq!(JobState::evolve(&delivery, &events[0]).unwrap(), None);
+        let crate::Effect::Events(accepted) = delivery
+            .transition(Succeed { claim_id: owner })
+            .await
+            .unwrap()
+        else {
+            panic!("accepted delivery must end the job");
+        };
+
+        assert_eq!(accepted, [Succeeded]);
+    }
+
     #[test]
     fn a_worker_cannot_seal_abandonment_or_disguise_a_rejection_as_exhaustion() {
         use DeadReason::{Abandoned, Rejected};
 
-        let state = JobState::Claimed {
-            route: Some(Route::Entity),
-            kind: JobKind::new("confirm"),
-            payload: serde_json::json!({}),
-            worker: WorkerId::new("worker"),
-            claim_id: ClaimId::new(),
-            lease_until: DateTime::from_timestamp(60, 0).unwrap(),
-            run_at: DateTime::UNIX_EPOCH,
-            attempt: 1,
-            claims: 2,
-        };
+        let state = claimed(Route::Entity, WorkerId::new("worker"), ClaimId::new(), 2);
         for reason in [Abandoned, Rejected] {
             let event = JobEvent::VerdictSealed {
                 verdict: Verdict::Exhausted {
