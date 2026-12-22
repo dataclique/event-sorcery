@@ -169,6 +169,7 @@ pub struct JobContext {
     pub(crate) delivery: DeliveryPolicy,
     /// Execution or delivery authorized by the current claim.
     pub(crate) route: Option<Route>,
+    pub(crate) stream: Option<crate::StreamIdentity>,
     /// Handler result passed to the fenced acknowledgement layer.
     pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<serde_json::Error>>>>,
 }
@@ -456,6 +457,27 @@ pub(crate) struct WonClaim {
     pub(crate) args: serde_json::Value,
     /// Persisted stage authorized for the worker.
     pub(crate) route: Option<Route>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct EntityEnvelope {
+    pub(super) stream: crate::StreamIdentity,
+    pub(super) job: serde_json::Value,
+}
+
+impl EnqueueRequest {
+    pub(crate) fn for_stream(self, stream: &crate::StreamIdentity) -> Result<Self, JobStoreError> {
+        if !matches!(self.route, Some(Route::Entity)) {
+            return Ok(self);
+        }
+
+        let payload = serde_json::to_value(EntityEnvelope {
+            stream: stream.clone(),
+            job: self.payload,
+        })?;
+
+        Ok(Self { payload, ..self })
+    }
 }
 
 /// A fully-resolved enqueue (id + run_at computed), drained from the per-command

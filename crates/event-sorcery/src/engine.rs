@@ -11,7 +11,7 @@ const ENGINE_PAYLOAD_PROVENANCE_KEY: &str = "$event-sorcery-engine-owned";
 const ENGINE_PAYLOAD_PROVENANCE: &str = "opaque-v1";
 
 /// Identifies one serialized aggregate event stream at the storage boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamIdentity {
     /// Aggregate type namespace stored with each event.
     pub aggregate_type: String,
@@ -480,7 +480,13 @@ impl<'events> CommitRequest<'events> {
             .unwrap_or_default();
         let stream = StreamIdentity::new(aggregate_type, aggregate_id);
         let mut pending_jobs = crate::job::prepare_pending()?;
-        let mut request = Self::new(stream, events).with_jobs(pending_jobs.take_requests());
+        let jobs = pending_jobs
+            .take_requests()
+            .into_iter()
+            .map(|request| request.for_stream(&stream))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut request = Self::new(stream, events).with_jobs(jobs);
         if let Some(first) = events.first() {
             let expected = first
                 .sequence

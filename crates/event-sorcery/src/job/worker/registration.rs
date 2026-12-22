@@ -95,3 +95,26 @@ macro_rules! build_supervised_worker {
         monitor
     }};
 }
+
+#[cfg(test)]
+mod tests {
+    use apalis_core::task::builder::TaskBuilder;
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_send_only_task_extracts_the_registered_dependency_without_copying_it() {
+        let input = Arc::new(String::from("exchange"));
+        let task = TaskBuilder::new(Cell::new(1)).data(input.clone()).build();
+        let extracted = JobInput::<String>::from_request(&task).await.unwrap();
+        assert!(Arc::ptr_eq(&input, &extracted.0));
+        let Err(error) = JobInput::<u64>::from_request(&task).await else {
+            panic!("a dependency of a different type was accepted");
+        };
+        assert_eq!(
+            error,
+            MissingDataError::NotFound(std::any::type_name::<Arc<u64>>().to_owned())
+        );
+    }
+}

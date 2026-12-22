@@ -65,6 +65,18 @@ fn build_task<J: DeserializeOwned>(
 ) -> Option<Task<J>> {
     let ClaimedJob { handle, payload } = claimed;
     let job_id = handle.job_id;
+    let (stream, payload) = if crate::job::Route::for_entity(handle.route.as_ref()) {
+        match serde_json::from_value::<crate::job::EntityEnvelope>(payload) {
+            Ok(envelope) => (Some(envelope.stream), envelope.job),
+            Err(error) => {
+                error!(?error, %job_id, "invalid entity dispatch envelope");
+                return None;
+            }
+        }
+    } else {
+        (None, payload)
+    };
+
     let job: J = match serde_json::from_value(payload) {
         Ok(job) => job,
         Err(error) => {
@@ -76,6 +88,7 @@ fn build_task<J: DeserializeOwned>(
         .data(InitialLeaseDeadline(handle.lease_until_ms))
         .data(JobContext {
             route: handle.route,
+            stream,
             verdict: Arc::default(),
             job_id,
             claim_seq: handle.claim_seq,
@@ -234,4 +247,47 @@ pub(in crate::job) fn poll_order() -> Order {
 
 fn lease_millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(30_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use apalis_core::task::from_request::FromRequest;
+    use serde_json::json;
+
+    use super::*;
+    use crate::job::{ClaimId, Route, Verdict};
+    use crate::{JobClaimHandle, StreamIdentity};
+
+    fn delivery(payload: serde_json::Value) -> ClaimedJob {
+        ClaimedJob {
+            handle: JobClaimHandle {
+                route: Some(Route::Delivery(Verdict::Success(json!(42)))),
+                job_id: JobId::new(),
+                claim_seq: 4,
+                claim_id: ClaimId::new(),
+                lease_until_ms: 100,
+                attempt: 2,
+            },
+            payload,
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_preserves_the_committed_stream_separately_from_the_job() {
+        let claim =
+            delivery(json!({"stream":{"aggregate_type":"Desk", "aggregate_id":"7"},"job":9}));
+        let task = build_task::<u64>(claim, &JobWorkerConfig::default()).unwrap();
+        let ctx = JobContext::from_request(&task).await.unwrap();
+        assert_eq!(task.args, 9);
+        assert_eq!(ctx.stream, Some(StreamIdentity::new("Desk", "7")));
+        assert_eq!(
+            ctx.route,
+            Some(Route::Delivery(Verdict::Success(json!(42))))
+        );
+    }
+
+    #[test]
+    fn an_operation_without_a_stream_is_not_a_delivery_target() {
+        assert!(build_task::<u64>(delivery(json!(9)), &JobWorkerConfig::default()).is_none());
+    }
 }

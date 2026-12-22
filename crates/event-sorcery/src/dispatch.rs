@@ -711,18 +711,24 @@ impl Default for DeliveryPolicy {
 }
 
 fn delivery_deferral(ctx: &JobContext, delivery_error: &OriginDeliveryError) -> Duration {
+    use OriginDeliveryError::{Refused, Transport};
+
     let job_id = ctx.job_id();
+    let aggregate_type = ctx
+        .stream
+        .as_ref()
+        .map(|stream| stream.aggregate_type.as_str());
     match delivery_error {
-        OriginDeliveryError::Transport(_) => {
+        Transport(_) => {
             warn!(
-                ?delivery_error, %job_id,
+                ?delivery_error, %job_id, aggregate_type,
                 "settled verdict could not be delivered; deferring"
             );
             ctx.delivery.retry_delay
         }
-        OriginDeliveryError::Refused(_) => {
+        Refused(_) => {
             error!(
-                ?delivery_error, %job_id,
+                ?delivery_error, %job_id, aggregate_type,
                 "VERDICT REFUSED: the origin entity rejected a settled verdict; \
                  backing off -- operator intervention needed"
             );
