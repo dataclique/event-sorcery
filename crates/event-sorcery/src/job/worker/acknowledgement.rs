@@ -25,7 +25,7 @@ use crate::{EventBackend, LeaseRenewal, LifecycleError, SendError, Store, Worker
 
 /// Holds a job's lease during execution and durably records its outcome.
 /// Before Tower supplies the handler, the middleware has `()` in its place.
-pub struct AckService<Inner, Backend: EventBackend> {
+pub(super) struct AckService<Inner, Backend: EventBackend> {
     inner: Inner,
     jobs: Arc<Store<JobState, Backend>>,
     backend: Backend,

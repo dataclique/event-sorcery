@@ -18,9 +18,9 @@ use tokio::{
 };
 
 use event_sorcery::{
-    Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
-    JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig, Never, PersistenceBackend,
-    build_supervised_worker,
+    Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
+    JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig, Never,
+    PersistenceBackend, build_supervised_worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -134,9 +134,9 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     let lease_ms = 1_000;
     let job_id = JobId::new();
     original
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_owned(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
@@ -172,14 +172,14 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     let restarted = JobRuntime::build(restarted_backend.clone()).await.unwrap();
     assert_eq!(
         restarted
-            .poll_jobs(WorkerProbe::KIND, retry_at - 1, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), retry_at - 1, 10)
             .await
             .unwrap(),
         Vec::<String>::new()
     );
     assert_eq!(
         restarted
-            .poll_jobs(WorkerProbe::KIND, retry_at, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), retry_at, 10)
             .await
             .unwrap(),
         [job_id.to_string()]
@@ -203,7 +203,7 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     );
     assert_eq!(
         restarted
-            .poll_jobs(WorkerProbe::KIND, defer_until - 1, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), defer_until - 1, 10)
             .await
             .unwrap(),
         Vec::<String>::new()
@@ -221,7 +221,7 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     let reclaimer = JobRuntime::build(restarted_backend.clone()).await.unwrap();
     assert_eq!(
         reclaimer
-            .poll_jobs(WorkerProbe::KIND, defer_until + lease_ms, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), defer_until + lease_ms, 10)
             .await
             .unwrap(),
         Vec::<String>::new()
@@ -248,7 +248,11 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
     let completed = JobRuntime::build(restarted_backend).await.unwrap();
     assert_eq!(
         completed
-            .poll_jobs(WorkerProbe::KIND, reclaim_at + lease_ms + 1, 10)
+            .poll_jobs(
+                &JobKind::new(WorkerProbe::KIND),
+                reclaim_at + lease_ms + 1,
+                10
+            )
             .await
             .unwrap(),
         Vec::<String>::new()
@@ -286,9 +290,9 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
     let run_at = 1_700_000_000_000_i64;
     let lease_ms = 1_000;
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_owned(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
@@ -408,9 +412,9 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
     let lease_ms = 30_000;
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_owned(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
@@ -515,9 +519,9 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
     let job_id = JobId::new();
     let job_key = job_id.to_string();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_owned(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
@@ -596,7 +600,7 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
     let expired_at = run_at + lease_ms + 1;
     assert_eq!(
         observer
-            .poll_jobs(WorkerProbe::KIND, expired_at, 10)
+            .poll_jobs(&JobKind::new(WorkerProbe::KIND), expired_at, 10)
             .await
             .unwrap(),
         [job_key]
@@ -618,9 +622,9 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
     let run_at = 1_700_000_000_000_i64;
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_owned(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
@@ -685,9 +689,9 @@ async fn settlement_feed_fence_abort_preserves_the_database_error(pool: PgPool) 
     let run_at = 1_700_000_000_000_i64;
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_owned(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             run_at,
         )
@@ -744,9 +748,9 @@ async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) 
     let runtime = JobRuntime::build(backend).await.unwrap();
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_owned(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             1,
         )
@@ -848,9 +852,9 @@ async fn verify_settlement_failure_releases_slot(
 
     for (job_id, run_at) in [(rejected.clone(), 1), (next.clone(), 2)] {
         runtime
-            .enqueue_job_payload(
+            .enqueue_raw(
                 job_id,
-                WorkerProbe::KIND.to_owned(),
+                JobKind::new(WorkerProbe::KIND),
                 serde_json::json!({"value": 7}),
                 run_at,
             )

@@ -1840,8 +1840,6 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
- "tower-layer",
- "tower-service",
  "tracing",
 ]
 

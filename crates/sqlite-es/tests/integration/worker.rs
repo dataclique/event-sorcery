@@ -1,7 +1,7 @@
 //! Durable worker behavior over the native SQLite backend.
 
 use apalis_core::{
-    backend::{Backend as ApalisBackend, BackendConfig},
+    backend::Backend as ApalisBackend,
     error::BoxDynError,
     task::{Task, data::MissingDataError, from_request::FromRequest},
     worker::{context::WorkerContext, event::Event},
@@ -20,8 +20,6 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Notify, time::timeout};
-use tower_layer::Layer;
-use tower_service::Service;
 
 use event_sorcery::*;
 use sqlite_es::{SqliteBackend, insert_serialized_events_batch, testing::create_test_pool};
@@ -99,9 +97,9 @@ fn from_millis(millis: i64) -> DateTime<Utc> {
 async fn enqueue(runtime: &JobRuntime<SqliteBackend>, run_at_ms: i64) -> JobId {
     let id = JobId::new();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             id.clone(),
-            TestJob::KIND.to_owned(),
+            JobKind::new(TestJob::KIND),
             serde_json::json!({"n": 1}),
             run_at_ms,
         )
@@ -146,12 +144,8 @@ async fn invalid_backoff_is_rejected_before_claiming() {
         },
         ..JobWorkerConfig::default()
     };
-    let mut worker = EventStoreBackend::<TestJob, _>::new(
-        runtime,
-        "invalid-backoff",
-        config,
-        Clock::from_fn(|| from_millis(1_000)),
-    );
+    let mut worker =
+        test_job_poller::<TestJob, _>(runtime, config, Clock::from_fn(|| from_millis(1_000)));
     let context = WorkerContext::new("invalid-backoff");
     let result = poll_fn(|cx| worker.poll_next(cx, &context)).await.unwrap();
     let Err(error) = result else {
@@ -178,12 +172,8 @@ async fn an_unrepresentable_lease_cannot_claim_with_a_fallback_duration() {
         ..JobWorkerConfig::default()
     };
 
-    let mut worker = EventStoreBackend::<TestJob, _>::new(
-        runtime,
-        "invalid-lease",
-        config,
-        Clock::from_fn(|| from_millis(1_000)),
-    );
+    let mut worker =
+        test_job_poller::<TestJob, _>(runtime, config, Clock::from_fn(|| from_millis(1_000)));
 
     let context = WorkerContext::new("invalid-lease");
     let result = poll_fn(|cx| worker.poll_next(cx, &context)).await;
@@ -202,7 +192,10 @@ async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
         .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
 
-    let candidates = runtime.poll_jobs(TestJob::KIND, 1_000, 10).await.unwrap();
+    let candidates = runtime
+        .poll_jobs(&JobKind::new(TestJob::KIND), 1_000, 10)
+        .await
+        .unwrap();
     assert_eq!(candidates, vec![job_id.to_string()]);
 
     let JobClaimResult::Claimed(claim) = runtime
@@ -285,7 +278,10 @@ async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
         JobSettlementResult::Applied
     );
     assert_eq!(
-        runtime.poll_jobs(TestJob::KIND, 60_001, 10).await.unwrap(),
+        runtime
+            .poll_jobs(&JobKind::new(TestJob::KIND), 60_001, 10)
+            .await
+            .unwrap(),
         Vec::<String>::new()
     );
 
@@ -318,9 +314,9 @@ async fn runtime_facade_enqueues_an_erased_payload_through_the_job_stream() {
     let job_id = JobId::new();
 
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            TestJob::KIND.to_string(),
+            JobKind::new(TestJob::KIND),
             serde_json::json!([0, 1, 255]),
             1_000,
         )
@@ -329,7 +325,10 @@ async fn runtime_facade_enqueues_an_erased_payload_through_the_job_stream() {
 
     assert_eq!(event_types(&pool, &job_id).await, ["JobEnqueued"]);
     assert_eq!(
-        runtime.poll_jobs(TestJob::KIND, 1_000, 10).await.unwrap(),
+        runtime
+            .poll_jobs(&JobKind::new(TestJob::KIND), 1_000, 10)
+            .await
+            .unwrap(),
         [job_id.to_string()]
     );
 }
@@ -343,9 +342,9 @@ async fn runtime_facade_rejects_an_out_of_range_enqueue_instant() {
     let job_id = JobId::new();
 
     let error = runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            TestJob::KIND.to_string(),
+            JobKind::new(TestJob::KIND),
             serde_json::json!({ "n": 1 }),
             i64::MAX,
         )
@@ -356,7 +355,7 @@ async fn runtime_facade_rejects_an_out_of_range_enqueue_instant() {
     assert_eq!(event_types(&pool, &job_id).await, Vec::<String>::new());
     assert_eq!(
         runtime
-            .poll_jobs(TestJob::KIND, i64::MAX, 10)
+            .poll_jobs(&JobKind::new(TestJob::KIND), i64::MAX, 10)
             .await
             .unwrap(),
         Vec::<String>::new()
@@ -383,7 +382,10 @@ async fn runtime_facade_rejects_a_lease_instant_outside_chronos_range() {
     // The candidate is untouched and still runnable, which is exactly why
     // reporting this as an ordinary skip would strand the caller.
     assert_eq!(
-        runtime.poll_jobs(TestJob::KIND, 1_000, 10).await.unwrap(),
+        runtime
+            .poll_jobs(&JobKind::new(TestJob::KIND), 1_000, 10)
+            .await
+            .unwrap(),
         [job_id.to_string()]
     );
 }
@@ -512,9 +514,8 @@ async fn the_native_worker_adapter_claims_through_the_shared_facade() {
         .await
         .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
-    let mut worker = EventStoreBackend::<TestJob, _>::new(
+    let mut worker = test_job_poller::<TestJob, _>(
         runtime,
-        "native-worker",
         JobWorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
     );
@@ -542,9 +543,9 @@ async fn native_worker_runs_a_send_only_job_and_durably_acknowledges_success() {
         .unwrap();
     let job_id = JobId::new();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            WorkerProbe::KIND.to_string(),
+            JobKind::new(WorkerProbe::KIND),
             serde_json::json!({"value": 7}),
             1_000,
         )
@@ -627,9 +628,9 @@ async fn native_worker_remains_live_after_an_empty_scan() {
     let enqueue_after_empty_scan = async {
         empty_scan.notified().await;
         runtime
-            .enqueue_job_payload(
+            .enqueue_raw(
                 job_id.clone(),
-                WorkerProbe::KIND.to_string(),
+                JobKind::new(WorkerProbe::KIND),
                 serde_json::json!({"value": 9}),
                 1_000,
             )
@@ -659,9 +660,8 @@ async fn closing_the_native_backend_prevents_further_claims() {
         .await
         .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
-    let mut worker = EventStoreBackend::<TestJob, _>::new(
+    let mut worker = test_job_poller::<TestJob, _>(
         runtime,
-        "native-worker",
         JobWorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
     );
@@ -864,7 +864,10 @@ async fn upgrade_rebuilds_a_current_version_legacy_queue_row() {
     let upgraded = JobRuntime::build(backend).await.unwrap();
 
     assert_eq!(
-        upgraded.poll_jobs(TestJob::KIND, 31_001, 10).await.unwrap(),
+        upgraded
+            .poll_jobs(&JobKind::new(TestJob::KIND), 31_001, 10)
+            .await
+            .unwrap(),
         [job_id.to_string()]
     );
     assert_eq!(
@@ -952,7 +955,10 @@ async fn standalone_enqueue_with_delay_is_not_runnable_until_run_at() {
 
     // run_at is an hour out, so a poll at "now" finds nothing runnable.
     let now_ms = Utc::now().timestamp_millis();
-    let found = runtime.poll_jobs(TestJob::KIND, now_ms, 16).await.unwrap();
+    let found = runtime
+        .poll_jobs(&JobKind::new(TestJob::KIND), now_ms, 16)
+        .await
+        .unwrap();
     assert!(
         found.is_empty(),
         "a delayed standalone enqueue must not be runnable before its run_at"
@@ -1028,7 +1034,7 @@ async fn claimed_job_is_not_runnable_before_its_lease_expires() {
         .unwrap();
 
     let found = runtime
-        .poll_jobs(TestJob::KIND, 1000 + 5_000, 16)
+        .poll_jobs(&JobKind::new(TestJob::KIND), 1000 + 5_000, 16)
         .await
         .unwrap();
     assert_eq!(found, Vec::<String>::new());
@@ -1063,9 +1069,8 @@ async fn expired_lease_is_reclaimable_without_counting_an_attempt() {
 struct TestPerformError;
 
 async fn poll_task(runtime: &JobRuntime<SqliteBackend>, now_ms: i64) -> Task<TestJob> {
-    let mut worker = EventStoreBackend::<TestJob, _>::new(
+    let mut worker = test_job_poller::<TestJob, _>(
         runtime.clone(),
-        "poll-test",
         JobWorkerConfig::default(),
         Clock::from_fn(move || from_millis(now_ms)),
     );
@@ -1091,15 +1096,8 @@ async fn process_task(
     + Sync
     + 'static,
 ) -> Result<JobOutcome<()>, BoxDynError> {
-    let mut worker =
-        EventStoreBackend::<TestJob, _>::new(runtime.clone(), "ack-test", config, clock);
-    let mut context = WorkerContext::new("ack-test");
-    let layer = worker.middleware(&mut context);
-    let mut service = layer.layer(apalis_core::task::task_fn::task_fn(move |job: TestJob| {
-        ready(handler(job))
-    }));
-    poll_fn(|cx| service.poll_ready(cx)).await?;
-    service.call(task).await
+    let service = apalis_core::task::task_fn::task_fn(move |job: TestJob| ready(handler(job)));
+    process_test_task(runtime, task, config, clock, service).await
 }
 
 #[tokio::test]
@@ -1286,11 +1284,17 @@ async fn perform_receives_the_claimed_jobs_identity() {
 
     // The failure occurred at 1,000 ms and the first retry waits 1,000 ms.
     assert_eq!(
-        runtime.poll_jobs(TestJob::KIND, 1_999, 16).await.unwrap(),
+        runtime
+            .poll_jobs(&JobKind::new(TestJob::KIND), 1_999, 16)
+            .await
+            .unwrap(),
         [] as [String; 0]
     );
     assert_eq!(
-        runtime.poll_jobs(TestJob::KIND, 2_000, 16).await.unwrap(),
+        runtime
+            .poll_jobs(&JobKind::new(TestJob::KIND), 2_000, 16)
+            .await
+            .unwrap(),
         [job_id.to_string()]
     );
     let retried = poll_task(&runtime, 2_000).await;
@@ -1372,7 +1376,10 @@ async fn deferred_job_reschedules_to_pending_and_resets_the_claim_budget() {
     let state: serde_json::Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(state["Live"]["Pending"]["claims"], 0);
     assert_eq!(
-        runtime.poll_jobs(TestJob::KIND, 1_000, 16).await.unwrap(),
+        runtime
+            .poll_jobs(&JobKind::new(TestJob::KIND), 1_000, 16)
+            .await
+            .unwrap(),
         Vec::<String>::new()
     );
 }
@@ -1447,15 +1454,7 @@ async fn ack_is_fenced_when_a_reclaimer_holds_the_job() {
     let job_id = enqueue(&runtime, 1_000).await;
     let stale_task = poll_task(&runtime, 1_000).await;
     let clock = Clock::from_fn(|| from_millis(1_000));
-    let mut worker = EventStoreBackend::<TestJob, _>::new(
-        runtime.clone(),
-        "ack-test",
-        JobWorkerConfig::default(),
-        clock,
-    );
-    let mut context = WorkerContext::new("ack-test");
-    let layer = worker.middleware(&mut context);
-    let mut service = layer.layer(apalis_core::task::task_fn::task_fn({
+    let handler = apalis_core::task::task_fn::task_fn({
         let runtime = runtime.clone();
         let job_id = job_id.clone();
         move |_: TestJob| {
@@ -1472,9 +1471,17 @@ async fn ack_is_fenced_when_a_reclaimer_holds_the_job() {
                 Ok::<_, JobFailure<TestPerformError>>(JobOutcome::Done(()))
             }
         }
-    }));
-    poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
-    let outcome = service.call(stale_task).await.unwrap();
+    });
+
+    let outcome = process_test_task(
+        &runtime,
+        stale_task,
+        JobWorkerConfig::default(),
+        clock,
+        handler,
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, JobOutcome::Done(())));
     assert_eq!(
         event_types(&pool, &job_id).await,

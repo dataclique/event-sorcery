@@ -25,7 +25,7 @@ use url::form_urlencoded;
 #[cfg(test)]
 use event_sorcery::CommitRequest;
 use event_sorcery::{
-    CompactionPolicy, DeadReason, EngineError, JobClaimHandle, JobClaimResult, JobId,
+    CompactionPolicy, DeadReason, EngineError, JobClaimHandle, JobClaimResult, JobId, JobKind,
     JobLeaseResult, JobRuntime, JobRuntimeError, JobSeed, JobSettlementResult, JobStoreError,
     OpaqueCommitRequest, OpaqueProposedEvent, OpaqueStoredEvent, ReconcileError,
     SchemaReconciliation, SchemaTarget, StreamIdentity, decode_opaque_payload,
@@ -703,9 +703,9 @@ pub unsafe extern "C" fn es_job_enqueue(
         lease
             .inner
             .runtime
-            .block_on(lease.inner.jobs.enqueue_job_payload(
+            .block_on(lease.inner.jobs.enqueue_raw(
                 job_id.clone(),
-                kind,
+                JobKind::new(kind),
                 payload,
                 run_at_ms,
             ))
@@ -755,7 +755,12 @@ pub unsafe extern "C" fn es_job_poll(
         let jobs = lease
             .inner
             .runtime
-            .block_on(lease.inner.jobs.poll_jobs(&kind, now_ms, limit))
+            .block_on(
+                lease
+                    .inner
+                    .jobs
+                    .poll_jobs(&JobKind::new(kind), now_ms, limit),
+            )
             .map_err(|error| AbiError::JobRuntime(Box::new(error)))?;
         unsafe { out_jobs.write(encode_response(&(1_u8, jobs))?) };
         Ok(())
@@ -4476,9 +4481,9 @@ mod tests {
         lease
             .inner
             .runtime
-            .block_on(lease.inner.jobs.enqueue_job_payload(
+            .block_on(lease.inner.jobs.enqueue_raw(
                 job_id.parse::<JobId>().unwrap(),
-                "ffi-test".to_string(),
+                JobKind::new("ffi-test"),
                 serde_json::json!({ "recipient": "ffi", "attempts": 3 }),
                 1_000,
             ))

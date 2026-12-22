@@ -233,18 +233,30 @@ impl<Backend: EventBackend> Clone for JobRuntime<Backend> {
 }
 
 impl<Backend: EventBackend> JobRuntime<Backend> {
-    /// Enqueues an erased application payload through the existing job aggregate.
-    pub async fn enqueue_job_payload(
+    /// Enqueues an ordinary job from an already encoded payload.
+    ///
+    /// ```
+    /// use event_sorcery::{EventBackend, JobId, JobKind, JobRuntime, JobRuntimeError};
+    ///
+    /// async fn submit<B: EventBackend>(
+    ///     runtime: &JobRuntime<B>,
+    /// ) -> Result<Vec<String>, JobRuntimeError<B::Error>> {
+    ///     let kind = JobKind::new("cleanup");
+    ///     runtime.enqueue_raw(JobId::new(), kind.clone(), serde_json::json!({}), 0).await?;
+    ///     runtime.poll_jobs(&kind, 0, 10).await
+    /// }
+    /// ```
+    pub async fn enqueue_raw(
         &self,
         job_id: JobId,
-        kind: String,
+        kind: JobKind,
         payload: serde_json::Value,
         run_at_ms: i64,
     ) -> Result<(), JobRuntimeError<Backend::Error>> {
         let request = EnqueueRequest {
             route: None,
             job_id,
-            kind: JobKind::new(kind),
+            kind,
             payload,
             run_at_ms,
         };
@@ -261,11 +273,11 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     /// Finds runnable jobs of `kind` through the existing queue projection.
     pub async fn poll_jobs(
         &self,
-        kind: &str,
+        kind: &JobKind,
         now_ms: i64,
         limit: u32,
     ) -> Result<Vec<String>, JobRuntimeError<Backend::Error>> {
-        let predicate = poll_predicate(kind, now_ms);
+        let predicate = poll_predicate(&kind.0, now_ms);
         Ok((self.scan)(predicate, poll_order(), i64::from(limit)).await?)
     }
 

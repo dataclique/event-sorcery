@@ -354,10 +354,11 @@ pub enum JobFailure<PerformError> {
 
 /// Stable identifier for a job kind -- the [`Job::KIND`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct JobKind(String);
+pub struct JobKind(String);
 
 impl JobKind {
-    pub(crate) fn new(kind: impl Into<String>) -> Self {
+    /// Use the same stable name as the worker's [`Job::KIND`].
+    pub fn new(kind: impl Into<String>) -> Self {
         Self(kind.into())
     }
 }

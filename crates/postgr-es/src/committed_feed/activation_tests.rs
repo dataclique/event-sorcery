@@ -6,7 +6,7 @@ use sqlx::postgres::PgPoolOptions;
 use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    CommittedHead, CommittedReadError, EventBackend, HistoryFault, JobId, JobSeed,
+    CommittedHead, CommittedReadError, EventBackend, HistoryFault, JobId, JobKind, JobSeed,
 };
 
 use super::tests::{provision_committed_job_feed, wait_for_blocker};
@@ -246,7 +246,9 @@ async fn provisioned_runtime_activates_reopens_and_appends(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(
-        jobs.poll_jobs("fixture", 0, 10).await.unwrap(),
+        jobs.poll_jobs(&JobKind::new("fixture"), 0, 10)
+            .await
+            .unwrap(),
         [job.to_string()]
     );
     let protected: bool = sqlx::query_scalar(

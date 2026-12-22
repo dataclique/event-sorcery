@@ -9,8 +9,8 @@ use tokio::{sync::Notify, time::timeout};
 
 use event_sorcery::{
     Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus,
-    EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
-    JobStatus, JobWorkerConfig, LoadError, SchemaTarget, WorkerSettlementError,
+    EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
+    JobRuntime, JobStatus, JobWorkerConfig, LoadError, SchemaTarget, WorkerSettlementError,
     build_supervised_worker, plan_test_claim,
 };
 use sqlite_es::{SqliteBackend, testing::create_test_pool};
@@ -107,9 +107,9 @@ async fn independent_workers_leave_unrouted_jobs_for_ordinary_claims() {
 
     let ordinary = JobId::new();
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             ordinary.clone(),
-            Receipt::KIND.to_owned(),
+            JobKind::new(Receipt::KIND),
             serde_json::to_value(Receipt(ordinary.clone())).unwrap(),
             0,
         )
@@ -427,7 +427,12 @@ async fn version_three_upgrade_rebuilds_legacy_pending_work() {
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let id = JobId::new();
     runtime
-        .enqueue_job_payload(id.clone(), "legacy".to_owned(), serde_json::Value::Null, 1)
+        .enqueue_raw(
+            id.clone(),
+            JobKind::new("legacy"),
+            serde_json::Value::Null,
+            1,
+        )
         .await
         .unwrap();
 
@@ -446,7 +451,10 @@ async fn version_three_upgrade_rebuilds_legacy_pending_work() {
 
     let upgraded = JobRuntime::build(backend).await.unwrap();
     assert_eq!(
-        upgraded.poll_jobs("legacy", 1, 10).await.unwrap(),
+        upgraded
+            .poll_jobs(&JobKind::new("legacy"), 1, 10)
+            .await
+            .unwrap(),
         [id.to_string()]
     );
 }

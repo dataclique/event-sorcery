@@ -153,11 +153,11 @@ pub use job::runtime::{
     JobRuntimeError, JobSettlementResult, WorkerSettlementError,
 };
 pub use job::store::{ClaimDecision, ClaimOutcome, ClaimRead, EventBackend, LeaseRenewal};
-pub use job::worker::{
-    Backoff, Clock, EventStoreBackend, JobScheduleError, JobWorkerConfig, run_job,
-};
+#[cfg(feature = "test-support")]
+pub use job::worker::conformance::{process_test_task, test_job_poller};
+pub use job::worker::{Backoff, Clock, JobScheduleError, JobWorkerConfig, run_job};
 pub use job::{
-    DeadReason, Job, JobContext, JobFailure, JobId, JobOutcome, JobSettlement,
+    DeadReason, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobSettlement,
     JobSettlementFoldError, JobStatus, JobStoreError, PreparedJobRenewal, PreparedPendingJobs,
     plan_job_renewal,
 };

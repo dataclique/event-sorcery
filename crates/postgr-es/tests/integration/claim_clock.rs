@@ -10,8 +10,8 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 
 use event_sorcery::{
-    Clock, Job, JobContext, JobFailure, JobId, JobOutcome, JobRuntime, JobStatus, JobWorkerConfig,
-    Never, PersistenceBackend, build_supervised_worker,
+    Clock, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime, JobStatus,
+    JobWorkerConfig, Never, PersistenceBackend, build_supervised_worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -96,9 +96,9 @@ async fn verify_claim_clock(
     let waited_ms = 60_000_u64;
     let lease_ms = 30_000_i64;
     runtime
-        .enqueue_job_payload(
+        .enqueue_raw(
             job_id.clone(),
-            ClaimClockProbe::KIND.to_owned(),
+            JobKind::new(ClaimClockProbe::KIND),
             serde_json::Value::Null,
             start_ms - 1,
         )
@@ -108,9 +108,9 @@ async fn verify_claim_clock(
         DuringCommit => {
             let sentinel = JobId::new();
             runtime
-                .enqueue_job_payload(
+                .enqueue_raw(
                     sentinel.clone(),
-                    ClaimClockProbe::KIND.to_owned(),
+                    JobKind::new(ClaimClockProbe::KIND),
                     serde_json::Value::Null,
                     start_ms,
                 )

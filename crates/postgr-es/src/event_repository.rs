@@ -847,7 +847,7 @@ mod tests {
     use tokio::time::timeout;
 
     use event_sorcery::{
-        CompactionPolicy, Effect, EventBackend, EventSourced, JobClaimResult, JobId,
+        CompactionPolicy, Effect, EventBackend, EventSourced, JobClaimResult, JobId, JobKind,
         JobLeaseResult, JobRuntime, JobSeed, JobSettlementResult, Never, Nil, PersistenceBackend,
         SchemaRegistryWriter, SchemaTarget, StoreBuilder, buffer_pending_job, find_recovered_jobs,
         plan_test_claim, recover_job_queue_row, with_pending_jobs,
@@ -2326,7 +2326,7 @@ mod tests {
         let job_key = job_id.to_string();
 
         runtime
-            .enqueue_job_payload(job_id.clone(), "standalone".to_owned(), json!({}), 1_000)
+            .enqueue_raw(job_id.clone(), JobKind::new("standalone"), json!({}), 1_000)
             .await
             .unwrap();
 
@@ -2780,7 +2780,7 @@ mod tests {
         let job_id = JobId::new();
 
         runtime
-            .enqueue_job_payload(job_id.clone(), "standalone".to_owned(), json!({}), 1_000)
+            .enqueue_raw(job_id.clone(), JobKind::new("standalone"), json!({}), 1_000)
             .await
             .unwrap();
 
@@ -3419,7 +3419,7 @@ mod tests {
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let job = JobId::new();
         runtime
-            .enqueue_job_payload(job.clone(), "fixture".to_owned(), json!({}), 0)
+            .enqueue_raw(job.clone(), JobKind::new("fixture"), json!({}), 0)
             .await
             .unwrap();
         let JobClaimResult::Claimed(claim) = runtime
@@ -3458,7 +3458,7 @@ mod tests {
         let job_id = JobId::new();
 
         runtime
-            .enqueue_job_payload(job_id.clone(), "legacy".to_owned(), json!({}), 1_000)
+            .enqueue_raw(job_id.clone(), JobKind::new("legacy"), json!({}), 1_000)
             .await
             .unwrap();
 
@@ -3489,7 +3489,10 @@ mod tests {
         let upgraded = JobRuntime::build(backend).await.unwrap();
 
         assert_eq!(
-            upgraded.poll_jobs("legacy", 31_001, 10).await.unwrap(),
+            upgraded
+                .poll_jobs(&JobKind::new("legacy"), 31_001, 10)
+                .await
+                .unwrap(),
             [job_id.to_string()]
         );
         assert_eq!(

@@ -28,7 +28,7 @@ pub use registration::register;
 
 /// The event-sourced job backend for a single job type `J` over an
 /// [`EventBackend`].
-pub struct EventStoreBackend<J: Job, Backend: EventBackend> {
+struct EventStoreBackend<J: Job, Backend: EventBackend> {
     runtime: JobRuntime<Backend>,
     config: JobWorkerConfig,
     clock: Clock,
@@ -36,23 +36,6 @@ pub struct EventStoreBackend<J: Job, Backend: EventBackend> {
 }
 
 impl<J: Job, Backend: EventBackend> EventStoreBackend<J, Backend> {
-    /// Builds a worker for job type `J` over `runtime`.
-    #[must_use]
-    pub fn new(
-        runtime: JobRuntime<Backend>,
-        worker_name: &str,
-        config: JobWorkerConfig,
-        clock: Clock,
-    ) -> Self {
-        Self::configured(
-            runtime,
-            worker_name,
-            config,
-            clock,
-            crate::job::Route::for_standalone,
-        )
-    }
-
     fn configured(
         runtime: JobRuntime<Backend>,
         worker_name: &str,
@@ -127,6 +110,56 @@ impl<J: Job, Backend: EventBackend> BackendConfig for EventStoreBackend<J, Backe
             AckService::for_worker(self),
             ConcurrencyLimitLayer::new(self.config.max_concurrency),
         )
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub mod conformance {
+    use apalis_core::error::BoxDynError;
+    use tower::{Layer, Service, ServiceExt};
+
+    use super::{
+        ApalisBackend, BackendConfig, Clock, EventBackend, EventStoreBackend, Job, JobRuntime,
+        JobScheduleError, JobWorkerConfig, Task, WorkerContext,
+    };
+    use crate::job::Route;
+    use crate::{JobOutcome, Never};
+
+    /// Poll and close an ordinary worker in adapter conformance tests.
+    pub fn test_job_poller<J: Job<Id = Never>, Backend: EventBackend>(
+        runtime: JobRuntime<Backend>,
+        config: JobWorkerConfig,
+        clock: Clock,
+    ) -> impl ApalisBackend<Task = Task<J>, Error = JobScheduleError> {
+        EventStoreBackend::configured(runtime, J::KIND, config, clock, Route::for_standalone)
+    }
+
+    /// Run a previously polled task through the real lease and settlement middleware.
+    pub async fn process_test_task<J: Job<Id = Never>, Backend: EventBackend>(
+        runtime: &JobRuntime<Backend>,
+        task: Task<J>,
+        config: JobWorkerConfig,
+        clock: Clock,
+        handler: impl Service<
+            Task<J>,
+            Response = JobOutcome<()>,
+            Error: Into<BoxDynError> + Send + Sync + 'static,
+            Future: Send + 'static,
+        >,
+    ) -> Result<JobOutcome<()>, BoxDynError> {
+        let mut worker = EventStoreBackend::<J, _>::configured(
+            runtime.clone(),
+            J::KIND,
+            config,
+            clock,
+            Route::for_standalone,
+        );
+
+        worker
+            .middleware(&mut WorkerContext::new(J::KIND))
+            .layer(handler)
+            .oneshot(task)
+            .await
     }
 }
 

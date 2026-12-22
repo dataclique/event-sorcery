@@ -322,7 +322,7 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Notify;
 
-    use event_sorcery::{JobClaimResult, JobId, JobLeaseResult, JobRuntime, JobSeed};
+    use event_sorcery::{JobClaimResult, JobId, JobKind, JobLeaseResult, JobRuntime, JobSeed};
 
     use super::{
         ClaimDecision, SqliteJobError, TransactionOutcome, claim_job, enqueue_job,
@@ -341,9 +341,9 @@ mod tests {
         let job_id = JobId::new();
 
         runtime
-            .enqueue_job_payload(
+            .enqueue_raw(
                 job_id.clone(),
-                "fixture".to_owned(),
+                JobKind::new("fixture"),
                 serde_json::json!({}),
                 1_000,
             )
