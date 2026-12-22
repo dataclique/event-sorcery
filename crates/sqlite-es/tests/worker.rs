@@ -646,7 +646,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_only_worker_extractors_preserve_missing_data_errors() {
+    async fn a_send_only_worker_without_a_claim_reports_the_missing_context() {
         let task = Task::new(WorkerProbe {
             value: Cell::new(1),
         });
@@ -656,15 +656,6 @@ mod tests {
         assert_eq!(
             context_error,
             MissingDataError::NotFound(std::any::type_name::<JobContext>().to_string())
-        );
-
-        let Err(input_error) = event_sorcery::__worker::JobInput::<()>::from_request(&task).await
-        else {
-            panic!("missing worker input must be rejected");
-        };
-        assert_eq!(
-            input_error,
-            MissingDataError::NotFound(std::any::type_name::<Arc<()>>().to_string())
         );
     }
 

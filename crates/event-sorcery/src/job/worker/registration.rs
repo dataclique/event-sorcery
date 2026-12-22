@@ -21,8 +21,7 @@ impl<Args> FromRequest<Task<Args>> for JobContext {
 }
 
 /// Owned dependency extraction without requiring the task's job to be `Sync`.
-#[doc(hidden)]
-pub struct JobInput<Input>(pub Arc<Input>);
+struct JobInput<Input>(Arc<Input>);
 
 impl<Args, Input: Send + Sync + 'static> FromRequest<Task<Args>> for JobInput<Input> {
     type Error = MissingDataError;
@@ -104,6 +103,19 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_send_only_task_without_dependencies_reports_the_missing_input() {
+        let task = Task::new(Cell::new(1));
+        let Err(input_error) = JobInput::<()>::from_request(&task).await else {
+            panic!("missing worker input must be rejected");
+        };
+
+        assert_eq!(
+            input_error,
+            MissingDataError::NotFound(std::any::type_name::<Arc<()>>().to_string())
+        );
+    }
+
+    #[tokio::test]
     async fn a_send_only_task_extracts_the_registered_dependency_without_copying_it() {
         let input = Arc::new(String::from("exchange"));
         let task = TaskBuilder::new(Cell::new(1)).data(input.clone()).build();
@@ -112,6 +124,7 @@ mod tests {
         let Err(error) = JobInput::<u64>::from_request(&task).await else {
             panic!("a dependency of a different type was accepted");
         };
+
         assert_eq!(
             error,
             MissingDataError::NotFound(std::any::type_name::<Arc<u64>>().to_owned())

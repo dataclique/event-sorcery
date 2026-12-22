@@ -201,10 +201,8 @@ pub(crate) type EsCqrs<Entity, Backend> = CqrsFramework<
 #[doc(hidden)]
 pub mod __worker {
     pub use apalis_core::monitor::Monitor;
-    pub use apalis_core::task::data::Data;
-    pub use apalis_core::worker::builder::WorkerBuilder;
 
-    pub use crate::job::worker::{JobInput, register};
+    pub use crate::job::worker::register;
 }
 
 /// The core abstraction for event-sourced domain entities.

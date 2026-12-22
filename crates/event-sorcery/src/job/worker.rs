@@ -24,7 +24,7 @@ use crate::{DeliveryPolicy, EventBackend, JobRuntime};
 use acknowledgement::{AckLayer, SETTLEMENT_TIMEOUT};
 pub use execution::{WorkerJob, run_job};
 use polling::{JobPoller, poll_jobs};
-pub use registration::{JobInput, register};
+pub use registration::register;
 
 /// The event-sourced job backend for a single job type `J` over an
 /// [`EventBackend`].
