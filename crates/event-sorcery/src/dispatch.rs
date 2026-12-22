@@ -10,8 +10,8 @@
 //! state is a proof the job settled, not a claim.
 //!
 //! The driving job implements [`Job`], not [`crate::StandaloneJob`]'s `perform`: the
-//! framework routes the first execution to [`submit`](Job::submit) and every
-//! later one to [`reconcile`](Job::reconcile), so a follow-up can never
+//! framework routes the first execution to [`perform`](Job::perform) and every
+//! later one to [`check`](Job::check), so a follow-up can never
 //! blindly resubmit a call whose fate is unknown.
 
 use async_trait::async_trait;
@@ -38,17 +38,17 @@ use crate::{EventSourced, Store};
 /// and the worker seals its verdict before a delivery-only claim sends the
 /// [`DispatchOutcome`] to the origin. The job finishes only after acceptance.
 ///
-/// It does not implement `perform`: the framework routes the FIRST execution
-/// to [`submit`](Self::submit) and every later execution (retry, lease-expired
-/// reclaim, crash mid-call) to [`reconcile`](Self::reconcile). The routing is
+/// The framework routes the first execution
+/// to [`perform`](Self::perform) and every later execution (retry, lease-expired
+/// reclaim, crash mid-call) to [`check`](Self::check). The routing is
 /// driven by the durable claim history on the job aggregate and
 /// over-approximates submissions in the safe direction -- an execution can
-/// never be routed to `submit` while a prior submission might exist.
+/// never be routed to `perform` while a prior submission might exist.
 pub trait Job:
     Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static
 {
-    /// Dependency bundle injected into [`submit`](Self::submit) and
-    /// [`reconcile`](Self::reconcile).
+    /// Dependency bundle injected into [`perform`](Self::perform) and
+    /// [`check`](Self::check).
     type Input: Send + Sync + 'static;
 
     /// Value produced when the job settles successfully. Lives inside the
@@ -90,10 +90,10 @@ pub trait Job:
     ///
     /// Return [`JobOutcome::Done`] when the outcome is known immediately, or
     /// [`JobOutcome::Defer`] when the call was submitted and the outcome must
-    /// be polled ([`reconcile`](Self::reconcile) runs next). Derive the
+    /// be polled ([`check`](Self::check) runs next). Derive the
     /// external-boundary idempotency key from [`JobContext::job_id`], never
     /// the attempt number.
-    fn submit(
+    fn perform(
         &self,
         ctx: &JobContext,
         input: &Self::Input,
@@ -101,27 +101,27 @@ pub trait Job:
 
     /// Determine the fate of an earlier execution -- typically by querying the
     /// external system with the idempotency key. Invoked instead of
-    /// [`submit`](Self::submit) whenever a prior execution might have reached
+    /// [`perform`](Self::perform) whenever a prior execution might have reached
     /// the external system.
-    fn reconcile(
+    fn check(
         &self,
         ctx: &JobContext,
         input: &Self::Input,
-    ) -> impl Future<Output = Result<Reconciliation<Self::Output>, JobFailure<Self::Error>>> + Send;
+    ) -> impl Future<Output = Result<JobStatus<Self::Output>, JobFailure<Self::Error>>> + Send;
 }
 
-/// The verdict of [`Job::reconcile`]: what happened to the earlier execution
+/// The verdict of [`Job::check`]: what happened to the earlier execution
 /// whose fate was unknown.
 #[derive(Debug)]
-pub enum Reconciliation<Output> {
+pub enum JobStatus<Output> {
     /// The earlier submission landed; this is its outcome.
-    Settled(Output),
+    Completed(Output),
     /// The earlier execution provably never reached the external system; the
-    /// framework authorizes a fresh [`submit`](Job::submit).
-    NotSubmitted,
+    /// framework authorizes a fresh [`perform`](Job::perform).
+    NotStarted,
     /// Cannot tell yet -- re-run reconciliation after this delay, without
     /// counting an attempt (maps onto [`JobOutcome::Defer`]).
-    Indeterminate(Duration),
+    Unknown(Duration),
 }
 
 /// What a command handler decided (ADR-0009): domain events, or exactly one
@@ -765,12 +765,12 @@ async fn execute_entity<J: Job>(
 
     let handler = ctx.handler_context();
     let outcome = if ctx.is_first_execution() {
-        job.submit(&handler, &wrapped.input).await
+        job.perform(&handler, &wrapped.input).await
     } else {
-        match job.reconcile(&handler, &wrapped.input).await {
-            Ok(Reconciliation::Settled(output)) => Ok(JobOutcome::Done(output)),
-            Ok(Reconciliation::Indeterminate(delay)) => return Ok(JobOutcome::Defer(delay)),
-            Ok(Reconciliation::NotSubmitted) => job.submit(&handler, &wrapped.input).await,
+        match job.check(&handler, &wrapped.input).await {
+            Ok(JobStatus::Completed(output)) => Ok(JobOutcome::Done(output)),
+            Ok(JobStatus::Unknown(delay)) => return Ok(JobOutcome::Defer(delay)),
+            Ok(JobStatus::NotStarted) => job.perform(&handler, &wrapped.input).await,
             Err(failure) => Err(failure),
         }
     };
@@ -1008,7 +1008,7 @@ mod tests {
             self.origin
         }
 
-        fn submit(
+        fn perform(
             &self,
             _ctx: &JobContext,
             _input: &(),
@@ -1017,13 +1017,13 @@ mod tests {
             ready(Ok(JobOutcome::Done("filled".to_string())))
         }
 
-        fn reconcile(
+        fn check(
             &self,
             _ctx: &JobContext,
             _input: &(),
-        ) -> impl Future<Output = Result<Reconciliation<String>, JobFailure<OrderRejected>>> + Send
+        ) -> impl Future<Output = Result<JobStatus<String>, JobFailure<OrderRejected>>> + Send
         {
-            ready(Ok(Reconciliation::Settled("filled".to_string())))
+            ready(Ok(JobStatus::Completed("filled".to_string())))
         }
     }
 
@@ -1206,8 +1206,8 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     enum ProbeVerdict {
         Settled,
-        NotSubmitted,
-        Indeterminate,
+        NotStarted,
+        Unknown,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1243,7 +1243,7 @@ mod tests {
             1
         }
 
-        async fn submit(
+        async fn perform(
             &self,
             ctx: &JobContext,
             input: &Self::Input,
@@ -1270,20 +1270,18 @@ mod tests {
             }
         }
 
-        fn reconcile(
+        fn check(
             &self,
             _ctx: &JobContext,
             input: &Self::Input,
-        ) -> impl Future<Output = Result<Reconciliation<String>, JobFailure<OrderRejected>>> + Send
+        ) -> impl Future<Output = Result<JobStatus<String>, JobFailure<OrderRejected>>> + Send
         {
             poll_fn(move |_| {
                 input.lock().unwrap().push("reconcile");
                 Poll::Ready(match self.verdict {
-                    ProbeVerdict::Settled => Ok(Reconciliation::Settled("reconciled".to_string())),
-                    ProbeVerdict::NotSubmitted => Ok(Reconciliation::NotSubmitted),
-                    ProbeVerdict::Indeterminate => {
-                        Ok(Reconciliation::Indeterminate(Duration::from_mins(1)))
-                    }
+                    ProbeVerdict::Settled => Ok(JobStatus::Completed("reconciled".to_string())),
+                    ProbeVerdict::NotStarted => Ok(JobStatus::NotStarted),
+                    ProbeVerdict::Unknown => Ok(JobStatus::Unknown(Duration::from_mins(1))),
                 })
             })
         }
@@ -1363,7 +1361,7 @@ mod tests {
     #[tokio::test]
     async fn nested_success_cannot_settle_a_failed_outer_execution() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::NestedThenFail, ProbeVerdict::NotSubmitted);
+        let job = probe(ProbeSubmit::NestedThenFail, ProbeVerdict::NotStarted);
         let ctx = ctx_with_claim_seq(2);
         let result = execute_entity(&job, &ctx, &run.input).await;
 
@@ -1415,7 +1413,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_not_submitted_authorizes_a_resubmit() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::NotSubmitted);
+        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::NotStarted);
 
         let outcome = execute_entity(&job, &ctx_with_claim_seq(4), &run.input)
             .await
@@ -1428,7 +1426,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_indeterminate_defers_without_submitting_or_delivering() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Indeterminate);
+        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Unknown);
 
         let outcome = execute_entity(&job, &ctx_with_claim_seq(3), &run.input)
             .await
@@ -1506,7 +1504,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_of_retry_exhaustion_preserves_the_attempt_count() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotSubmitted);
+        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotStarted);
         let ctx = JobContext {
             route: Some(crate::job::Route::Delivery(
                 crate::job::Verdict::Exhausted {
@@ -1535,7 +1533,7 @@ mod tests {
     #[tokio::test]
     async fn nonfinal_transient_attempt_delivers_nothing() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotSubmitted);
+        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotStarted);
         let ctx = JobContext {
             attempt: 1,
             max_attempts: 5,

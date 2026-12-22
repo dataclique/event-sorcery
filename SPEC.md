@@ -1018,7 +1018,7 @@ success from its durable acknowledgement. Consumers MUST deduplicate by a stable
 operation key. `JobContext::job_id` is stable across retries of one job, not
 across separate enqueues of the same business operation. On later execution
 claims, keyed and entity workers MUST reconcile before submitting again. Only
-`NotSubmitted` permits another submission. `Indeterminate` requires deferral.
+`NotStarted` permits another submission. `Unknown` requires deferral.
 
 ### Routed jobs
 
@@ -1063,9 +1063,9 @@ They MUST NOT infer an origin from an unrouted job's kind or payload. Historical
 events remain replayable, but replay does not grant entity execution rights.
 
 The existing `DispatchedJob`, dispatch guard, sealed outcome types, fold,
-duplicate settlement behavior, and submit/reconcile routing remain normative.
+duplicate settlement behavior, and perform/check routing remain normative.
 The Haskell surface MUST enforce the dispatch guard, job membership, outcome
-fold, duplicate settlement and submit/reconcile rules through sealed modules
+fold, duplicate settlement and perform/check rules through sealed modules
 and compile-time checks. Only routed native entity jobs use sealed verdicts
 and delivery-only claims. Binding-created jobs use the ordinary settlement protocol
 specified under [Routed jobs](#routed-jobs).
@@ -1096,7 +1096,7 @@ decision based on the native engine first.
 | Domain event and command types                     | MUST NOT           | MUST             |
 | Domain payload codecs                              | MUST NOT           | MUST             |
 | Pure aggregate folds and handlers                  | MUST NOT           | MUST             |
-| Job `perform`, `submit`, and `reconcile` bodies    | MUST NOT           | MUST             |
+| Job `perform` and `check` bodies    | MUST NOT           | MUST             |
 | Language-native iteration and supervision adapters | MUST NOT           | MAY              |
 
 Calling an engine operation and interpreting its typed result is binding work.

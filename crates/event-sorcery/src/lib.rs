@@ -140,8 +140,7 @@ pub use dispatch::fx_marker;
 pub use dispatch::{
     Contains, DeliveryPolicy, DispatchEvent, DispatchFailure, DispatchOutcome, DispatchRefused,
     DispatchReplay, DispatchedJob, Effect, Fx, Here, Job, JobDispatch, JobInput, JobList,
-    OriginDeliveryError, OriginPort, Reconciliation, Settled, SettledFailure, There, fx,
-    uneventful,
+    JobStatus, OriginDeliveryError, OriginPort, Settled, SettledFailure, There, fx, uneventful,
 };
 pub use engine::{
     CheckedCommit, CommitRequest, EngineError, JobSeed, OpaqueCommitRequest, OpaqueProposedEvent,
@@ -149,7 +148,8 @@ pub use engine::{
     StreamIdentity, decode_opaque_payload, encode_opaque_payload, validate_expected_version,
 };
 pub use job::recovery::{
-    Dispatch, DispatchError, JobHandler, JobStatus, KeyedJob, LoadError, RecoveredJob, Registered,
+    Dispatch, DispatchError, DispatchStatus, JobHandler, KeyedJob, LoadError, RecoveredJob,
+    Registered,
 };
 pub use job::runtime::{
     ClaimedJob, JobClaimHandle, JobClaimResult, JobEnqueueError, JobLeaseResult, JobRuntime,

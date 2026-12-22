@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     Column, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob,
-    Effect, EventSourced, Job, JobContext, JobFailure, JobOutcome, Label, Never, Reconciliation,
+    Effect, EventSourced, Job, JobContext, JobFailure, JobOutcome, JobStatus, Label, Never,
     StandaloneJob, Table, fx,
 };
 
@@ -181,7 +181,7 @@ impl Job for NotifyClosed {
         self.ticket
     }
 
-    fn submit(
+    fn perform(
         &self,
         _ctx: &JobContext,
         _input: &Notifier,
@@ -195,14 +195,14 @@ impl Job for NotifyClosed {
         })
     }
 
-    fn reconcile(
+    fn check(
         &self,
         _ctx: &JobContext,
         _input: &Notifier,
-    ) -> impl Future<Output = Result<Reconciliation<()>, JobFailure<Never>>> + Send {
+    ) -> impl Future<Output = Result<JobStatus<()>, JobFailure<Never>>> + Send {
         // A duplicate notification is tolerable; treat an unknown fate as
         // settled rather than double-checking an email provider.
-        ready(Ok(Reconciliation::Settled(())))
+        ready(Ok(JobStatus::Completed(())))
     }
 }
 

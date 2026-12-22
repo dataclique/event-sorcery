@@ -17,8 +17,8 @@ use tokio::runtime::Runtime;
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobRuntime, Label, Never, Nil,
-    Reconciliation, StandaloneJob, Store, StoreBuilder, fx, jobs,
+    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobRuntime, JobStatus, Label, Never,
+    Nil, StandaloneJob, Store, StoreBuilder, fx, jobs,
 };
 
 use sqlite_es::SqliteBackend;
@@ -180,7 +180,7 @@ impl Job for BenchJob {
         self.origin
     }
 
-    fn submit(
+    fn perform(
         &self,
         _ctx: &JobContext,
         _input: &(),
@@ -188,12 +188,12 @@ impl Job for BenchJob {
         ready(Ok(JobOutcome::Done(self.amount)))
     }
 
-    fn reconcile(
+    fn check(
         &self,
         _ctx: &JobContext,
         _input: &(),
-    ) -> impl Future<Output = Result<Reconciliation<u64>, JobFailure<Never>>> + Send {
-        ready(Ok(Reconciliation::Settled(self.amount)))
+    ) -> impl Future<Output = Result<JobStatus<u64>, JobFailure<Never>>> + Send {
+        ready(Ok(JobStatus::Completed(self.amount)))
     }
 }
 

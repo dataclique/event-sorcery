@@ -77,7 +77,7 @@ storage and execution guarantees.
   the origin has a recorded request to settle.
 - **Keyed job**: standalone work with a caller key scoped to `KeyedJob::KIND`.
   `JobRuntime::dispatch` reserves the key. `JobRuntime::load` returns a
-  `RecoveredJob` with the original payload and its `JobStatus`.
+  `RecoveredJob` with the original payload and its `DispatchStatus`.
 - **Delivery-only claim**: authority to deliver a recorded entity verdict, not
   to execute the operation again. The execution claim limit does not apply.
 - **Claim**: time-limited authority to execute and settle a job. Renewal extends

@@ -39,7 +39,7 @@ like pending work. Replay never invents a missing result.
 Bind a handler to the persisted job type at worker registration. Ordinary
 `StandaloneJob` pollers keep `perform` and need no output codec. For keyed and
 entity jobs, reconcile by job ID on later executions without a recorded verdict.
-Submit again only on `NotSubmitted`. Defer on `Indeterminate`.
+Submit again only on `NotStarted`. Defer on `Unknown`.
 
 Record success or rejection in a versioned job event under the current claim
 fence. For keyed standalone work this ends execution. For entity jobs keep

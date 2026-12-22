@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome, Label, Never, Nil,
-    Reconciliation, Settled, fx, jobs,
+    EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome, JobStatus, Label, Never, Nil,
+    Settled, fx, jobs,
 };
 
 fn ok<Value, Error: Debug>(result: Result<Value, Error>) -> Value {
@@ -127,7 +127,7 @@ impl Job for BenchJob {
         self.origin
     }
 
-    fn submit(
+    fn perform(
         &self,
         _ctx: &JobContext,
         _input: &(),
@@ -135,12 +135,12 @@ impl Job for BenchJob {
         ready(Ok(JobOutcome::Done(self.amount)))
     }
 
-    fn reconcile(
+    fn check(
         &self,
         _ctx: &JobContext,
         _input: &(),
-    ) -> impl Future<Output = Result<Reconciliation<u64>, JobFailure<Never>>> + Send {
-        ready(Ok(Reconciliation::Settled(self.amount)))
+    ) -> impl Future<Output = Result<JobStatus<u64>, JobFailure<Never>>> + Send {
+        ready(Ok(JobStatus::Completed(self.amount)))
     }
 }
 

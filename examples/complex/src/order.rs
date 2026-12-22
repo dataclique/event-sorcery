@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use event_sorcery::{
     CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchedJob, Effect,
-    EventSourced, Job, JobContext, JobFailure, JobOutcome, Label, Never, Nil, Reconciliation, fx,
+    EventSourced, Job, JobContext, JobFailure, JobOutcome, JobStatus, Label, Never, Nil, fx,
 };
 
 use crate::inventory::Sku;
@@ -173,7 +173,7 @@ impl Job for SendOrderConfirmation {
         self.order
     }
 
-    fn submit(
+    fn perform(
         &self,
         _ctx: &JobContext,
         _input: &Confirmer,
@@ -187,14 +187,14 @@ impl Job for SendOrderConfirmation {
         })
     }
 
-    fn reconcile(
+    fn check(
         &self,
         _ctx: &JobContext,
         _input: &Confirmer,
-    ) -> impl Future<Output = Result<Reconciliation<()>, JobFailure<Never>>> + Send {
+    ) -> impl Future<Output = Result<JobStatus<()>, JobFailure<Never>>> + Send {
         // A duplicate confirmation email is tolerable; treat an unknown fate
         // as settled.
-        ready(Ok(Reconciliation::Settled(())))
+        ready(Ok(JobStatus::Completed(())))
     }
 }
 

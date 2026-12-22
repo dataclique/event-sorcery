@@ -110,7 +110,7 @@ returns a successful verdict to the origin store.
 
 - In `transition`, use the embedded `DispatchedJob` guard to dispatch the job.
   In `initialize`, use `Effect::kickoff` for an initial dispatch.
-- Implement `Job::submit` and `Job::reconcile`. A later claim must determine
+- Implement `Job::perform` and `Job::check`. A later claim must determine
   what happened to the first request before issuing another. Supply the origin
   store and dependencies through `JobInput`.
 - For independent work, implement `StandaloneJob::perform` and enqueue through
@@ -122,7 +122,7 @@ For standalone work whose result must survive a lost response, implement
 `runtime.dispatch::<Receipt>(key, request)` on every retry. Both
 `Dispatch::Created` and `Dispatch::Existing` carry the committed `RecoveredJob`.
 `runtime.load::<Receipt>(&key)` returns `Ok(None)` only for an unknown key.
-`JobStatus` distinguishes pending work, success, rejection and exhaustion.
+`DispatchStatus` distinguishes pending work, success, rejection and exhaustion.
 
 Changing the request for a reserved key returns `DispatchError::Conflict`.
 `DispatchError::Commit` does not prove rollback, and `DispatchError::Load` can
@@ -130,7 +130,7 @@ occur when reading back a committed job. A failed read does not prove absence.
 Keep the original key and request. Retry the same dispatch or load that key
 rather than risk starting a second operation under a new key.
 
-`JobStatus::Exhausted` means the worker stopped trying. It does not establish
+`DispatchStatus::Exhausted` means the worker stopped trying. It does not establish
 rejection or prove that the operation never ran. Reusing the key recovers the
 same job without restarting it. Reconcile the external effect using the saved
 job ID before authorizing replacement work.
@@ -138,7 +138,7 @@ job ID before authorizing replacement work.
 For entity jobs, `DispatchFailure::Rejected` records a business rejection.
 `DispatchFailure::DeadLettered` can mean that a worker submitted the operation
 and crashed before recording its result. Dispatching again from `Failed` gives
-the replacement a new job ID and starts with `submit`, not `reconcile`.
+the replacement a new job ID and starts with `perform`, not `check`.
 Reconcile the previous job ID first or reuse a business operation key that the
 external service deduplicates across dispatches.
 
@@ -165,8 +165,8 @@ reconcile the operation by job ID after exhaustion.
 `Registered<Receipt, Client> => client` with `build_supervised_worker!`. A
 replacement worker can register another handler type for the same payload.
 
-Reconciliation returns `Settled` only for an established outcome. `NotSubmitted`
-permits submission; `Indeterminate` defers it. Duplicate tolerance alone is not
+`Job::check` returns `Completed` only for an established outcome. `NotStarted`
+permits submission; `Unknown` defers it. Duplicate tolerance alone is not
 proof of success. The examples use a simulated notification result, not a
 delivery check.
 

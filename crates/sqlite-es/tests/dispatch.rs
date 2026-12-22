@@ -134,7 +134,7 @@ mod tests {
             self.origin
         }
 
-        fn submit(
+        fn perform(
             &self,
             _ctx: &JobContext,
             calls: &Self::Input,
@@ -154,14 +154,14 @@ mod tests {
             })
         }
 
-        fn reconcile(
+        fn check(
             &self,
             _ctx: &JobContext,
             calls: &Self::Input,
-        ) -> impl Future<Output = Result<Reconciliation<String>, JobFailure<OrderRejected>>> + Send
+        ) -> impl Future<Output = Result<JobStatus<String>, JobFailure<OrderRejected>>> + Send
         {
             calls.lock().unwrap().push("reconcile");
-            ready(Ok(Reconciliation::Settled("reconciled".to_string())))
+            ready(Ok(JobStatus::Completed("reconciled".to_string())))
         }
     }
 

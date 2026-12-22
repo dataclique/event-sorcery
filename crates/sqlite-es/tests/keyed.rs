@@ -10,9 +10,9 @@ mod tests {
     use tokio::{sync::Notify, time::timeout};
 
     use event_sorcery::{
-        Clock, CompactionPolicy, DeadReason, Dispatch, DispatchError, EventBackend, JobClaimResult,
-        JobContext, JobFailure, JobHandler, JobId, JobOutcome, JobRuntime, JobStatus,
-        JobWorkerConfig, KeyedJob, LoadError, Reconciliation, Registered, SchemaTarget,
+        Clock, CompactionPolicy, DeadReason, Dispatch, DispatchError, DispatchStatus, EventBackend,
+        JobClaimResult, JobContext, JobFailure, JobHandler, JobId, JobOutcome, JobRuntime,
+        JobStatus, JobWorkerConfig, KeyedJob, LoadError, Registered, SchemaTarget,
         WorkerSettlementError, build_supervised_worker, plan_test_claim,
     };
     use sqlite_es::{SqliteBackend, testing::create_test_pool};
@@ -56,7 +56,7 @@ mod tests {
             &self,
             _: &Receipt,
             _: &JobContext,
-        ) -> impl Future<Output = Result<Reconciliation<u64>, JobFailure<InvalidReceipt>>> + Send
+        ) -> impl Future<Output = Result<JobStatus<u64>, JobFailure<InvalidReceipt>>> + Send
         {
             forbidden("the first worker must only submit")
         }
@@ -78,10 +78,10 @@ mod tests {
             &self,
             _: &Receipt,
             _: &JobContext,
-        ) -> impl Future<Output = Result<Reconciliation<u64>, JobFailure<InvalidReceipt>>> + Send
+        ) -> impl Future<Output = Result<JobStatus<u64>, JobFailure<InvalidReceipt>>> + Send
         {
             ready(match self.0 {
-                Ok(value) => Ok(Reconciliation::Settled(value)),
+                Ok(value) => Ok(JobStatus::Completed(value)),
                 Err(InvalidReceipt) => Err(JobFailure::Terminal(InvalidReceipt)),
             })
         }
@@ -230,7 +230,7 @@ mod tests {
 
     #[tokio::test]
     async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
-        use JobStatus::{Rejected, Succeeded};
+        use DispatchStatus::{Rejected, Succeeded};
 
         for (verdict, expected) in [
             (Ok(42), Succeeded(42)),
@@ -344,9 +344,8 @@ mod tests {
             &self,
             _: &Candidate,
             _: &JobContext,
-        ) -> impl Future<
-            Output = Result<Reconciliation<serde_json::Value>, JobFailure<InvalidReceipt>>,
-        > + Send {
+        ) -> impl Future<Output = Result<JobStatus<serde_json::Value>, JobFailure<InvalidReceipt>>> + Send
+        {
             forbidden("only the initial claim should run")
         }
     }
@@ -360,19 +359,19 @@ mod tests {
             serde_json::json!({"nested": ["a\0b"]}),
             serde_json::json!({"a\0b": true}),
         ] {
-            check_settlement(value, JobStatus::Pending).await;
+            check_settlement(value, DispatchStatus::Pending).await;
         }
     }
 
     #[tokio::test]
     async fn literal_unicode_escape_survives_settlement() {
         let value = serde_json::json!({"literal": r"\u0000"});
-        check_settlement(value.clone(), JobStatus::Succeeded(value)).await;
+        check_settlement(value.clone(), DispatchStatus::Succeeded(value)).await;
     }
 
     async fn check_settlement(
         value: serde_json::Value,
-        expected: JobStatus<serde_json::Value, InvalidReceipt>,
+        expected: DispatchStatus<serde_json::Value, InvalidReceipt>,
     ) {
         use Event::{Error, Success};
 
@@ -397,7 +396,7 @@ mod tests {
 
         timeout(Duration::from_secs(5), monitor.run_with_signal(async {
             let result = receive.recv().await.unwrap();
-            if matches!(expected, JobStatus::Pending) {
+            if matches!(expected, DispatchStatus::Pending) {
                 let error = result.expect("worker reported success");
                 assert!(matches!(
                     error.downcast_ref::<WorkerSettlementError>(),
@@ -566,7 +565,10 @@ mod tests {
         }
 
         let loaded = runtime.load::<Receipt>(&9).await.unwrap().unwrap();
-        assert_eq!(loaded.status, JobStatus::Exhausted(DeadReason::Abandoned));
+        assert_eq!(
+            loaded.status,
+            DispatchStatus::Exhausted(DeadReason::Abandoned)
+        );
     }
 
     #[tokio::test]
@@ -633,7 +635,7 @@ mod tests {
         let loaded = restarted.load::<Receipt>(&9).await.unwrap().unwrap();
         assert_eq!(loaded.id, original.id);
         assert_eq!(loaded.payload, original.payload);
-        assert_eq!(loaded.status, JobStatus::Pending);
+        assert_eq!(loaded.status, DispatchStatus::Pending);
 
         assert!(matches!(
             restarted.dispatch::<Receipt>(9, 8).await,

@@ -15,7 +15,7 @@ use tokio::{sync::Notify, time::timeout};
 use event_sorcery::{
     Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
     DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobInput, JobOutcome,
-    JobRuntime, JobWorkerConfig, Label, Nil, PersistenceBackend, Reconciliation, StoreBuilder,
+    JobRuntime, JobStatus, JobWorkerConfig, Label, Nil, PersistenceBackend, StoreBuilder,
     build_supervised_worker, fx, jobs,
 };
 use postgr_es::PostgresBackend;
@@ -148,7 +148,7 @@ impl Job for SubmitRequest {
         self.origin
     }
 
-    fn submit(
+    fn perform(
         &self,
         context: &JobContext,
         input: &Self::Input,
@@ -164,19 +164,19 @@ impl Job for SubmitRequest {
         }
     }
 
-    fn reconcile(
+    fn check(
         &self,
         context: &JobContext,
         input: &Self::Input,
-    ) -> impl Future<Output = Result<Reconciliation<u32>, JobFailure<Rejected>>> + Send {
+    ) -> impl Future<Output = Result<JobStatus<u32>, JobFailure<Rejected>>> + Send {
         if input.accepted_job.get() != Some(&context.job_id()) {
-            return ready(Ok(Reconciliation::NotSubmitted));
+            return ready(Ok(JobStatus::NotStarted));
         }
         let prior_checks = input.reconciliations.fetch_add(1, Ordering::Relaxed);
         ready(Ok(if prior_checks == 0 {
-            Reconciliation::Indeterminate(Duration::from_secs(10))
+            JobStatus::Unknown(Duration::from_secs(10))
         } else {
-            Reconciliation::Settled(42)
+            JobStatus::Completed(42)
         }))
     }
 }

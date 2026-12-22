@@ -59,7 +59,7 @@ origin and uses `runtime.enqueue` independently.
 See [main.rs](src/main.rs) for the two worker registrations and
 [support_ticket.rs](src/support_ticket.rs) for command handling.
 
-The example returns `Settled(())` on reconciliation without checking an external
+The example returns `Completed(())` on reconciliation without checking an external
 provider. This simulates success and can confirm work that never ran. For real
-delivery, look up the original request and return `Indeterminate` while its
+delivery, look up the original request and return `Unknown` while its
 outcome is unknown.

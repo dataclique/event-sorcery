@@ -6,7 +6,8 @@ mod tests {
     use sqlx::PgPool;
 
     use event_sorcery::{
-        Dispatch, DispatchError, JobId, JobRuntime, JobStatus, KeyedJob, Never, PersistenceBackend,
+        Dispatch, DispatchError, DispatchStatus, JobId, JobRuntime, KeyedJob, Never,
+        PersistenceBackend,
     };
     use postgr_es::PostgresBackend;
 
@@ -143,7 +144,7 @@ mod tests {
 
         assert_eq!(winner.id, retry.id);
         assert_eq!(winner.payload, retry.payload);
-        assert_eq!(retry.status, JobStatus::Pending);
+        assert_eq!(retry.status, DispatchStatus::Pending);
         let counts: (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM events WHERE aggregate_type = 'job_key'), \
                     (SELECT count(*) FROM events WHERE aggregate_type = 'job'), \

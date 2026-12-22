@@ -22,8 +22,8 @@ use crate::{
     Store, StoreBuilder,
 };
 use crate::{
-    DeadReason, EventBackend, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
-    Reconciliation, UnmaterializedStoreBackend,
+    DeadReason, EventBackend, JobContext, JobFailure, JobId, JobOutcome, JobRuntime, JobStatus,
+    UnmaterializedStoreBackend,
 };
 
 /// An immutable payload generated for a caller-owned operation key.
@@ -57,7 +57,7 @@ pub trait JobHandler<J: KeyedJob>: Send + Sync + 'static {
         &self,
         job: &J,
         ctx: &JobContext,
-    ) -> impl Future<Output = Result<Reconciliation<J::Output>, JobFailure<J::Error>>> + Send;
+    ) -> impl Future<Output = Result<JobStatus<J::Output>, JobFailure<J::Error>>> + Send;
 }
 
 /// Register as `Registered<Payload, Handler> => handler` in `build_supervised_worker!`.
@@ -91,12 +91,12 @@ pub struct RecoveredJob<J: KeyedJob> {
     /// Original generated arguments.
     pub payload: J,
     /// Latest recorded state.
-    pub status: JobStatus<J::Output, J::Error>,
+    pub status: DispatchStatus<J::Output, J::Error>,
 }
 
 /// A typed interpretation of job history.
 #[derive(Debug, PartialEq, Eq)]
-pub enum JobStatus<Output, Error> {
+pub enum DispatchStatus<Output, Error> {
     /// No final result yet.
     Pending,
     /// Successfully completed, including unit and nullable outputs.
@@ -489,7 +489,7 @@ fn decode_history<J: KeyedJob>(
         })?;
 
     let status = match last {
-        None => JobStatus::Pending,
+        None => DispatchStatus::Pending,
         Some((sequence, event)) => decode_status::<J>(id, sequence, event)?,
     };
 
@@ -507,12 +507,12 @@ fn decode_status<J: KeyedJob>(
     id: JobId,
     sequence: usize,
     event: JobEvent,
-) -> Result<JobStatus<J::Output, J::Error>, LoadError> {
+) -> Result<DispatchStatus<J::Output, J::Error>, LoadError> {
+    use DispatchStatus::{Exhausted, Pending, Rejected, Succeeded};
     use JobEvent::{
         Claimed, Completed, Dead, Enqueued, LeaseRenewed, Rescheduled, RetryScheduled,
         VerdictSealed,
     };
-    use JobStatus::{Exhausted, Pending, Rejected, Succeeded};
     use LoadError::{DecodeRejection, DecodeSuccess, InvalidTransition, MissingVerdict};
     use Verdict::Success;
 
@@ -565,16 +565,16 @@ impl<Payload: KeyedJob, Handler: JobHandler<Payload>> WorkerJob<Self>
         handler: Arc<Handler>,
     ) -> Result<JobOutcome<()>, JobFailure<Self::Error>> {
         use JobOutcome::{Defer, Done};
-        use Reconciliation::{Indeterminate, NotSubmitted, Settled};
+        use JobStatus::{Completed, NotStarted, Unknown};
 
         let execution = ctx.handler_context();
         let outcome = if ctx.is_first_execution() {
             handler.submit(&self.0, &execution).await
         } else {
             match handler.reconcile(&self.0, &execution).await {
-                Ok(Settled(output)) => Ok(Done(output)),
-                Ok(Indeterminate(delay)) => Ok(Defer(delay)),
-                Ok(NotSubmitted) => handler.submit(&self.0, &execution).await,
+                Ok(Completed(output)) => Ok(Done(output)),
+                Ok(Unknown(delay)) => Ok(Defer(delay)),
+                Ok(NotStarted) => handler.submit(&self.0, &execution).await,
                 Err(error) => Err(error),
             }
         };
@@ -644,8 +644,8 @@ mod tests {
         let (pending, _) = decode_history::<Export>(&key, id, events[..2].to_vec()).unwrap();
         let (complete, request) = decode_history::<Export>(&key, id, events).unwrap();
 
-        assert_eq!(pending.status, JobStatus::Pending);
-        assert_eq!(complete.status, JobStatus::Succeeded(String::new()));
+        assert_eq!(pending.status, DispatchStatus::Pending);
+        assert_eq!(complete.status, DispatchStatus::Succeeded(String::new()));
         assert_eq!(
             (complete.id, complete.payload, request),
             (id, Export(23), 7)
