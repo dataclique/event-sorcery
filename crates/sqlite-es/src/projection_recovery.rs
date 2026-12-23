@@ -4,9 +4,12 @@ use futures_util::future::BoxFuture;
 use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
 use std::num::NonZeroU64;
 
+use event_sorcery::{
+    EventSourced, MaterializedViewError, MaterializedViewReplay,
+    validate_materialized_view_recovery,
+};
 use event_sorcery_core::{
-    MaterializedViewRecoveryMode, MaterializedViewRecoveryStorage, MaterializedViewReplayRow,
-    SnapshotHistory, Table,
+    MaterializedViewRecoveryMode, MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 
 /// SQLite projection recovery over a borrowed connection.
@@ -38,7 +41,52 @@ where
     Ok(())
 }
 
-impl MaterializedViewRecoveryStorage for SqliteMaterializedViewRecovery<'_> {
+impl SqliteMaterializedViewRecovery<'_> {
+    /// Replays materialized state on this borrowed connection without committing.
+    ///
+    /// # Errors
+    ///
+    /// Rejects compactable entities and rebuilds with unproven snapshot history
+    /// before modifying the view. Preserves database, payload-decoding, and
+    /// lifecycle failures.
+    pub async fn recover<Entity: EventSourced<Materialized = Table>>(
+        &mut self,
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<(), MaterializedViewError<Entity>> {
+        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
+
+        let aggregate_type = Entity::AGGREGATE_TYPE;
+        let histories = match mode {
+            RebuildAll => self.snapshot_histories(aggregate_type, None).await?,
+            RebuildOne { aggregate_id } => {
+                self.snapshot_histories(aggregate_type, Some(aggregate_id))
+                    .await?
+            }
+            CatchUp | CatchUpOne { .. } => Vec::new(),
+        };
+
+        validate_materialized_view_recovery::<Entity>(&histories)?;
+
+        let table = Entity::MATERIALIZED_VIEW;
+        self.reset(table, mode).await?;
+        let streams = self.streams(table, aggregate_type, mode).await?;
+
+        for stream in streams {
+            let aggregate_id = stream.aggregate_id.clone();
+            let maximum_sequence = stream.maximum_sequence;
+            let (replay, after) = MaterializedViewReplay::<Entity>::start(stream);
+            let events = self
+                .events(aggregate_type, &aggregate_id, after, maximum_sequence)
+                .await?;
+
+            let payload = replay.finish(events)?;
+            self.save(table, &aggregate_id, maximum_sequence, &payload)
+                .await?;
+        }
+
+        Ok(())
+    }
+
     async fn snapshot_histories(
         &mut self,
         aggregate_type: &str,

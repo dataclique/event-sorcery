@@ -7,8 +7,8 @@ use sqlx::{Arguments, AssertSqlSafe, PgPool, Postgres, QueryBuilder};
 use std::ops::ControlFlow;
 
 use event_sorcery::{
-    Column, EngineError, EventSourced, MaterializedViewError, MaterializedViewRecoveryMode,
-    NativeMaterializedViewBackend, Table, ViewBackend, ViewUpdateError, recover_materialized_view,
+    Column, EngineError, EventSourced, MaterializedViewError, MaterializedViewRecoveryMode, Table,
+    ViewBackend, ViewUpdateError,
 };
 use indexed_query::{IndexedView, Order, Predicate, ProjectionQueryError, Value};
 
@@ -24,6 +24,139 @@ impl ViewBackend for PostgresViewBackend {
     where
         ViewState: View<AggregateType> + Clone + 'static,
         AggregateType: Aggregate + 'static;
+
+    type Source = PgPool;
+
+    type Database = Postgres;
+
+    fn repository<ViewState, AggregateType>(
+        source: PgPool,
+        Table(table): Table,
+    ) -> Self::Repo<ViewState, AggregateType>
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static,
+    {
+        PostgresViewRepository::new(source, table)
+    }
+
+    fn source<ViewState, AggregateType>(
+        repository: &Self::Repo<ViewState, AggregateType>,
+    ) -> &PgPool
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static,
+    {
+        repository.as_ref()
+    }
+
+    async fn rows(
+        source: &PgPool,
+        Table(table): Table,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        let table = resolved_view_table(source, table).await?;
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT view_id, payload::text
+             FROM {table}
+             ORDER BY view_id ASC"
+        )))
+        .fetch_all(source)
+        .await
+    }
+
+    async fn filter<Entity, Value>(
+        source: &PgPool,
+        Table(table): Table,
+        column: Column,
+        value: &Value,
+    ) -> Result<Vec<(String, String)>, MaterializedViewError<Entity>>
+    where
+        Entity: EventSourced,
+        for<'query> &'query Value: sqlx::Encode<'query, Postgres>,
+        Value: sqlx::Type<Postgres> + Send + Sync,
+    {
+        let Column(column_name) = &column;
+        let mut transaction = source
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+
+        let quoted_table = if table == "job_queue_projection" {
+            let schema = crate::committed_feed::storage_schema(&mut transaction).await?;
+            crate::projection_recovery::view_table(&schema, table)
+        } else {
+            indexed_query::quote_identifier(table)
+        };
+
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_attribute
+             WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped)",
+        )
+        .bind(&quoted_table)
+        .bind(column_name)
+        .fetch_one(&mut *transaction)
+        .await?;
+
+        if !exists {
+            return Err(MaterializedViewError::ColumnNotFound {
+                column,
+                table: table.to_string(),
+            });
+        }
+
+        let quoted_column = indexed_query::quote_identifier(column_name);
+        let has_values: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM {quoted_table} WHERE {quoted_column} IS NOT NULL)"
+        )))
+        .fetch_one(&mut *transaction)
+        .await?;
+
+        if !has_values {
+            let row_count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {quoted_table}"
+            )))
+            .fetch_one(&mut *transaction)
+            .await?;
+
+            if row_count > 0 {
+                return Err(MaterializedViewError::StaleColumn {
+                    column,
+                    table: table.to_string(),
+                    row_count,
+                });
+            }
+        }
+
+        let matches = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT view_id, payload::text FROM {quoted_table}
+             WHERE {quoted_column} = $1 ORDER BY view_id"
+        )))
+        .bind(value)
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+        Ok(matches)
+    }
+
+    async fn recover<Entity>(
+        source: &PgPool,
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<(), MaterializedViewError<Entity>>
+    where
+        Entity: EventSourced<Materialized = Table>,
+    {
+        let mut transaction = source.begin().await?;
+        let schema = crate::committed_feed::storage_schema(&mut transaction).await?;
+        {
+            let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
+                connection: &mut transaction,
+                schema: &schema,
+            };
+            storage.recover::<Entity>(mode).await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
 
     async fn try_update<ViewState, AggregateType, Skip>(
         repository: &Self::Repo<ViewState, AggregateType>,
@@ -163,133 +296,6 @@ where
         if result.rows_affected() == 0 {
             return Err(PersistenceError::OptimisticLockError);
         }
-        Ok(())
-    }
-}
-
-impl NativeMaterializedViewBackend for PostgresViewBackend {
-    type Source = PgPool;
-    type Database = Postgres;
-
-    fn repository<ViewState, AggregateType>(
-        source: PgPool,
-        Table(table): Table,
-    ) -> Self::Repo<ViewState, AggregateType>
-    where
-        ViewState: View<AggregateType> + Clone + 'static,
-        AggregateType: Aggregate + 'static,
-    {
-        PostgresViewRepository::new(source, table)
-    }
-
-    fn source<ViewState, AggregateType>(
-        repository: &Self::Repo<ViewState, AggregateType>,
-    ) -> &PgPool
-    where
-        ViewState: View<AggregateType> + Clone + 'static,
-        AggregateType: Aggregate + 'static,
-    {
-        repository.as_ref()
-    }
-
-    async fn rows(
-        source: &PgPool,
-        Table(table): Table,
-    ) -> Result<Vec<(String, String)>, sqlx::Error> {
-        let table = resolved_view_table(source, table).await?;
-        sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT view_id, payload::text
-             FROM {table}
-             ORDER BY view_id ASC"
-        )))
-        .fetch_all(source)
-        .await
-    }
-
-    async fn filter<Entity, Value>(
-        source: &PgPool,
-        Table(table): Table,
-        column: Column,
-        value: &Value,
-    ) -> Result<Vec<(String, String)>, MaterializedViewError<Entity>>
-    where
-        Entity: EventSourced,
-        for<'query> &'query Value: sqlx::Encode<'query, Postgres>,
-        Value: sqlx::Type<Postgres> + Send + Sync,
-    {
-        let Column(column_name) = &column;
-        let mut transaction = source
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
-        let quoted_table = if table == "job_queue_projection" {
-            let schema = crate::committed_feed::storage_schema(&mut transaction).await?;
-            crate::projection_recovery::view_table(&schema, table)
-        } else {
-            indexed_query::quote_identifier(table)
-        };
-
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_attribute
-             WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped)",
-        )
-        .bind(&quoted_table)
-        .bind(column_name)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if !exists {
-            return Err(MaterializedViewError::ColumnNotFound {
-                column,
-                table: table.to_string(),
-            });
-        }
-        let quoted_column = indexed_query::quote_identifier(column_name);
-        let has_values: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM {quoted_table} WHERE {quoted_column} IS NOT NULL)"
-        )))
-        .fetch_one(&mut *transaction)
-        .await?;
-        if !has_values {
-            let row_count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM {quoted_table}"
-            )))
-            .fetch_one(&mut *transaction)
-            .await?;
-            if row_count > 0 {
-                return Err(MaterializedViewError::StaleColumn {
-                    column,
-                    table: table.to_string(),
-                    row_count,
-                });
-            }
-        }
-        let matches = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT view_id, payload::text FROM {quoted_table}
-             WHERE {quoted_column} = $1 ORDER BY view_id"
-        )))
-        .bind(value)
-        .fetch_all(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(matches)
-    }
-
-    async fn recover<Entity>(
-        source: &PgPool,
-        mode: &MaterializedViewRecoveryMode,
-    ) -> Result<(), MaterializedViewError<Entity>>
-    where
-        Entity: EventSourced<Materialized = Table>,
-    {
-        let mut transaction = source.begin().await?;
-        let schema = crate::committed_feed::storage_schema(&mut transaction).await?;
-        {
-            let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
-                connection: &mut transaction,
-                schema: &schema,
-            };
-            recover_materialized_view::<Entity>(&mut storage, mode).await?;
-        }
-        transaction.commit().await?;
         Ok(())
     }
 }

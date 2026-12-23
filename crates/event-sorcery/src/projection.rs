@@ -120,7 +120,7 @@ pub struct MaterializedView<Entity: EventSourced, Backend: ViewBackend> {
 impl<Entity, Backend> MaterializedView<Entity, Backend>
 where
     Entity: EventSourced<Materialized = Table>,
-    Backend: crate::NativeMaterializedViewBackend,
+    Backend: ViewBackend,
 {
     /// Constructs a native projection without applying migrations or recording schema.
     pub fn with_backend(source: Backend::Source) -> Self {
@@ -330,7 +330,7 @@ pub(crate) struct ProjectionQuery<Entity: EventSourced, Backend: ViewBackend> {
 impl<Entity, Backend> Query<Lifecycle<Entity>> for ProjectionQuery<Entity, Backend>
 where
     Entity: EventSourced<Materialized = Table> + 'static,
-    Backend: crate::NativeMaterializedViewBackend,
+    Backend: ViewBackend,
     <Entity::Id as FromStr>::Err: Debug,
 {
     async fn dispatch(&self, aggregate_id: &str, events: &[EventEnvelope<Lifecycle<Entity>>]) {
@@ -682,6 +682,61 @@ mod tests {
         where
             View: cqrs_es::View<Agg> + Clone + 'static,
             Agg: cqrs_es::Aggregate + 'static;
+        type Source = ();
+
+        type Database = sqlx::Any;
+
+        fn repository<ViewState, AggregateType>(
+            (): (),
+            _table: Table,
+        ) -> Self::Repo<ViewState, AggregateType>
+        where
+            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
+            AggregateType: cqrs_es::Aggregate + 'static,
+        {
+            InMemoryRepo::with(vec![])
+        }
+
+        fn source<ViewState, AggregateType>(
+            _repository: &Self::Repo<ViewState, AggregateType>,
+        ) -> &()
+        where
+            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
+            AggregateType: cqrs_es::Aggregate + 'static,
+        {
+            &()
+        }
+
+        fn rows(
+            _source: &(),
+            _table: Table,
+        ) -> impl Future<Output = Result<Vec<(String, String)>, sqlx::Error>> + Send {
+            ready(Ok(vec![]))
+        }
+
+        fn filter<Entity, Value>(
+            _source: &(),
+            _table: Table,
+            _column: Column,
+            _value: &Value,
+        ) -> impl Future<Output = Result<Vec<(String, String)>, MaterializedViewError<Entity>>> + Send
+        where
+            Entity: EventSourced,
+            for<'query> &'query Value: sqlx::Encode<'query, Self::Database>,
+            Value: sqlx::Type<Self::Database> + Send + Sync,
+        {
+            ready(Ok(vec![]))
+        }
+
+        fn recover<Entity>(
+            _source: &(),
+            _mode: &crate::MaterializedViewRecoveryMode,
+        ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
+        where
+            Entity: EventSourced<Materialized = Table>,
+        {
+            ready(Ok(()))
+        }
     }
 
     type TestInMemoryRepo = InMemoryRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
@@ -799,6 +854,61 @@ mod tests {
         where
             View: cqrs_es::View<Agg> + Clone + 'static,
             Agg: cqrs_es::Aggregate + 'static;
+        type Source = ();
+
+        type Database = sqlx::Any;
+
+        fn repository<ViewState, AggregateType>(
+            (): (),
+            _table: Table,
+        ) -> Self::Repo<ViewState, AggregateType>
+        where
+            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
+            AggregateType: cqrs_es::Aggregate + 'static,
+        {
+            ConflictingRepo::new(0)
+        }
+
+        fn source<ViewState, AggregateType>(
+            _repository: &Self::Repo<ViewState, AggregateType>,
+        ) -> &()
+        where
+            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
+            AggregateType: cqrs_es::Aggregate + 'static,
+        {
+            &()
+        }
+
+        fn rows(
+            _source: &(),
+            _table: Table,
+        ) -> impl Future<Output = Result<Vec<(String, String)>, sqlx::Error>> + Send {
+            ready(Ok(vec![]))
+        }
+
+        fn filter<Entity, Value>(
+            _source: &(),
+            _table: Table,
+            _column: Column,
+            _value: &Value,
+        ) -> impl Future<Output = Result<Vec<(String, String)>, MaterializedViewError<Entity>>> + Send
+        where
+            Entity: EventSourced,
+            for<'query> &'query Value: sqlx::Encode<'query, Self::Database>,
+            Value: sqlx::Type<Self::Database> + Send + Sync,
+        {
+            ready(Ok(vec![]))
+        }
+
+        fn recover<Entity>(
+            _source: &(),
+            _mode: &crate::MaterializedViewRecoveryMode,
+        ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
+        where
+            Entity: EventSourced<Materialized = Table>,
+        {
+            ready(Ok(()))
+        }
     }
 
     type TestConflictingRepo = ConflictingRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
@@ -989,6 +1099,72 @@ mod tests {
         where
             View: cqrs_es::View<Agg> + Clone + 'static,
             Agg: cqrs_es::Aggregate + 'static;
+        type Source = AtomicU32;
+
+        type Database = sqlx::Any;
+
+        fn repository<ViewState, AggregateType>(
+            recoveries: Self::Source,
+            _table: Table,
+        ) -> Self::Repo<ViewState, AggregateType>
+        where
+            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
+            AggregateType: Aggregate + 'static,
+        {
+            BusyRepo {
+                recoveries,
+                ..BusyRepo::new(0)
+            }
+        }
+
+        fn source<ViewState, AggregateType>(
+            repository: &Self::Repo<ViewState, AggregateType>,
+        ) -> &Self::Source
+        where
+            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
+            AggregateType: Aggregate + 'static,
+        {
+            &repository.recoveries
+        }
+
+        fn rows(
+            _source: &Self::Source,
+            _table: Table,
+        ) -> impl Future<Output = Result<Vec<(String, String)>, sqlx::Error>> + Send {
+            poll_fn(|_| unreachable!("gap recovery does not scan materialized views"))
+        }
+
+        fn filter<Entity, Value>(
+            _source: &Self::Source,
+            _table: Table,
+            _column: Column,
+            _value: &Value,
+        ) -> impl Future<Output = Result<Vec<(String, String)>, MaterializedViewError<Entity>>> + Send
+        where
+            Entity: EventSourced,
+            for<'query> &'query Value: sqlx::Encode<'query, Self::Database>,
+            Value: sqlx::Type<Self::Database> + Send + Sync,
+        {
+            poll_fn(|_| unreachable!("gap recovery does not filter materialized views"))
+        }
+
+        fn recover<Entity>(
+            recoveries: &Self::Source,
+            mode: &crate::MaterializedViewRecoveryMode,
+        ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
+        where
+            Entity: EventSourced<Materialized = Table>,
+        {
+            poll_fn(move |_| {
+                assert!(
+                    matches!(mode, crate::MaterializedViewRecoveryMode::CatchUpOne { aggregate_id } if aggregate_id == "id-1")
+                );
+                recoveries.fetch_add(1, Ordering::SeqCst);
+                // A storage failure leaves the gap unresolved, so processing another
+                // envelope would request catch-up again.
+                Poll::Ready(Err(sqlx::Error::PoolClosed.into()))
+            })
+        }
 
         fn is_retryable_error(error: &(dyn std::error::Error + 'static)) -> bool {
             matches!(error.downcast_ref::<PersistenceError>(), Some(PersistenceError::ConnectionError(source)) if matches!(source.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(database)) if database.try_downcast_ref::<TestBusyDatabaseError>().is_some()))
@@ -1072,74 +1248,6 @@ mod tests {
                 name: "original".to_string(),
             })
         );
-    }
-
-    impl crate::NativeMaterializedViewBackend for BusyViewBackend {
-        type Source = AtomicU32;
-        type Database = sqlx::Any;
-
-        fn repository<ViewState, AggregateType>(
-            recoveries: Self::Source,
-            _table: Table,
-        ) -> Self::Repo<ViewState, AggregateType>
-        where
-            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
-            AggregateType: Aggregate + 'static,
-        {
-            BusyRepo {
-                recoveries,
-                ..BusyRepo::new(0)
-            }
-        }
-
-        fn source<ViewState, AggregateType>(
-            repository: &Self::Repo<ViewState, AggregateType>,
-        ) -> &Self::Source
-        where
-            ViewState: cqrs_es::View<AggregateType> + Clone + 'static,
-            AggregateType: Aggregate + 'static,
-        {
-            &repository.recoveries
-        }
-
-        fn rows(
-            _source: &Self::Source,
-            _table: Table,
-        ) -> impl Future<Output = Result<Vec<(String, String)>, sqlx::Error>> + Send {
-            poll_fn(|_| unreachable!("gap recovery does not scan materialized views"))
-        }
-
-        fn filter<Entity, Value>(
-            _source: &Self::Source,
-            _table: Table,
-            _column: Column,
-            _value: &Value,
-        ) -> impl Future<Output = Result<Vec<(String, String)>, MaterializedViewError<Entity>>> + Send
-        where
-            Entity: EventSourced,
-            for<'query> &'query Value: sqlx::Encode<'query, Self::Database>,
-            Value: sqlx::Type<Self::Database> + Send + Sync,
-        {
-            poll_fn(|_| unreachable!("gap recovery does not filter materialized views"))
-        }
-
-        fn recover<Entity>(
-            recoveries: &Self::Source,
-            mode: &crate::MaterializedViewRecoveryMode,
-        ) -> impl Future<Output = Result<(), MaterializedViewError<Entity>>> + Send
-        where
-            Entity: EventSourced<Materialized = Table>,
-        {
-            poll_fn(move |_| {
-                assert!(
-                    matches!(mode, crate::MaterializedViewRecoveryMode::CatchUpOne { aggregate_id } if aggregate_id == "id-1")
-                );
-                recoveries.fetch_add(1, Ordering::SeqCst);
-                // A storage failure leaves the gap unresolved, so processing another
-                // envelope would request catch-up again.
-                Poll::Ready(Err(sqlx::Error::PoolClosed.into()))
-            })
-        }
     }
 
     #[tokio::test(start_paused = true)]

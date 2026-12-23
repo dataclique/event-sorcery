@@ -1,15 +1,14 @@
 //! Shared replay and publication for deterministic projections.
 
+use cqrs_es::persist::SerializedEvent;
 use serde_json::Value;
-use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use thiserror::Error;
 use ulid::Ulid;
 
-pub use crate::dependency_decoder::DecodeDependencies;
 use crate::{
-    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
-    DependencyDecodeError, DependencyDecoder, FeedGeneration, HistoryFault, Projection,
+    CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, DependencyDecodeError,
+    DependencyDecoder, FeedGeneration, HistoryFault, Projection,
 };
 
 /// Failure while reading, decoding, or applying committed events.
@@ -148,55 +147,6 @@ impl From<&PublishedRow> for PublishedCheckpoint {
     }
 }
 
-/// Storage bound to one registered instance.
-///
-/// Reads validate the registration before the row. The adapter must bind the
-/// executable definition to the registered schema version and configuration revision.
-/// Publication atomically checks the token, row fence, active feed generation and
-/// checkpoint non-regression before writing. Matching the saved row's generation
-/// alone cannot detect a replaced feed.
-pub trait CatchUpStorage: Sync {
-    /// Adapter-specific registration, storage, or publication failure.
-    type Error: std::error::Error + Send + Sync;
-
-    /// Read the active registration and its row consistently; `None` means no row.
-    fn load(
-        &self,
-        token: RegistrationToken,
-    ) -> impl Future<Output = Result<Option<PublishedRow>, Self::Error>> + Send;
-
-    /// Read the same registration and row metadata as `load`, without requiring
-    /// rebuild to use the old payload. `None` means no row. Implementations may
-    /// override this default to skip decoding the payload.
-    fn load_checkpoint(
-        &self,
-        token: RegistrationToken,
-    ) -> impl Future<Output = Result<Option<PublishedCheckpoint>, Self::Error>> + Send {
-        async move {
-            Ok(self
-                .load(token)
-                .await?
-                .as_ref()
-                .map(PublishedCheckpoint::from))
-        }
-    }
-
-    /// Publish one complete catch-up page or rebuild candidate atomically.
-    ///
-    /// Every committed publication must persist a fresh write version, even if its
-    /// acknowledgement is lost or its checkpoint is unchanged. Return the new
-    /// version only after confirming the commit.
-    /// Report an unknown commit outcome separately from a rejection or conflict.
-    /// Dropping this future before commit must leave the row unchanged. Dropping
-    /// it during commit may leave the full publication durable; reread before retrying.
-    fn publish(
-        &self,
-        token: RegistrationToken,
-        fence: RowFence,
-        candidate: Candidate,
-    ) -> impl Future<Output = Result<WriteVersion, Self::Error>> + Send;
-}
-
 /// Failure of an adapter's bounded catch-up or rebuild operation.
 #[derive(Debug, Error)]
 pub enum CatchUpError<ReaderError, StorageError, FoldError> {
@@ -226,162 +176,379 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     Publish(#[source] StorageError),
 }
 
-/// Resume a registered instance through one captured feed boundary.
+/// One bounded page read requested by [`ReplayDriver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRequest {
+    /// Last validated position, or `None` at genesis.
+    pub after: Option<CommittedPosition>,
+    /// Inclusive captured boundary for this operation.
+    pub through: CommittedPosition,
+    /// Maximum references to fetch in this page.
+    pub limit: NonZeroUsize,
+}
+
+/// Next action required from the storage adapter during catch-up or rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayStep {
+    /// Read one bounded page of committed event references.
+    ReadPage(PageRequest),
+    /// Atomically publish the candidate state under the observed row fence.
+    Publish {
+        /// Row version observed before this publication unit.
+        fence: RowFence,
+        /// Candidate checkpoint and reloadable JSON payload.
+        candidate: Candidate,
+    },
+    /// Replay reached the captured boundary; return the durable published row.
+    Complete(PublishedRow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayMode {
+    CatchUp,
+    Rebuild,
+}
+
+/// Sans-I/O state machine for bounded projection catch-up and rebuild.
 ///
-/// The adapter must verify that `model` and `decoder` match the schema version
-/// and configuration revision identified by `token`. This function does not
-/// verify that binding.
+/// The adapter verifies registration and configuration, reads the initial row
+/// (or checkpoint) and feed head, constructs a driver via [`Self::catch_up`]
+/// or [`Self::rebuild`], and drives [`Self::next_step`] until
+/// [`ReplayStep::Complete`].
 ///
-/// Each complete page is published separately; a failure stops the operation without
-/// retrying an unconfirmed publication. Invoke again to reread durable state.
-/// Each published page must end in a payload that round-trips through JSON.
-/// Changing the page limit changes which prefixes must satisfy this check.
-/// Payload equality must include all state observable by future folds.
-pub async fn catch_up<Reader, Store, Model>(
-    reader: &Reader,
-    storage: &Store,
-    token: RegistrationToken,
-    model: &Model,
-    decoder: &DependencyDecoder<Model::Dependencies>,
+/// The entry point is available to adapter crates in normal builds:
+///
+/// ```
+/// use event_sorcery::projection_processor::ReplayDriver;
+/// ```
+pub struct ReplayDriver<'a, Model: Projection> {
+    mode: ReplayMode,
+    boundary: ReplayBoundary,
+    model: &'a Model,
+    decoder: &'a DependencyDecoder<Model::Dependencies>,
     limit: NonZeroUsize,
-) -> Result<PublishedRow, CatchUpError<Reader::Error, Store::Error, Model::Error>>
-where
-    Reader: CommittedEventReader + Sync,
-    Store: CatchUpStorage,
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-    Model::Payload: PartialEq,
-{
-    let mut row = storage.load(token).await.map_err(CatchUpError::Load)?;
-    let head = reader.committed_head().await?;
-    let ReplayBoundary {
-        generation,
-        through,
-    } = ReplayBoundary::new(head, row.as_ref().map(PublishedCheckpoint::from))
-        .ok_or(CatchUpError::IncompatibleCheckpoint)?;
+    row: Option<PublishedRow>,
+    fence: RowFence,
+    checkpoint: Option<CommittedPosition>,
+    payload: Model::Payload,
+    validated_tail: bool,
+    pending_publish: Option<Candidate>,
+}
 
-    let mut checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
-    let mut payload = row
-        .as_ref()
-        .map_or_else(
-            || Ok(Model::Payload::default()),
-            |row| serde_json::from_value(row.state.payload.clone()),
-        )
-        .map_err(CatchUpError::DecodePayload)?;
+impl<'a, Model: Projection> ReplayDriver<'a, Model> {
+    /// Start a bounded catch-up from the loaded row through `head`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a row whose generation or checkpoint is incompatible with
+    /// `head`, or a saved JSON payload that cannot decode into `Model::Payload`.
+    pub fn catch_up<ReaderError, StorageError>(
+        row: Option<PublishedRow>,
+        head: CommittedHead,
+        model: &'a Model,
+        decoder: &'a DependencyDecoder<Model::Dependencies>,
+        limit: NonZeroUsize,
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+        let boundary = ReplayBoundary::new(head, row.as_ref().map(PublishedCheckpoint::from))
+            .ok_or(CatchUpError::IncompatibleCheckpoint)?;
 
-    loop {
-        if let Some(through) = through {
-            let page =
-                replay_page(reader, model, decoder, checkpoint, through, limit, payload).await?;
-            let Some(page) = page else {
-                return row.ok_or(CatchUpError::IncompatibleCheckpoint);
-            };
-            checkpoint = Some(page.checkpoint);
-            payload = page.payload;
-        } else if let Some(row) = row {
-            return Ok(row);
-        }
-
-        let state = Candidate {
-            generation,
-            checkpoint,
-            payload: encode_reloadable_payload(&payload)?,
-        };
+        let checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
+        let payload = row
+            .as_ref()
+            .map_or_else(
+                || Ok(Model::Payload::default()),
+                |row| serde_json::from_value(row.state.payload.clone()),
+            )
+            .map_err(CatchUpError::DecodePayload)?;
 
         let fence = row
             .as_ref()
             .map_or(RowFence::Absent, |row| RowFence::At(row.version));
 
-        let version = storage
-            .publish(token, fence, state.clone())
-            .await
-            .map_err(CatchUpError::Publish)?;
+        Ok(Self {
+            mode: ReplayMode::CatchUp,
+            boundary,
+            model,
+            decoder,
+            limit,
+            row,
+            fence,
+            checkpoint,
+            payload,
+            validated_tail: false,
+            pending_publish: None,
+        })
+    }
 
-        let published = PublishedRow { version, state };
-        if checkpoint == through {
-            return Ok(published);
+    /// Start a rebuild from genesis through `head`, keeping `original` as the
+    /// publication fence without decoding its payload.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a saved checkpoint whose generation or position is incompatible
+    /// with `head`.
+    pub fn rebuild<ReaderError, StorageError>(
+        original: Option<PublishedCheckpoint>,
+        head: CommittedHead,
+        model: &'a Model,
+        decoder: &'a DependencyDecoder<Model::Dependencies>,
+        limit: NonZeroUsize,
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+        let boundary =
+            ReplayBoundary::new(head, original).ok_or(CatchUpError::IncompatibleCheckpoint)?;
+
+        let fence = original.map_or(RowFence::Absent, |row| RowFence::At(row.version));
+
+        Ok(Self {
+            mode: ReplayMode::Rebuild,
+            boundary,
+            model,
+            decoder,
+            limit,
+            row: None,
+            fence,
+            checkpoint: None,
+            payload: Model::Payload::default(),
+            validated_tail: false,
+            pending_publish: None,
+        })
+    }
+
+    /// Return the next I/O action required from the storage adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatchUpError::EncodePayload`] or [`CatchUpError::LossyPayload`]
+    /// if the candidate payload fails the JSON round-trip check.
+    pub fn next_step<ReaderError, StorageError>(
+        &mut self,
+    ) -> Result<ReplayStep, CatchUpError<ReaderError, StorageError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
+        if let Some(candidate) = &self.pending_publish {
+            return Ok(ReplayStep::Publish {
+                fence: self.fence,
+                candidate: candidate.clone(),
+            });
         }
-        row = Some(published);
+
+        match self.mode {
+            ReplayMode::CatchUp => {
+                if let Some(through) = self.boundary.through {
+                    if self.validated_tail {
+                        return self
+                            .row
+                            .clone()
+                            .map(ReplayStep::Complete)
+                            .ok_or(CatchUpError::IncompatibleCheckpoint);
+                    }
+
+                    Ok(ReplayStep::ReadPage(PageRequest {
+                        after: self.checkpoint,
+                        through,
+                        limit: self.limit,
+                    }))
+                } else if let Some(row) = &self.row {
+                    Ok(ReplayStep::Complete(row.clone()))
+                } else {
+                    let candidate = Candidate {
+                        generation: self.boundary.generation,
+                        checkpoint: None,
+                        payload: encode_reloadable_payload(&self.payload)?,
+                    };
+
+                    self.pending_publish = Some(candidate.clone());
+                    Ok(ReplayStep::Publish {
+                        fence: self.fence,
+                        candidate,
+                    })
+                }
+            }
+            ReplayMode::Rebuild => {
+                if let Some(row) = &self.row {
+                    return Ok(ReplayStep::Complete(row.clone()));
+                }
+
+                if let Some(through) = self.boundary.through
+                    && self.checkpoint != Some(through)
+                {
+                    return Ok(ReplayStep::ReadPage(PageRequest {
+                        after: self.checkpoint,
+                        through,
+                        limit: self.limit,
+                    }));
+                }
+
+                let candidate = Candidate {
+                    generation: self.boundary.generation,
+                    checkpoint: self.boundary.through,
+                    payload: encode_reloadable_payload(&self.payload)?,
+                };
+
+                self.pending_publish = Some(candidate.clone());
+                Ok(ReplayStep::Publish {
+                    fence: self.fence,
+                    candidate,
+                })
+            }
+        }
+    }
+
+    /// Validate a page returned by the feed reader and begin folding its envelopes.
+    ///
+    /// Returns `Ok(None)` when catch-up validated an already-current nonempty
+    /// boundary (empty page with `after == Some(through)`).
+    ///
+    /// # Errors
+    ///
+    /// Rejects an empty page before `through` or out-of-order/out-of-bounds
+    /// page references.
+    pub fn begin_page<ReaderError>(
+        &mut self,
+        request: PageRequest,
+        page: Vec<CommittedEventRef>,
+    ) -> Result<Option<PageFold<'_, 'a, Model>>, ReplayError<ReaderError, Model::Error>> {
+        let through = request.through;
+        if self.boundary.through != Some(through) || request.after != self.checkpoint {
+            return Err(ReplayError::Page {
+                through,
+                source: HistoryFault::InvalidMetadata.into(),
+            });
+        }
+
+        let Some(last) = page.last() else {
+            if self.mode == ReplayMode::CatchUp && self.checkpoint == Some(through) {
+                self.validated_tail = true;
+                return Ok(None);
+            }
+
+            return Err(ReplayError::Page {
+                through,
+                source: HistoryFault::MissingReference(through).into(),
+            });
+        };
+
+        let mut previous = self.checkpoint;
+        for reference in &page {
+            let position = reference.position;
+            if !position.is_at_or_before(through)
+                || previous
+                    .is_some_and(|prior| prior == position || !prior.is_at_or_before(position))
+            {
+                return Err(ReplayError::Page {
+                    through,
+                    source: HistoryFault::InvalidMetadata.into(),
+                });
+            }
+            previous = Some(position);
+        }
+
+        let last_position = last.position;
+        let payload = std::mem::take(&mut self.payload);
+        Ok(Some(PageFold {
+            driver: self,
+            page,
+            index: 0,
+            last_position,
+            payload,
+        }))
+    }
+
+    /// Record a confirmed publication and advance the row fence.
+    pub fn confirm_published(&mut self, version: WriteVersion) {
+        if let Some(state) = self.pending_publish.take() {
+            let published = PublishedRow { version, state };
+            self.fence = RowFence::At(version);
+            if self.mode == ReplayMode::CatchUp && self.checkpoint == self.boundary.through {
+                self.validated_tail = true;
+            }
+            self.row = Some(published);
+        }
     }
 }
 
-/// Rebuild from genesis through one captured feed boundary, starting at the default payload.
-///
-/// The adapter must verify that `model` and `decoder` match the schema version
-/// and configuration revision identified by `token`. This function does not
-/// verify that binding.
-///
-/// Replay does not change the published row. Publish the complete payload and
-/// checkpoint once, using the row fence read before replay. On an unknown commit
-/// outcome, stop; a new operation rereads durable state and captures a new head.
-/// An unchanged row on reread does not prove that the original write rolled back.
-///
-/// The entry point is available to adapter crates in normal builds:
-///
-/// ```
-/// use event_sorcery::projection_processor::rebuild;
-/// ```
-///
-/// # Errors
-///
-/// Returns a typed failure from loading, reading, decoding, folding, encoding,
-/// or publishing. Publication errors preserve the adapter's error as their source.
-/// Only the final payload must round-trip through JSON; intermediate states
-/// are not published. Payload equality must include all state observable by
-/// future folds.
-pub async fn rebuild<Reader, Store, Model>(
-    reader: &Reader,
-    storage: &Store,
-    token: RegistrationToken,
-    model: &Model,
-    decoder: &DependencyDecoder<Model::Dependencies>,
-    limit: NonZeroUsize,
-) -> Result<PublishedRow, CatchUpError<Reader::Error, Store::Error, Model::Error>>
-where
-    Reader: CommittedEventReader + Sync,
-    Store: CatchUpStorage,
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-    Model::Payload: PartialEq,
-{
-    let original = storage
-        .load_checkpoint(token)
-        .await
-        .map_err(CatchUpError::Load)?;
+/// Per-envelope fold state for one validated committed page.
+pub struct PageFold<'driver, 'a, Model: Projection> {
+    driver: &'driver mut ReplayDriver<'a, Model>,
+    page: Vec<CommittedEventRef>,
+    index: usize,
+    last_position: CommittedPosition,
+    payload: Model::Payload,
+}
 
-    let head = reader.committed_head().await?;
-    let ReplayBoundary {
-        generation,
-        through,
-    } = ReplayBoundary::new(head, original).ok_or(CatchUpError::IncompatibleCheckpoint)?;
-
-    let fence = original.map_or(RowFence::Absent, |row| RowFence::At(row.version));
-
-    let mut payload = Model::Payload::default();
-    if let Some(through) = through {
-        let mut checkpoint = None;
-        while checkpoint != Some(through) {
-            let page = replay_page(reader, model, decoder, checkpoint, through, limit, payload)
-                .await?
-                .ok_or(CatchUpError::IncompatibleCheckpoint)?;
-
-            checkpoint = Some(page.checkpoint);
-            payload = page.payload;
-        }
+impl<Model: Projection> PageFold<'_, '_, Model> {
+    /// Next reference whose serialized envelope must be loaded and supplied to
+    /// [`Self::apply_envelope`].
+    #[must_use]
+    pub fn next_reference(&self) -> Option<&CommittedEventRef> {
+        self.page.get(self.index)
     }
 
-    let state = Candidate {
-        generation,
-        checkpoint: through,
-        payload: encode_reloadable_payload(&payload)?,
-    };
+    /// Decode and fold the envelope for the current reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplayError::Decode`] or [`ReplayError::Fold`] if the envelope
+    /// is invalid for a declared dependency or rejected by the projection.
+    pub fn apply_envelope<ReaderError>(
+        &mut self,
+        stored: SerializedEvent,
+    ) -> Result<(), ReplayError<ReaderError, Model::Error>> {
+        let Some(reference) = self.page.get(self.index) else {
+            return Ok(());
+        };
+        let position = reference.position;
+        let event = self
+            .driver
+            .decoder
+            .decode(stored)
+            .map_err(|source| ReplayError::Decode {
+                position,
+                source: Box::new(source),
+            })?;
 
-    let version = storage
-        .publish(token, fence, state.clone())
-        .await
-        .map_err(CatchUpError::Publish)?;
+        if let Some(event) = event {
+            let current = std::mem::take(&mut self.payload);
+            self.payload = self
+                .driver
+                .model
+                .apply(current, event)
+                .map_err(|source| ReplayError::Fold { position, source })?;
+        }
 
-    Ok(PublishedRow { version, state })
+        self.index += 1;
+        Ok(())
+    }
+
+    /// Complete the page fold, advancing the driver's checkpoint and staging
+    /// publication for catch-up pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatchUpError::EncodePayload`] or [`CatchUpError::LossyPayload`]
+    /// if the resulting catch-up payload fails the JSON round-trip check.
+    pub fn finish<ReaderError, StorageError>(
+        self,
+    ) -> Result<(), CatchUpError<ReaderError, StorageError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
+        self.driver.checkpoint = Some(self.last_position);
+        self.driver.payload = self.payload;
+
+        if self.driver.mode == ReplayMode::CatchUp {
+            let candidate = Candidate {
+                generation: self.driver.boundary.generation,
+                checkpoint: self.driver.checkpoint,
+                payload: encode_reloadable_payload(&self.driver.payload)?,
+            };
+
+            self.driver.pending_publish = Some(candidate);
+        }
+
+        Ok(())
+    }
 }
 
 fn encode_reloadable_payload<Payload, ReaderError, StorageError, FoldError>(
@@ -431,97 +598,6 @@ impl ReplayBoundary {
     }
 }
 
-#[derive(Debug)]
-struct FoldedPage<Payload> {
-    checkpoint: CommittedPosition,
-    payload: Payload,
-}
-
-async fn replay_page<Reader, Model>(
-    reader: &Reader,
-    model: &Model,
-    decoder: &DependencyDecoder<Model::Dependencies>,
-    after: Option<CommittedPosition>,
-    through: CommittedPosition,
-    limit: NonZeroUsize,
-    payload: Model::Payload,
-) -> Result<Option<FoldedPage<Model::Payload>>, ReplayError<Reader::Error, Model::Error>>
-where
-    Reader: CommittedEventReader + Sync,
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-{
-    let page = reader
-        .read_committed(after, through, limit)
-        .await
-        .map_err(|source| ReplayError::Page { through, source })?;
-
-    let Some(last) = page.last() else {
-        return if after == Some(through) {
-            Ok(None)
-        } else {
-            Err(ReplayError::Page {
-                through,
-                source: HistoryFault::MissingReference(through).into(),
-            })
-        };
-    };
-
-    let mut previous = after;
-    for reference in &page {
-        let position = reference.position;
-        if !position.is_at_or_before(through)
-            || previous.is_some_and(|prior| prior == position || !prior.is_at_or_before(position))
-        {
-            return Err(ReplayError::Page {
-                through,
-                source: HistoryFault::InvalidMetadata.into(),
-            });
-        }
-        previous = Some(position);
-    }
-
-    let checkpoint = last.position;
-    let payload = fold_page(reader, model, decoder, &page, payload).await?;
-    Ok(Some(FoldedPage {
-        checkpoint,
-        payload,
-    }))
-}
-
-async fn fold_page<Reader, Model>(
-    reader: &Reader,
-    model: &Model,
-    decoder: &DependencyDecoder<Model::Dependencies>,
-    page: &[CommittedEventRef],
-    mut payload: Model::Payload,
-) -> Result<Model::Payload, ReplayError<Reader::Error, Model::Error>>
-where
-    Reader: CommittedEventReader + Sync,
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-{
-    for reference in page {
-        let position = reference.position;
-        let stored = reader
-            .load_committed(reference)
-            .await
-            .map_err(|source| ReplayError::Envelope { position, source })?;
-        let event = decoder
-            .decode(stored)
-            .map_err(|source| ReplayError::Decode {
-                position,
-                source: Box::new(source),
-            })?;
-        if let Some(event) = event {
-            payload = model
-                .apply(payload, event)
-                .map_err(|source| ReplayError::Fold { position, source })?;
-        }
-    }
-    Ok(payload)
-}
-
 #[cfg(test)]
 mod tests {
     //! Exercise replay through the shared reader and decoder contracts.
@@ -536,38 +612,93 @@ mod tests {
     use ulid::Ulid;
 
     use super::{
-        Candidate, CatchUpError, CatchUpStorage, ProjectionId, PublishedRow, RegistrationToken,
-        ReplayError, RowFence, WriteVersion, catch_up, fold_page, rebuild, replay_page,
+        Candidate, CatchUpError, ProjectionId, PublishedCheckpoint, PublishedRow,
+        RegistrationToken, ReplayDriver, ReplayError, ReplayStep, RowFence, WriteVersion,
     };
     use crate::{
-        CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition,
-        CommittedReadError, DependencyDecoder, Dependent, EntityList, FeedGeneration, HistoryFault,
-        Never, Nil, Projection, StreamIdentity,
+        CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, DependencyDecoder,
+        Dependent, EntityList, FeedGeneration, HistoryFault, Never, Nil, Projection,
+        StreamIdentity,
     };
+
+    macro_rules! drive_driver {
+        ($driver:expr, $reader:expr, $storage:expr, $token:expr) => {
+            async {
+                let mut driver = $driver;
+                loop {
+                    match driver.next_step()? {
+                        ReplayStep::ReadPage(request) => {
+                            let page = $reader
+                                .read_committed(request.after, request.through, request.limit)
+                                .await
+                                .map_err(|source| ReplayError::Page {
+                                    through: request.through,
+                                    source,
+                                })?;
+
+                            if let Some(mut fold) = driver.begin_page(request, page)? {
+                                while let Some(reference) = fold.next_reference() {
+                                    let position = reference.position;
+                                    let stored = $reader.load_committed(reference).await.map_err(
+                                        |source| ReplayError::Envelope { position, source },
+                                    )?;
+
+                                    fold.apply_envelope(stored)?;
+                                }
+                                fold.finish()?;
+                            }
+                        }
+                        ReplayStep::Publish { fence, candidate } => {
+                            let version = $storage
+                                .publish($token, fence, candidate)
+                                .await
+                                .map_err(CatchUpError::Publish)?;
+
+                            driver.confirm_published(version);
+                        }
+                        ReplayStep::Complete(row) => {
+                            return Result::<PublishedRow, CatchUpError<_, _, _>>::Ok(row);
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    macro_rules! run_catch_up {
+        ($reader:expr, $storage:expr, $token:expr, $model:expr, $decoder:expr, $limit:expr $(,)?) => {
+            async {
+                let model = $model;
+                let decoder = $decoder;
+                let row = $storage.load($token).await.map_err(CatchUpError::Load)?;
+                let head = $reader.committed_head().await?;
+                let driver = ReplayDriver::catch_up(row, head, model, decoder, $limit)?;
+                drive_driver!(driver, $reader, $storage, $token).await
+            }
+        };
+    }
+
+    macro_rules! run_rebuild {
+        ($reader:expr, $storage:expr, $token:expr, $model:expr, $decoder:expr, $limit:expr $(,)?) => {
+            async {
+                let model = $model;
+                let decoder = $decoder;
+                let original = $storage
+                    .load_checkpoint($token)
+                    .await
+                    .map_err(CatchUpError::Load)?;
+
+                let head = $reader.committed_head().await?;
+                let driver = ReplayDriver::rebuild(original, head, model, decoder, $limit)?;
+                drive_driver!(driver, $reader, $storage, $token).await
+            }
+        };
+    }
 
     struct MissingEnvelope;
 
-    impl CommittedEventReader for MissingEnvelope {
-        type Error = Never;
-
-        fn committed_head(
-            &self,
-        ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
-            ready(Err(CommittedReadError::Inactive))
-        }
-
-        fn read_committed(
-            &self,
-            _: Option<CommittedPosition>,
-            _: CommittedPosition,
-            _: NonZeroUsize,
-        ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>>
-        {
-            ready(Err(CommittedReadError::Inactive))
-        }
-
+    impl MissingEnvelope {
         fn load_committed(
-            &self,
             reference: &CommittedEventRef,
         ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
             ready(Err(HistoryFault::MissingEnvelope(reference.position).into()))
@@ -576,9 +707,7 @@ mod tests {
 
     struct IrrelevantPage(CommittedEventRef);
 
-    impl CommittedEventReader for IrrelevantPage {
-        type Error = Never;
-
+    impl IrrelevantPage {
         fn committed_head(
             &self,
         ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
@@ -634,9 +763,7 @@ mod tests {
         page_reads: Mutex<Vec<(Option<CommittedPosition>, NonZeroUsize)>>,
     }
 
-    impl CommittedEventReader for GrowingFeed {
-        type Error = Never;
-
+    impl GrowingFeed {
         fn committed_head(
             &self,
         ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
@@ -725,9 +852,7 @@ mod tests {
         Rejected,
     }
 
-    impl CatchUpStorage for MemoryRow {
-        type Error = MemoryError;
-
+    impl MemoryRow {
         fn load(
             &self,
             token: RegistrationToken,
@@ -737,6 +862,17 @@ mod tests {
             } else {
                 Err(MemoryError::Stale)
             })
+        }
+
+        async fn load_checkpoint(
+            &self,
+            token: RegistrationToken,
+        ) -> Result<Option<PublishedCheckpoint>, MemoryError> {
+            Ok(self
+                .load(token)
+                .await?
+                .as_ref()
+                .map(PublishedCheckpoint::from))
         }
 
         fn publish(
@@ -794,7 +930,7 @@ mod tests {
             },
         };
 
-        let first = catch_up(
+        let first = run_catch_up!(
             &reader,
             &store,
             token,
@@ -806,7 +942,7 @@ mod tests {
         assert_eq!(first.unwrap(), expected);
         assert_eq!(store.load(token).await.unwrap(), Some(expected.clone()));
 
-        let resumed = catch_up(
+        let resumed = run_catch_up!(
             &reader,
             &store,
             token,
@@ -825,7 +961,7 @@ mod tests {
         let decoder = DependencyDecoder::new(vec![]).unwrap();
         let stale = RegistrationToken(Ulid::new());
 
-        let error = catch_up(
+        let error = run_catch_up!(
             &reader,
             &store,
             stale,
@@ -862,7 +998,7 @@ mod tests {
         let decoder = DependencyDecoder::new(vec![]).unwrap();
 
         for (boundary, version, head_reads) in [(captured, 2, 1), (later, 3, 2)] {
-            let row = catch_up(
+            let row = run_catch_up!(
                 &reader,
                 &store,
                 token,
@@ -974,7 +1110,7 @@ mod tests {
                 row: Mutex::new(None),
             };
             let published = if use_rebuild {
-                rebuild(
+                run_rebuild!(
                     &feed,
                     &store,
                     store.token,
@@ -984,7 +1120,7 @@ mod tests {
                 )
                 .await
             } else {
-                catch_up(
+                run_catch_up!(
                     &feed,
                     &store,
                     store.token,
@@ -1059,7 +1195,7 @@ mod tests {
             },
         };
 
-        let error = catch_up(&blocked, &store, token, &Total, &decoder, NonZeroUsize::MIN)
+        let error = run_catch_up!(&blocked, &store, token, &Total, &decoder, NonZeroUsize::MIN)
             .await
             .unwrap_err();
         assert!(
@@ -1070,7 +1206,7 @@ mod tests {
         assert_eq!(saved.state.checkpoint, Some(first));
         assert_eq!(saved.state.payload, json!(1));
 
-        let resumed = catch_up(
+        let resumed = run_catch_up!(
             &blocked.feed,
             &store,
             token,
@@ -1140,9 +1276,9 @@ mod tests {
             let limit = NonZeroUsize::new(page_size).unwrap();
 
             let result = if use_rebuild {
-                rebuild(&feed, &store, store.token, &model, &decoder, limit).await
+                run_rebuild!(&feed, &store, store.token, &model, &decoder, limit).await
             } else {
-                catch_up(&feed, &store, store.token, &model, &decoder, limit).await
+                run_catch_up!(&feed, &store, store.token, &model, &decoder, limit).await
             };
 
             let rejected = &feed.references[1];
@@ -1188,7 +1324,7 @@ mod tests {
         let (feed, store, original) = rebuild_fixture();
         let decoder = DependencyDecoder::new(vec![]).unwrap();
 
-        let error = catch_up(
+        let error = run_catch_up!(
             &feed,
             &store,
             store.token,
@@ -1211,13 +1347,11 @@ mod tests {
         before_envelope: BeforeEnvelope,
     }
 
-    impl<BeforeEnvelope, Wait> CommittedEventReader for LaterPage<BeforeEnvelope>
+    impl<BeforeEnvelope, Wait> LaterPage<BeforeEnvelope>
     where
         BeforeEnvelope: Fn(CommittedPosition) -> Wait + Sync,
         Wait: Future<Output = Result<(), CommittedReadError<Never>>> + Send,
     {
-        type Error = Never;
-
         fn committed_head(
             &self,
         ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
@@ -1281,7 +1415,7 @@ mod tests {
             let (mut feed, store, original) = rebuild_fixture();
             feed.references[0].position = invalid;
             let boundary = feed.references[1].position;
-            let result = catch_up(
+            let result = run_catch_up!(
                 &feed,
                 &store,
                 store.token,
@@ -1309,7 +1443,7 @@ mod tests {
             before_envelope: |position| ready(Err(HistoryFault::MissingEnvelope(position).into())),
         };
         let decoder = DependencyDecoder::new(vec![]).unwrap();
-        let error = rebuild(
+        let error = run_rebuild!(
             &reader,
             &store,
             store.token,
@@ -1333,14 +1467,19 @@ mod tests {
         paused: &'fixture Notify,
     }
 
-    impl CatchUpStorage for PausedPublication<'_> {
-        type Error = MemoryError;
-
+    impl PausedPublication<'_> {
         async fn load(
             &self,
             token: RegistrationToken,
         ) -> Result<Option<PublishedRow>, MemoryError> {
             self.store.load(token).await
+        }
+
+        async fn load_checkpoint(
+            &self,
+            token: RegistrationToken,
+        ) -> Result<Option<PublishedCheckpoint>, MemoryError> {
+            self.store.load_checkpoint(token).await
         }
 
         async fn publish(
@@ -1380,7 +1519,7 @@ mod tests {
             let decoder = DependencyDecoder::new(vec![]).unwrap();
             let run = async {
                 if use_rebuild {
-                    rebuild(
+                    run_rebuild!(
                         &feed,
                         &storage,
                         store.token,
@@ -1390,7 +1529,7 @@ mod tests {
                     )
                     .await
                 } else {
-                    catch_up(
+                    run_catch_up!(
                         &feed,
                         &storage,
                         store.token,
@@ -1452,7 +1591,7 @@ mod tests {
             };
             let decoder = DependencyDecoder::new(vec![]).unwrap();
             let (rebuild_result, newer) = tokio::join!(
-                rebuild(
+                run_rebuild!(
                     &reader,
                     &store,
                     store.token,
@@ -1465,7 +1604,7 @@ mod tests {
                         .await
                         .expect("rebuild did not reach the second envelope");
                     assert_eq!(store.load(store.token).await.unwrap(), original_row);
-                    let newer = catch_up(
+                    let newer = run_catch_up!(
                         &catch_up_reader,
                         &store,
                         store.token,
@@ -1501,9 +1640,7 @@ mod tests {
         attempts: AtomicUsize,
     }
 
-    impl CatchUpStorage for RejectSecondPublication<'_> {
-        type Error = MemoryError;
-
+    impl RejectSecondPublication<'_> {
         async fn load(
             &self,
             token: RegistrationToken,
@@ -1538,7 +1675,7 @@ mod tests {
         };
         let decoder = DependencyDecoder::new(vec![]).unwrap();
 
-        let result = catch_up(
+        let result = run_catch_up!(
             &feed,
             &storage,
             store.token,
@@ -1573,14 +1710,19 @@ mod tests {
 
     struct ReplaceableRegistration(tokio::sync::Mutex<MemoryRow>);
 
-    impl CatchUpStorage for ReplaceableRegistration {
-        type Error = MemoryError;
-
+    impl ReplaceableRegistration {
         async fn load(
             &self,
             token: RegistrationToken,
         ) -> Result<Option<PublishedRow>, MemoryError> {
             self.0.lock().await.load(token).await
+        }
+
+        async fn load_checkpoint(
+            &self,
+            token: RegistrationToken,
+        ) -> Result<Option<PublishedCheckpoint>, MemoryError> {
+            self.0.lock().await.load_checkpoint(token).await
         }
 
         async fn publish(
@@ -1613,7 +1755,7 @@ mod tests {
         let decoder = DependencyDecoder::new(vec![]).unwrap();
 
         let (result, ()) = tokio::join!(
-            rebuild(
+            run_rebuild!(
                 &reader,
                 &storage,
                 old_token,
@@ -1670,9 +1812,7 @@ mod tests {
         }
     }
 
-    impl CatchUpStorage for UncertainStore {
-        type Error = MemoryError;
-
+    impl UncertainStore {
         async fn load(
             &self,
             token: RegistrationToken,
@@ -1682,6 +1822,17 @@ mod tests {
                 self.loads.lock().unwrap().push(row.version);
             }
             Ok(row)
+        }
+
+        async fn load_checkpoint(
+            &self,
+            token: RegistrationToken,
+        ) -> Result<Option<PublishedCheckpoint>, MemoryError> {
+            Ok(self
+                .load(token)
+                .await?
+                .as_ref()
+                .map(PublishedCheckpoint::from))
         }
 
         async fn publish(
@@ -1725,7 +1876,7 @@ mod tests {
         let token = store.durable.token;
         let decoder = DependencyDecoder::new(vec![]).unwrap();
         let run = || {
-            rebuild(
+            run_rebuild!(
                 &reader,
                 &store,
                 token,
@@ -1776,7 +1927,7 @@ mod tests {
         let token = store.durable.token;
         let decoder = DependencyDecoder::new(vec![]).unwrap();
         let run = || {
-            catch_up(
+            run_catch_up!(
                 &feed,
                 &store,
                 token,
@@ -1838,7 +1989,7 @@ mod tests {
         let token = store.durable.token;
         let decoder = DependencyDecoder::new(vec![]).unwrap();
         let fence = RowFence::At(original.version);
-        let result = rebuild(
+        let result = run_rebuild!(
             &reader,
             &store,
             token,
@@ -1868,7 +2019,7 @@ mod tests {
             head_reads: AtomicUsize::new(0),
             ..reader
         };
-        let resumed = catch_up(
+        let resumed = run_catch_up!(
             &reader,
             &store,
             token,
@@ -1892,7 +2043,7 @@ mod tests {
         let token = store.durable.token;
         let decoder = DependencyDecoder::new(vec![]).unwrap();
         let fence = RowFence::At(original.version);
-        let result = rebuild(
+        let result = run_rebuild!(
             &reader,
             &store,
             token,
@@ -1932,7 +2083,7 @@ mod tests {
                 Ok(())
             },
         };
-        let result = rebuild(
+        let result = run_rebuild!(
             &recovery,
             &store,
             token,
@@ -1959,7 +2110,7 @@ mod tests {
         let token = store.durable.token;
         let decoder = DependencyDecoder::new(vec![]).unwrap();
         let run = || {
-            rebuild(
+            run_rebuild!(
                 &reader,
                 &store,
                 token,
@@ -2000,9 +2151,7 @@ mod tests {
 
     struct EmptyFeed(FeedGeneration);
 
-    impl CommittedEventReader for EmptyFeed {
-        type Error = Never;
-
+    impl EmptyFeed {
         fn committed_head(
             &self,
         ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Never>>> {
@@ -2016,6 +2165,7 @@ mod tests {
             _: NonZeroUsize,
         ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Never>>>
         {
+            let _ = self.0;
             ready(Err(CommittedReadError::InvalidRange))
         }
 
@@ -2023,6 +2173,7 @@ mod tests {
             &self,
             _: &CommittedEventRef,
         ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Never>>> {
+            let _ = self.0;
             ready(Err(CommittedReadError::InvalidRange))
         }
     }
@@ -2047,7 +2198,7 @@ mod tests {
         };
 
         for _ in 0..2 {
-            let result = catch_up(
+            let result = run_catch_up!(
                 &reader,
                 &store,
                 token,
@@ -2095,7 +2246,7 @@ mod tests {
                 row: Mutex::new(Some(incompatible.clone())),
             };
 
-            let error = catch_up(
+            let error = run_catch_up!(
                 &reader,
                 &store,
                 token,
@@ -2153,7 +2304,7 @@ mod tests {
                 row: Mutex::new(None),
             };
             let result = if rebuilding {
-                rebuild(
+                run_rebuild!(
                     &reader,
                     &store,
                     token,
@@ -2163,7 +2314,7 @@ mod tests {
                 )
                 .await
             } else {
-                catch_up(
+                run_catch_up!(
                     &reader,
                     &store,
                     token,
@@ -2262,7 +2413,7 @@ mod tests {
             row: Mutex::new(None),
         };
         let decoder = DependencyDecoder::new(vec![]).unwrap();
-        let published = rebuild(
+        let published = run_rebuild!(
             &reader,
             &store,
             store.token,
@@ -2284,7 +2435,7 @@ mod tests {
         let (mut feed, _, _) = rebuild_fixture();
         feed.references[1].stream = StreamIdentity::new("Counter", "next");
 
-        let resumed = catch_up(
+        let resumed = run_catch_up!(
             &feed,
             &store,
             store.token,
@@ -2348,7 +2499,7 @@ mod tests {
         let token = store.token;
         *store.row.lock().unwrap() = None;
 
-        let result = catch_up(
+        let result = run_catch_up!(
             &feed,
             &store,
             token,
@@ -2372,7 +2523,7 @@ mod tests {
             feed.head_reads.store(0, Ordering::Relaxed);
             *store.row.lock().unwrap() = None;
             let published = if use_rebuild {
-                rebuild(
+                run_rebuild!(
                     &feed,
                     &store,
                     token,
@@ -2383,7 +2534,7 @@ mod tests {
                 .await
             } else {
                 let two = NonZeroUsize::new(2).unwrap();
-                catch_up(
+                run_catch_up!(
                     &feed,
                     &store,
                     token,
@@ -2412,7 +2563,7 @@ mod tests {
                 row: Mutex::new(None),
             };
             let result = if use_rebuild {
-                rebuild(
+                run_rebuild!(
                     &reader,
                     &store,
                     token,
@@ -2422,7 +2573,7 @@ mod tests {
                 )
                 .await
             } else {
-                catch_up(
+                run_catch_up!(
                     &reader,
                     &store,
                     token,
@@ -2457,44 +2608,78 @@ mod tests {
 
     #[tokio::test]
     async fn irrelevant_only_page_advances_to_its_checkpoint() {
-        let position = CommittedPosition::from_storage(
-            "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
-            9,
-        )
-        .unwrap();
+        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let position = CommittedPosition::from_storage(generation, 9).unwrap();
         let reader = IrrelevantPage(CommittedEventRef {
             position,
             stream: StreamIdentity::new("Undeclared", "example"),
             sequence: NonZeroUsize::MIN,
         });
-        let decoder = DependencyDecoder::new(vec![]).unwrap();
-        let page = replay_page(
-            &reader,
-            &NoDependencies,
-            &decoder,
-            None,
-            position,
-            NonZeroUsize::MIN,
-            (),
-        )
-        .await
-        .unwrap()
-        .expect("a consumed page must provide a checkpoint even when no events fold");
-        assert_eq!(page.checkpoint, position);
-        let () = page.payload;
 
-        let exhausted = replay_page(
-            &reader,
+        let decoder = DependencyDecoder::new(vec![]).unwrap();
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            None,
+            CommittedHead::At(position),
             &NoDependencies,
             &decoder,
-            Some(position),
-            position,
             NonZeroUsize::MIN,
-            (),
         )
-        .await
         .unwrap();
-        assert!(exhausted.is_none());
+
+        let ReplayStep::ReadPage(request) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected initial page request");
+        };
+
+        let page = reader
+            .read_committed(request.after, request.through, request.limit)
+            .await
+            .unwrap();
+
+        let mut fold = driver
+            .begin_page::<Never>(request, page)
+            .unwrap()
+            .expect("a consumed page must provide a checkpoint even when no events fold");
+
+        while let Some(reference) = fold.next_reference() {
+            let stored = reader.load_committed(reference).await.unwrap();
+            fold.apply_envelope::<Never>(stored).unwrap();
+        }
+        fold.finish::<Never, Never>().unwrap();
+
+        let ReplayStep::Publish { candidate, .. } = driver.next_step::<Never, Never>().unwrap()
+        else {
+            panic!("expected publication after irrelevant page");
+        };
+
+        assert_eq!(candidate.checkpoint, Some(position));
+
+        let mut at_head = ReplayDriver::catch_up::<Never, Never>(
+            Some(PublishedRow {
+                version: WriteVersion(NonZeroU64::MIN),
+                state: candidate,
+            }),
+            CommittedHead::At(position),
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(request) = at_head.next_step::<Never, Never>().unwrap() else {
+            panic!("expected boundary validation page request");
+        };
+
+        let empty = reader
+            .read_committed(request.after, request.through, request.limit)
+            .await
+            .unwrap();
+
+        assert!(
+            at_head
+                .begin_page::<Never>(request, empty)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2504,21 +2689,41 @@ mod tests {
             9,
         )
         .unwrap();
+
         let reference = CommittedEventRef {
             position,
             stream: StreamIdentity::new("Undeclared", "example"),
             sequence: NonZeroUsize::MIN,
         };
+
         let decoder = DependencyDecoder::new(vec![]).unwrap();
-        let error = fold_page(
-            &MissingEnvelope,
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            None,
+            CommittedHead::At(position),
             &NoDependencies,
             &decoder,
-            &[reference],
-            (),
+            NonZeroUsize::MIN,
         )
-        .await
-        .unwrap_err();
+        .unwrap();
+
+        let ReplayStep::ReadPage(request) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected initial page request");
+        };
+
+        let fold = driver
+            .begin_page::<Never>(request, vec![reference])
+            .unwrap()
+            .unwrap();
+
+        let next = fold.next_reference().unwrap();
+        let error = MissingEnvelope::load_committed(next)
+            .await
+            .map_err(|source| ReplayError::<Never, Never>::Envelope {
+                position: next.position,
+                source,
+            })
+            .unwrap_err();
+
         assert!(matches!(
             error,
             ReplayError::Envelope {

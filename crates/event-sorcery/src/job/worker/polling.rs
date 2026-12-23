@@ -16,9 +16,10 @@ use super::{Clock, Job, JobWorkerConfig};
 use crate::job::{EntityEnvelope, Route, WorkerId};
 use crate::{
     ClaimedJob, EventBackend, JobClaimResult, JobContext, JobId, JobRuntime, JobRuntimeError,
+    PersistenceBackend,
 };
 
-pub(super) struct JobPoller<Backend: EventBackend> {
+pub(super) struct JobPoller<Backend: EventBackend + PersistenceBackend> {
     pub(super) runtime: JobRuntime<Backend>,
     pub(super) worker_id: WorkerId,
     pub(super) accepts: fn(Option<&Route>) -> bool,
@@ -26,7 +27,7 @@ pub(super) struct JobPoller<Backend: EventBackend> {
     pub(super) clock: Clock,
 }
 
-impl<Backend: EventBackend> JobPoller<Backend> {
+impl<Backend: EventBackend + PersistenceBackend> JobPoller<Backend> {
     /// Claims one candidate through the shared facade claim, reusing this
     /// worker's stable identity rather than minting one per attempt.
     async fn claim_one(
@@ -152,7 +153,7 @@ impl PollPage {
     }
 }
 
-pub(super) fn poll_jobs<J: Job, Backend: EventBackend>(
+pub(super) fn poll_jobs<J: Job, Backend: EventBackend + PersistenceBackend>(
     poller: JobPoller<Backend>,
 ) -> BoxStream<'static, Task<J>> {
     use PollPage::Oldest;

@@ -22,11 +22,14 @@ use crate::job::{
     DeadReason, FailureDetail, JobCommand, JobContext, JobError, JobFailure, JobId, JobOutcome,
     JobState, Route, VerdictCodecError,
 };
-use crate::{EventBackend, LeaseRenewal, LifecycleError, SendError, Store, WorkerSettlementError};
+use crate::{
+    EventBackend, LeaseRenewal, LifecycleError, PersistenceBackend, SendError, Store,
+    WorkerSettlementError,
+};
 
 /// Holds a job's lease during execution and durably records its outcome.
 /// Before Tower supplies the handler, the middleware has `()` in its place.
-pub(super) struct AckService<Inner, Backend: EventBackend> {
+pub(super) struct AckService<Inner, Backend: EventBackend + PersistenceBackend> {
     inner: Inner,
     jobs: Arc<Store<JobState, Backend>>,
     backend: Backend,
@@ -34,7 +37,7 @@ pub(super) struct AckService<Inner, Backend: EventBackend> {
     clock: Clock,
 }
 
-impl<Backend: EventBackend> AckService<(), Backend> {
+impl<Backend: EventBackend + PersistenceBackend> AckService<(), Backend> {
     pub(super) fn for_worker<J: Job>(worker: &super::EventStoreBackend<J, Backend>) -> Self {
         Self {
             inner: (),
@@ -46,7 +49,7 @@ impl<Backend: EventBackend> AckService<(), Backend> {
     }
 }
 
-impl<Inner, Backend: EventBackend> Layer<Inner> for AckService<(), Backend> {
+impl<Inner, Backend: EventBackend + PersistenceBackend> Layer<Inner> for AckService<(), Backend> {
     type Service = AckService<Inner, Backend>;
 
     fn layer(&self, inner: Inner) -> Self::Service {
@@ -70,7 +73,7 @@ struct LeaseExpiredBeforeExecution;
 impl<S, J, Backend> Service<Task<J>> for AckService<S, Backend>
 where
     J: Job,
-    Backend: EventBackend,
+    Backend: EventBackend + PersistenceBackend,
     S: Service<Task<J>, Response = JobOutcome<()>>,
     S::Error: Into<BoxDynError> + Send + Sync + 'static,
     S::Future: Send + 'static,
@@ -300,7 +303,7 @@ struct VerdictEncodingError {
 /// budget. The command's claim ID rejects a replacement claim. A concurrent
 /// renewal can advance the stream without changing ownership, so a version
 /// conflict re-evaluates the command.
-async fn ack<Backend: EventBackend>(
+async fn ack<Backend: EventBackend + PersistenceBackend>(
     jobs: &Store<JobState, Backend>,
     config: &JobWorkerConfig,
     clock: &Clock,
@@ -420,7 +423,7 @@ pub(in crate::job) enum SettledOutcome {
     Delivery,
 }
 
-pub(in crate::job) async fn settlement_attempt<Backend: EventBackend>(
+pub(in crate::job) async fn settlement_attempt<Backend: EventBackend + PersistenceBackend>(
     jobs: &Store<JobState, Backend>,
     job_id: &JobId,
     command: JobCommand,

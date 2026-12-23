@@ -1,41 +1,10 @@
 //! Durable cursors for ordered cross-aggregate event replay.
 
-use cqrs_es::persist::SerializedEvent;
 use serde::{Deserialize, Serialize};
-use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use uuid::Uuid;
 
 use crate::StreamIdentity;
-
-/// Reads an append-only, generation-scoped feed of committed events.
-///
-/// Each call validates the requested data in one consistent storage read.
-/// Page reads validate the requested range, not the history before the cursor.
-pub trait CommittedEventReader {
-    /// Backend-specific storage failure preserved as a source error.
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Capture the latest committed boundary, or identify an active empty feed.
-    fn committed_head(
-        &self,
-    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Self::Error>>> + Send;
-
-    /// Read at most `limit` references in `(after, through]`, starting at genesis
-    /// when `after` is absent. Never return partial results after validation fails.
-    fn read_committed(
-        &self,
-        after: Option<CommittedPosition>,
-        through: CommittedPosition,
-        limit: NonZeroUsize,
-    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>>> + Send;
-
-    /// Revalidate the reference and load its original serialized envelope.
-    fn load_committed(
-        &self,
-        reference: &CommittedEventRef,
-    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Self::Error>>> + Send;
-}
 
 /// Head of the active committed feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

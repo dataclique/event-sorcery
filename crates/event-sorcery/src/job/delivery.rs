@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     AggregateError, Cons, DispatchOutcome, EventBackend, EventSourced, Job, JobRuntime, Nil,
-    OriginDeliveryError, SendError, Store, StoreBuilder, StreamIdentity,
+    OriginDeliveryError, PersistenceBackend, SendError, Store, StoreBuilder, StreamIdentity,
 };
 
 type DestinationMap = HashMap<(&'static str, TypeId), Arc<dyn Any + Send + Sync>>;
@@ -136,14 +136,16 @@ impl<Entity: EventSourced> From<SendError<Entity>> for OriginDeliveryError {
     }
 }
 
-pub trait Bind<Entity: EventSourced, Backend: EventBackend> {
+pub trait Bind<Entity: EventSourced, Backend: EventBackend + PersistenceBackend> {
     fn bind(
         store: Arc<Store<Entity, Backend>>,
         recipients: &Recipients,
     ) -> impl Future<Output = ()> + Send;
 }
 
-impl<Entity: EventSourced, Backend: EventBackend> Bind<Entity, Backend> for Nil {
+impl<Entity: EventSourced, Backend: EventBackend + PersistenceBackend> Bind<Entity, Backend>
+    for Nil
+{
     async fn bind(_: Arc<Store<Entity, Backend>>, _: &Recipients) {}
 }
 
@@ -151,7 +153,7 @@ impl<Entity, Backend, Head, Tail> Bind<Entity, Backend> for Cons<Head, Tail>
 where
     Entity: EventSourced,
     Entity::Command: From<DispatchOutcome<Head>>,
-    Backend: EventBackend,
+    Backend: EventBackend + PersistenceBackend,
     Head: Job,
     Tail: Bind<Entity, Backend>,
 {
@@ -168,7 +170,7 @@ where
     }
 }
 
-impl<Backend: EventBackend> JobRuntime<Backend> {
+impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
     /// Build an entity store whose declared jobs can deliver results through this runtime.
     pub fn store<Entity: EventSourced>(&self) -> StoreBuilder<Entity, Backend>
     where

@@ -5,8 +5,8 @@ use sqlx::PgPool;
 use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    CommittedEventReader, CommittedHead, CommittedPosition, CommittedReadError, FeedGeneration,
-    HistoryFault, JobId, JobSeed,
+    CommittedHead, CommittedPosition, CommittedReadError, FeedGeneration, HistoryFault, JobId,
+    JobSeed,
 };
 
 use crate::{MIGRATOR, PostgresEventRepository};
@@ -160,9 +160,7 @@ async fn head_uses_the_anchor_and_rejects_a_later_reference(pool: PgPool) {
     assert_eq!(reference.position, cursor);
     assert_eq!(reference.stream.aggregate_id, first.to_string());
     assert_eq!(reference.sequence, NonZeroUsize::MIN);
-    let loaded = CommittedEventReader::load_committed(&repository, reference)
-        .await
-        .unwrap();
+    let loaded = repository.load_committed(reference).await.unwrap();
     assert_eq!(loaded.aggregate_id, first.to_string());
     assert_eq!(loaded.aggregate_type, reference.stream.aggregate_type);
     assert_eq!(loaded.sequence, 1);

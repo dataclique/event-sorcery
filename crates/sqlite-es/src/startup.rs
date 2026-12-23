@@ -1,15 +1,39 @@
 //! Startup wiring for native SQLite stores.
-use cqrs_es::persist::PersistenceError;
+
+use cqrs_es::persist::{PersistenceError, SerializedEvent};
+use std::future::{Future, ready};
+use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    EventSourced, MaterializedStoreBackend, MaterializedView, MaterializedViewError, Nil,
-    ReconcileError, SchemaReconciliation, Table, UnmaterializedStoreBackend,
+    CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, CompactionPolicy,
+    EventBackend, EventSourced, MaterializedView, MaterializedViewError, Nil, PersistenceBackend,
+    ReconcileError, SchemaReconciliation, Table,
 };
 
-use crate::{Reconciler, SqliteBackend, SqliteViewBackend};
+use crate::{NativeRepository, Reconciler, SqliteBackend, SqliteJobError, SqliteViewBackend};
 
-impl MaterializedStoreBackend for SqliteBackend {
+impl PersistenceBackend for SqliteBackend {
+    type PersistenceRepo = NativeRepository;
+
+    type BootstrapError = SqliteJobError;
+
     type ViewBackend = SqliteViewBackend;
+
+    fn persistence_repo(&self, policy: CompactionPolicy) -> NativeRepository {
+        self.event_repo(policy)
+    }
+
+    async fn bootstrap_persistence(&self) -> Result<(), SqliteJobError> {
+        self.migrate().await
+    }
+
+    async fn reconcile_unmaterialized<Entity: EventSourced<Materialized = Nil>>(
+        &self,
+    ) -> Result<(), ReconcileError> {
+        let reconciler = Reconciler::new(self.pool.clone());
+        let _ = reconciler.reconcile::<Entity>().await?;
+        reconciler.record_version::<Entity>().await
+    }
 
     async fn reconcile_materialized<Entity>(
         &self,
@@ -55,14 +79,27 @@ impl MaterializedStoreBackend for SqliteBackend {
 
         Ok(projection)
     }
-}
 
-impl UnmaterializedStoreBackend for SqliteBackend {
-    async fn reconcile_unmaterialized<Entity: EventSourced<Materialized = Nil>>(
+    fn committed_head(
         &self,
-    ) -> Result<(), ReconcileError> {
-        let reconciler = Reconciler::new(self.pool.clone());
-        let _ = reconciler.reconcile::<Entity>().await?;
-        reconciler.record_version::<Entity>().await
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<sqlx::Error>>> + Send {
+        ready(Err(CommittedReadError::Inactive))
+    }
+
+    fn read_committed(
+        &self,
+        _after: Option<CommittedPosition>,
+        _through: CommittedPosition,
+        _limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<sqlx::Error>>> + Send
+    {
+        ready(Err(CommittedReadError::Inactive))
+    }
+
+    fn load_committed(
+        &self,
+        _reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<sqlx::Error>>> + Send {
+        ready(Err(CommittedReadError::Inactive))
     }
 }

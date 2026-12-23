@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     CompactionPolicy, DeadReason, EventBackend, EventSourced, JobId, JobRuntime, JobStoreError,
-    Lifecycle,
+    Lifecycle, PersistenceBackend,
 };
 
 /// The committed job, regardless of which caller won the dispatch.
@@ -131,7 +131,7 @@ pub enum DispatchError {
     Load(#[from] LoadError),
 }
 
-impl<Backend: EventBackend> JobRuntime<Backend> {
+impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
     /// Commit one job per kind and caller ID. Equal retries recover the original job.
     pub async fn dispatch<J: Job>(
         &self,

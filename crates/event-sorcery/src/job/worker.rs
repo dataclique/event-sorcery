@@ -20,7 +20,7 @@ use tower_layer::Stack;
 
 use super::{WorkerId, WorkerName};
 use crate::Job;
-use crate::{DeliveryPolicy, EventBackend, JobRuntime};
+use crate::{DeliveryPolicy, EventBackend, JobRuntime, PersistenceBackend};
 use acknowledgement::{AckService, SETTLEMENT_TIMEOUT};
 pub use execution::run_job;
 use polling::{JobPoller, poll_jobs};
@@ -28,14 +28,14 @@ pub use registration::register;
 
 /// The event-sourced job backend for a single job type `J` over an
 /// [`EventBackend`].
-struct EventStoreBackend<J: Job, Backend: EventBackend> {
+struct EventStoreBackend<J: Job, Backend: EventBackend + PersistenceBackend> {
     runtime: JobRuntime<Backend>,
     config: JobWorkerConfig,
     clock: Clock,
     tasks: BoxStream<'static, Task<J>>,
 }
 
-impl<J: Job, Backend: EventBackend> EventStoreBackend<J, Backend> {
+impl<J: Job, Backend: EventBackend + PersistenceBackend> EventStoreBackend<J, Backend> {
     fn configured(
         runtime: JobRuntime<Backend>,
         name: WorkerName,
@@ -60,7 +60,9 @@ impl<J: Job, Backend: EventBackend> EventStoreBackend<J, Backend> {
     }
 }
 
-impl<J: Job, Backend: EventBackend> ApalisBackend for EventStoreBackend<J, Backend> {
+impl<J: Job, Backend: EventBackend + PersistenceBackend> ApalisBackend
+    for EventStoreBackend<J, Backend>
+{
     type Task = Task<J>;
     type Error = JobScheduleError;
 
@@ -93,7 +95,9 @@ impl<J: Job, Backend: EventBackend> ApalisBackend for EventStoreBackend<J, Backe
     }
 }
 
-impl<J: Job, Backend: EventBackend> BackendConfig for EventStoreBackend<J, Backend> {
+impl<J: Job, Backend: EventBackend + PersistenceBackend> BackendConfig
+    for EventStoreBackend<J, Backend>
+{
     type Args = J;
     type Id = String;
     // Tasks are already decoded; the event store and AckService own durability.
@@ -123,10 +127,10 @@ pub mod conformance {
         JobScheduleError, JobWorkerConfig, Task, WorkerContext,
     };
     use crate::job::Route;
-    use crate::{JobOutcome, Never, WorkerName};
+    use crate::{JobOutcome, Never, PersistenceBackend, WorkerName};
 
     /// Poll and close an ordinary worker in adapter conformance tests.
-    pub fn test_job_poller<J: Job<Id = Never>, Backend: EventBackend>(
+    pub fn test_job_poller<J: Job<Id = Never>, Backend: EventBackend + PersistenceBackend>(
         runtime: JobRuntime<Backend>,
         config: JobWorkerConfig,
         clock: Clock,
@@ -141,7 +145,10 @@ pub mod conformance {
     }
 
     /// Run a previously polled task through the real lease and settlement middleware.
-    pub async fn process_test_task<J: Job<Id = Never>, Backend: EventBackend>(
+    pub async fn process_test_task<
+        J: Job<Id = Never>,
+        Backend: EventBackend + PersistenceBackend,
+    >(
         runtime: &JobRuntime<Backend>,
         task: Task<J>,
         config: JobWorkerConfig,

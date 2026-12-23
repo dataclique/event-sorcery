@@ -78,7 +78,7 @@ impl From<crate::MaterializedViewError<crate::job::JobState>> for RecoveredJobQu
 /// Recovers the canonical job queue and reads one row through the typed projection.
 /// The serialized state is for adapter conformance assertions, not a public job model.
 pub async fn recover_job_queue_row(
-    backend: &impl crate::MaterializedStoreBackend,
+    backend: &impl crate::PersistenceBackend,
     job_id: &crate::JobId,
 ) -> Result<Option<serde_json::Value>, RecoveredJobQueryError> {
     let projection = backend
@@ -91,7 +91,7 @@ pub async fn recover_job_queue_row(
 
 /// Finds job IDs through the canonical queue's indexed projection after recovery.
 pub async fn find_recovered_jobs(
-    backend: &impl crate::MaterializedStoreBackend,
+    backend: &impl crate::PersistenceBackend,
     predicate: &indexed_query::Predicate,
 ) -> Result<Vec<String>, RecoveredJobQueryError> {
     let projection = backend

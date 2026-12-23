@@ -26,13 +26,19 @@
 //! primary handler fails, the fallback receives the error plus
 //! the same `(Id, Event)` to reprocess from the errored state.
 
+use cqrs_es::persist::SerializedEvent;
+use std::collections::HashSet;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::EventSourced;
+use crate::dependency_decoder::{Validated, decode_payload, upcast};
 use crate::lifecycle::Never;
+use crate::{
+    DependencyDecodeError, DependencyDecoderConfigError, EventSourced, ScopedUpcaster,
+    StreamIdentity,
+};
 
 /// Type-level cons cell for building linked lists of entities.
 ///
@@ -72,14 +78,78 @@ impl<R: Dependent> Dependent for Arc<R> {
 /// `OneOf<(A::Id, A::Event), OneOf<(B::Id, B::Event), Never>>`.
 pub trait EntityList {
     type Event: Send;
+
+    #[doc(hidden)]
+    fn validate_dependency_types(
+        types: &mut HashSet<&'static str>,
+    ) -> Result<(), DependencyDecoderConfigError>;
+
+    #[doc(hidden)]
+    fn decode_stored_event(
+        stored: SerializedEvent,
+        upcasters: &[ScopedUpcaster],
+        validated: Validated,
+    ) -> Result<Option<Self::Event>, DependencyDecodeError>;
 }
 
 impl EntityList for Nil {
     type Event = Never;
+
+    fn validate_dependency_types(
+        _types: &mut HashSet<&'static str>,
+    ) -> Result<(), DependencyDecoderConfigError> {
+        Ok(())
+    }
+
+    fn decode_stored_event(
+        _stored: SerializedEvent,
+        _upcasters: &[ScopedUpcaster],
+        _validated: Validated,
+    ) -> Result<Option<Self::Event>, DependencyDecodeError> {
+        Ok(None)
+    }
 }
 
 impl<Head: EventSourced, Tail: EntityList> EntityList for Cons<Head, Tail> {
     type Event = OneOf<(Head::Id, Head::Event), Tail::Event>;
+
+    fn validate_dependency_types(
+        types: &mut HashSet<&'static str>,
+    ) -> Result<(), DependencyDecoderConfigError> {
+        if !types.insert(Head::AGGREGATE_TYPE) {
+            return Err(DependencyDecoderConfigError::DuplicateAggregateType(
+                Head::AGGREGATE_TYPE,
+            ));
+        }
+
+        Tail::validate_dependency_types(types)
+    }
+
+    fn decode_stored_event(
+        stored: SerializedEvent,
+        upcasters: &[ScopedUpcaster],
+        validated: Validated,
+    ) -> Result<Option<Self::Event>, DependencyDecodeError> {
+        if stored.aggregate_type != Head::AGGREGATE_TYPE {
+            return Ok(Tail::decode_stored_event(stored, upcasters, validated)?.map(OneOf::There));
+        }
+
+        let stream = StreamIdentity::new(&stored.aggregate_type, &stored.aggregate_id);
+        let sequence = stored.sequence;
+
+        let id = stored.aggregate_id.parse::<Head::Id>().map_err(|source| {
+            DependencyDecodeError::InvalidId {
+                stream: stream.clone(),
+                sequence,
+                source: Box::new(source),
+            }
+        })?;
+
+        let stored = upcast(stored, &stream, upcasters)?;
+        let event = decode_payload::<Head::Event>(stored, stream)?;
+
+        Ok(Some(OneOf::Here((id, event))))
+    }
 }
 
 /// Discriminated union of entity events, computed from a

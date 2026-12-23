@@ -7,11 +7,12 @@ use cqrs_es::persist::{
 use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::migrate::MigrateError;
+use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, EventSourced,
-    LeaseRenewal, MaterializedStoreBackend, MaterializedView, Nil, ReconcileError, Table,
-    UnmaterializedStoreBackend, guard_snapshot,
+    ClaimDecision, ClaimOutcome, ClaimRead, CommittedEventRef, CommittedHead, CommittedPosition,
+    CommittedReadError, CompactionPolicy, EventBackend, EventSourced, LeaseRenewal,
+    MaterializedView, Nil, PersistenceBackend, ReconcileError, Table, guard_snapshot,
 };
 
 use crate::committed_feed::{MissingStorageSchema, application_schema};
@@ -156,17 +157,27 @@ impl EventBackend for PostgresBackend {
     }
 }
 
-impl UnmaterializedStoreBackend for PostgresBackend {
+impl PersistenceBackend for PostgresBackend {
+    type PersistenceRepo = PostgresStoreRepository;
+
+    type BootstrapError = PostgresBackendError;
+
+    type ViewBackend = PostgresViewBackend;
+
+    fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
+        self.event_repo(policy)
+    }
+
+    async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
+        self.migrate().await
+    }
+
     async fn reconcile_unmaterialized<Entity: EventSourced<Materialized = Nil>>(
         &self,
     ) -> Result<(), ReconcileError> {
         let (recovery, _) = PostgresRecovery::<Entity>::begin(&self.pool).await?;
         recovery.finish().await
     }
-}
-
-impl MaterializedStoreBackend for PostgresBackend {
-    type ViewBackend = PostgresViewBackend;
 
     async fn reconcile_materialized<Entity>(
         &self,
@@ -185,6 +196,38 @@ impl MaterializedStoreBackend for PostgresBackend {
 
         Box::pin(PostgresRecovery::<Entity>::start_materialized(&self.pool)).await?;
         Ok(MaterializedView::with_backend(self.pool.clone()))
+    }
+
+    async fn committed_head(&self) -> Result<CommittedHead, CommittedReadError<sqlx::Error>> {
+        PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .committed_head()
+        .await
+    }
+
+    async fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<sqlx::Error>> {
+        PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .read_committed(after, through, limit)
+        .await
+    }
+
+    async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<SerializedEvent, CommittedReadError<sqlx::Error>> {
+        PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .load_committed(reference)
+        .await
     }
 }
 
@@ -283,9 +326,8 @@ pub(crate) mod tests {
 
     use event_sorcery::{
         Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventSourced,
-        MaterializedStoreBackend, MaterializedView, MaterializedViewError, Never, Nil, OneOf,
-        PersistenceBackend, Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
-        WorkerName,
+        MaterializedView, MaterializedViewError, Never, Nil, OneOf, PersistenceBackend, Reactor,
+        ReactorContext, ReconcileError, Store, StoreBuilder, Table, WorkerName,
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
@@ -1567,15 +1609,15 @@ pub(crate) mod tests {
             .unwrap();
 
         let mut recovery = control.begin().await.unwrap();
-        event_sorcery::recover_materialized_view::<ProjectedNote<1>>(
-            &mut crate::projection_recovery::PostgresMaterializedViewRecovery {
-                connection: &mut recovery,
-                schema: "public",
-            },
-            &event_sorcery::MaterializedViewRecoveryMode::RebuildAll,
-        )
-        .await
-        .unwrap();
+        let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
+            connection: &mut recovery,
+            schema: "public",
+        };
+
+        storage
+            .recover::<ProjectedNote<1>>(&event_sorcery::MaterializedViewRecoveryMode::RebuildAll)
+            .await
+            .unwrap();
 
         let writing_id = id.clone();
         let writing = tokio::spawn(async move {

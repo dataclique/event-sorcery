@@ -7,8 +7,8 @@ use std::num::{IntErrorKind, ParseIntError};
 
 use super::fixtures::{Alpha, AlphaEvent, Beta, BetaEvent, BetaFixture};
 use crate::{
-    DependencyDecodeError, DependencyDecoder, DependencyDecoderConfigError, OneOf, ReplayUpcaster,
-    ScopedUpcaster, StreamIdentity,
+    DependencyDecodeError, DependencyDecoder, DependencyDecoderConfigError, OneOf, ScopedUpcaster,
+    StreamIdentity,
 };
 
 type TwoEntityList = deps![Alpha, Beta];
@@ -143,10 +143,8 @@ fn different_dependencies_cannot_share_a_stored_name() {
 
 #[test]
 fn upcasters_must_target_a_declared_aggregate() {
-    let undeclared = ScopedUpcaster {
-        aggregate_type: "Alphas",
-        upcaster: Box::new(RenameBorn),
-    };
+    let mut undeclared = ScopedUpcaster::for_entity::<Alpha>(RenameBorn);
+    undeclared.aggregate_type = "Alphas";
 
     assert!(matches!(
         DependencyDecoder::<TwoEntityList>::new(vec![undeclared]),
@@ -162,7 +160,7 @@ fn upcasters_must_target_a_declared_aggregate() {
 fn each_upcaster_sees_the_output_of_the_previous_rule() {
     let decoder = DependencyDecoder::<TwoEntityList>::new(vec![
         ScopedUpcaster::for_entity::<Alpha>(RenameBorn),
-        ScopedUpcaster::for_entity::<Alpha>(RequireBirthMarker),
+        ScopedUpcaster::try_for_entity::<Alpha>(require_birth_marker),
     ])
     .unwrap();
 
@@ -263,7 +261,7 @@ struct MissingBirthMarker;
 #[test]
 fn rejected_legacy_payload_stops_before_a_later_rule_can_accept_it() {
     let decoder = DependencyDecoder::<TwoEntityList>::new(vec![
-        ScopedUpcaster::for_entity::<Alpha>(RequireBirthMarker),
+        ScopedUpcaster::try_for_entity::<Alpha>(require_birth_marker),
         ScopedUpcaster::for_entity::<Alpha>(UpgradeBorn),
     ])
     .unwrap();
@@ -288,20 +286,15 @@ fn rejected_legacy_payload_stops_before_a_later_rule_can_accept_it() {
     assert!(source.is::<MissingBirthMarker>());
 }
 
-struct RequireBirthMarker;
-
-impl ReplayUpcaster for RequireBirthMarker {
-    fn try_upcast(
-        &self,
-        event: SerializedEvent,
-    ) -> Result<SerializedEvent, Box<dyn Error + Send + Sync>> {
-        if !UpgradeBorn.can_upcast(&event.event_type, &event.event_version) {
-            return Ok(event);
-        }
-
-        event.payload.get("legacy").ok_or(MissingBirthMarker)?;
-        Ok(UpgradeBorn.upcast(event))
+fn require_birth_marker(
+    event: SerializedEvent,
+) -> Result<SerializedEvent, Box<dyn Error + Send + Sync>> {
+    if !UpgradeBorn.can_upcast(&event.event_type, &event.event_version) {
+        return Ok(event);
     }
+
+    event.payload.get("legacy").ok_or(MissingBirthMarker)?;
+    Ok(UpgradeBorn.upcast(event))
 }
 
 struct RenameBorn;

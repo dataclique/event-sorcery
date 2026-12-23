@@ -1,36 +1,29 @@
 //! Persistence capabilities for native stores, independent of worker operation.
 
 use cqrs_es::Aggregate;
-use cqrs_es::persist::{PersistedEventRepository, PersistenceError, SerializedSnapshot};
+use cqrs_es::persist::{
+    PersistedEventRepository, PersistenceError, SerializedEvent, SerializedSnapshot,
+};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use tracing::warn;
 
 use crate::engine::EngineError;
 use crate::schema_registry::{REGISTRY_ID, SchemaRegistryWriter};
 use crate::{
-    CompactionPolicy, EventBackend, EventSourced, MaterializedView, NativeMaterializedViewBackend,
-    Nil, ReconcileError, SchemaReconciliation, SchemaRegistry, SchemaTarget, Table,
+    CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, CompactionPolicy,
+    EventSourced, MaterializedView, Nil, ReconcileError, SchemaReconciliation, SchemaRegistry,
+    SchemaTarget, Table, ViewBackend,
 };
 
-/// Storage required to execute and reload native aggregates.
+/// Storage required to execute, reconcile, and reload native aggregates.
 ///
 /// Repositories must atomically persist command events, snapshots and dispatched
 /// jobs. Bootstrap applies library-owned migrations; it does not reconcile an
 /// entity's schema or start workers. Callers invoke bootstrap explicitly.
 ///
-/// Existing [`crate::EventBackend`] implementations receive this capability
-/// automatically. Backend authors implement either this narrower contract or
-/// `EventBackend`, not both. Existing backend member names remain unambiguous:
-///
 /// ```
 /// use event_sorcery::*;
-///
-/// fn repository<Backend: EventBackend>(
-///     backend: &Backend,
-///     _store: Option<&Store<SchemaRegistry, Backend>>,
-/// ) -> Backend::EventRepo {
-///     backend.event_repo(CompactionPolicy::Retain)
-/// }
 ///
 /// fn persistence_only<Backend: PersistenceBackend>(backend: Backend) {
 ///     let _builder = StoreBuilder::<SchemaRegistry, Backend>::with_backend(backend);
@@ -49,6 +42,9 @@ pub trait PersistenceBackend: Clone + Send + Sync + 'static {
     /// Failure while applying library-owned storage migrations.
     type BootstrapError: std::error::Error + Send + Sync + 'static;
 
+    /// View repository family used by recovered materialized views.
+    type ViewBackend: ViewBackend;
+
     /// Constructs a repository honoring the entity's retention policy.
     fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo;
 
@@ -56,26 +52,38 @@ pub trait PersistenceBackend: Clone + Send + Sync + 'static {
     fn bootstrap_persistence(
         &self,
     ) -> impl Future<Output = Result<(), Self::BootstrapError>> + Send;
-}
 
-/// Native startup capability for entities without materialized state.
-pub trait UnmaterializedStoreBackend: PersistenceBackend {
+    /// Reconciles schema state for an entity without a materialized view.
     fn reconcile_unmaterialized<Entity: EventSourced<Materialized = Nil>>(
         &self,
     ) -> impl Future<Output = Result<(), ReconcileError>> + Send;
-}
 
-/// Native startup for entities with a materialized view, independent of workers.
-pub trait MaterializedStoreBackend: PersistenceBackend {
-    /// View repository family used by the returned, fully recovered projection.
-    type ViewBackend: NativeMaterializedViewBackend;
-
-    /// Recovers view state and records the schema before publishing a projection.
+    /// Recovers view state and records the schema before publishing a materialized view.
     fn reconcile_materialized<Entity>(
         &self,
     ) -> impl Future<Output = Result<MaterializedView<Entity, Self::ViewBackend>, ReconcileError>> + Send
     where
         Entity: EventSourced<Materialized = Table> + 'static;
+
+    /// Captures the latest committed boundary, or identifies an active empty feed.
+    fn committed_head(
+        &self,
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<sqlx::Error>>> + Send;
+
+    /// Reads at most `limit` committed references in `(after, through]`, starting
+    /// at genesis when `after` is absent.
+    fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<sqlx::Error>>> + Send;
+
+    /// Revalidates a committed reference and loads its serialized event envelope.
+    fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<sqlx::Error>>> + Send;
 }
 
 /// Stable identity of the singleton schema authority's event stream.
@@ -104,19 +112,6 @@ pub async fn register_schema<Entity: EventSourced, Repository: PersistedEventRep
         Entity::COMPACTION_POLICY,
     );
     SchemaRegistryWriter::new(repository).record(&target).await
-}
-
-impl<Backend: EventBackend> PersistenceBackend for Backend {
-    type PersistenceRepo = <Backend as EventBackend>::EventRepo;
-    type BootstrapError = <Backend as EventBackend>::Error;
-
-    fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
-        <Backend as EventBackend>::event_repo(self, policy)
-    }
-
-    async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
-        <Backend as EventBackend>::migrate(self).await
-    }
 }
 
 /// Applies the shared retention policy to a repository's decoded snapshot.

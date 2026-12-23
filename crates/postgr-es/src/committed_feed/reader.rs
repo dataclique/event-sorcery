@@ -5,8 +5,8 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
-    EnvelopeDecodeError, FeedGeneration, HistoryFault, StreamIdentity,
+    CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, EnvelopeDecodeError,
+    FeedGeneration, HistoryFault, StreamIdentity,
 };
 
 use super::read_head;
@@ -183,30 +183,6 @@ impl PostgresEventRepository {
             .await
             .map_err(CommittedReadError::Storage)?;
         Ok(transaction)
-    }
-}
-
-impl CommittedEventReader for PostgresEventRepository {
-    type Error = sqlx::Error;
-
-    async fn committed_head(&self) -> Result<CommittedHead, CommittedReadError<Self::Error>> {
-        Self::committed_head(self).await
-    }
-
-    async fn read_committed(
-        &self,
-        after: Option<CommittedPosition>,
-        through: CommittedPosition,
-        limit: NonZeroUsize,
-    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>> {
-        Self::read_committed(self, after, through, limit).await
-    }
-
-    async fn load_committed(
-        &self,
-        reference: &CommittedEventRef,
-    ) -> Result<SerializedEvent, CommittedReadError<Self::Error>> {
-        Self::load_committed(self, reference).await
     }
 }
 

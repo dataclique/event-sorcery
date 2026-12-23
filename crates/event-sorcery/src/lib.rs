@@ -119,20 +119,19 @@ use std::str::FromStr;
 
 pub use event_sorcery_core::{
     CompactionPolicy, MaterializedViewCheckpoint, MaterializedViewRecoveryMode,
-    MaterializedViewRecoveryStorage, MaterializedViewReplayRow, SnapshotHistory, Table,
+    MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 
 pub use committed_event::{
-    CommittedEventReader, CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError,
-    EnvelopeDecodeError, FeedGeneration, HistoryFault, PositionOutOfRange,
+    CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, EnvelopeDecodeError,
+    FeedGeneration, HistoryFault, PositionOutOfRange,
 };
 #[doc(hidden)]
 pub use dependency::Cons;
 pub use dependency::Nil;
 pub use dependency::{Dependent, EntityList, Fold, HasEntity, OneOf, SyncFold};
 pub use dependency_decoder::{
-    DecodeDependencies, DependencyDecodeError, DependencyDecoder, DependencyDecoderConfigError,
-    ReplayUpcaster, ScopedUpcaster,
+    DependencyDecodeError, DependencyDecoder, DependencyDecoderConfigError, ScopedUpcaster,
 };
 pub use deterministic_projection::Projection;
 #[doc(hidden)]
@@ -164,12 +163,11 @@ pub use job::{
 use lifecycle::Lifecycle;
 pub use lifecycle::{LifecycleError, Never};
 pub use persistence::{
-    MaterializedStoreBackend, PersistenceBackend, SCHEMA_REGISTRY_ID, UnmaterializedStoreBackend,
-    guard_snapshot, reconcile_schema, register_schema,
+    PersistenceBackend, SCHEMA_REGISTRY_ID, guard_snapshot, reconcile_schema, register_schema,
 };
 pub use projection::{Column, MaterializedView, MaterializedViewError};
 pub use projection_processor::ProjectionId;
-pub use projection_recovery::recover_materialized_view;
+pub use projection_recovery::{MaterializedViewReplay, validate_materialized_view_recovery};
 pub use reactor::{
     RETRY_BASE_DELAY_MS, RETRY_MAX_ATTEMPTS, RETRY_MAX_DELAY_MS, Reactor, ReactorContext,
     retry_with_backoff,
@@ -184,7 +182,7 @@ pub use testing::{
     buffer_pending_job, find_recovered_jobs, plan_test_claim, recover_job_queue_row, replay,
     with_pending_jobs,
 };
-pub use view_backend::{NativeMaterializedViewBackend, ViewBackend, ViewUpdateError};
+pub use view_backend::{ViewBackend, ViewUpdateError};
 #[cfg(any(test, feature = "test-support"))]
 pub use wire::test_store;
 pub use wire::{StoreBuilder, load_entity, send_command};
@@ -270,7 +268,12 @@ pub trait EventSourced:
     Clone + Debug + Send + Sync + Sized + Serialize + DeserializeOwned + 'static
 {
     /// Aggregate identity type, used as the key in the event store.
-    type Id: Debug + Display + FromStr + Clone + Send + Sync;
+    type Id: Debug
+        + Display
+        + FromStr<Err: std::error::Error + Send + Sync + 'static>
+        + Clone
+        + Send
+        + Sync;
     /// Domain error type returned by command handlers and event
     /// application.
     type Error: DomainError;

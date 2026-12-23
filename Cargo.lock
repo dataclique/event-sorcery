@@ -656,7 +656,6 @@ name = "event-sorcery-core"
 version = "0.7.0"
 dependencies = [
  "cqrs-es",
- "indexed-query",
  "serde",
  "serde_json",
  "sqlx",

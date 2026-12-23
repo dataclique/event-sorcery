@@ -354,9 +354,9 @@ where
                 envelope.payload.clone(),
             );
 
-            // No retry here by design -- wrap the reactor in `RetryOnBusy`
-            // (gated by `IdempotentReactor`) to retry on transient SQLite
-            // busy errors. See `docs/cqrs.md`'s "Reactors" section.
+            // No retry here by design -- wrap an idempotent reactor in
+            // `RetryOnBusy` to retry on transient SQLite busy errors. See
+            // `docs/cqrs.md`'s "Reactors" section.
             let Some(sequence) = NonZeroUsize::new(envelope.sequence) else {
                 error!(
                     aggregate_id,

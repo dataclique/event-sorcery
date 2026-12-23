@@ -53,12 +53,12 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use thiserror::Error;
 
 use event_sorcery::projection_processor::{
-    self, Candidate, CatchUpError, CatchUpStorage, DecodeDependencies, ProjectionId,
-    PublishedCheckpoint, PublishedRow, RegistrationToken, RowFence, WriteVersion,
+    Candidate, CatchUpError, ProjectionId, PublishedCheckpoint, PublishedRow, RegistrationToken,
+    ReplayDriver, ReplayError, ReplayStep, RowFence, WriteVersion,
 };
 use event_sorcery::{
-    CommittedEventReader, CommittedPosition, DependencyDecoder, FeedGeneration, HistoryFault,
-    Projection,
+    CommittedEventRef, CommittedHead, CommittedPosition, CommittedReadError, DependencyDecoder,
+    FeedGeneration, HistoryFault, Projection,
 };
 
 /// Durable configuration the caller expects to recover.
@@ -104,21 +104,121 @@ impl<Model: Projection> VersionedDefinition<Model> {
     }
 }
 
+enum FeedReader {
+    Live(crate::PostgresEventRepository),
+    #[cfg(test)]
+    Paused(std::sync::Arc<tests::PausedReader>),
+    #[cfg(test)]
+    Empty(FeedGeneration),
+}
+
+impl FeedReader {
+    async fn committed_head(&self) -> Result<CommittedHead, CommittedReadError<sqlx::Error>> {
+        match self {
+            Self::Live(reader) => reader.committed_head().await,
+            #[cfg(test)]
+            Self::Paused(paused) => paused.reader.committed_head().await,
+            #[cfg(test)]
+            Self::Empty(generation) => Ok(CommittedHead::Empty {
+                generation: *generation,
+            }),
+        }
+    }
+
+    async fn read_committed(
+        &self,
+        after: Option<CommittedPosition>,
+        through: CommittedPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<sqlx::Error>> {
+        match self {
+            Self::Live(reader) => reader.read_committed(after, through, limit).await,
+            #[cfg(test)]
+            Self::Paused(paused) => paused.reader.read_committed(after, through, limit).await,
+            #[cfg(test)]
+            Self::Empty(_) => Err(CommittedReadError::InvalidRange),
+        }
+    }
+
+    async fn load_committed(
+        &self,
+        reference: &CommittedEventRef,
+    ) -> Result<cqrs_es::persist::SerializedEvent, CommittedReadError<sqlx::Error>> {
+        match self {
+            Self::Live(reader) => reader.load_committed(reference).await,
+            #[cfg(test)]
+            Self::Paused(paused) => {
+                if reference.position == paused.pause_at {
+                    paused.waiting.notify_one();
+                    paused.resume.notified().await;
+                }
+                paused.reader.load_committed(reference).await
+            }
+            #[cfg(test)]
+            Self::Empty(_) => Err(CommittedReadError::InvalidRange),
+        }
+    }
+}
+
+async fn drive_replay<Model: Projection>(
+    mut driver: ReplayDriver<'_, Model>,
+    reader: &FeedReader,
+    store: &CheckpointStore,
+    token: RegistrationToken,
+) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+where
+    Model::Payload: PartialEq,
+{
+    use ReplayStep::{Complete, Publish, ReadPage};
+
+    loop {
+        match driver.next_step()? {
+            ReadPage(request) => {
+                let page = reader
+                    .read_committed(request.after, request.through, request.limit)
+                    .await
+                    .map_err(|source| ReplayError::Page {
+                        through: request.through,
+                        source,
+                    })?;
+
+                if let Some(mut fold) = driver.begin_page(request, page)? {
+                    while let Some(reference) = fold.next_reference() {
+                        let position = reference.position;
+                        let stored = reader
+                            .load_committed(reference)
+                            .await
+                            .map_err(|source| ReplayError::Envelope { position, source })?;
+
+                        fold.apply_envelope(stored)?;
+                    }
+                    fold.finish()?;
+                }
+            }
+            Publish { fence, candidate } => {
+                let version = store
+                    .publish(token, fence, candidate)
+                    .await
+                    .map_err(CatchUpError::Publish)?;
+
+                driver.confirm_published(version);
+            }
+            Complete(row) => return Ok(row),
+        }
+    }
+}
+
 /// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
-pub struct PostgresProjectionAdapter<Reader, Model: Projection> {
+pub struct PostgresProjectionAdapter<Model: Projection> {
     store: CheckpointStore,
     token: RegistrationToken,
-    reader: Reader,
+    reader: FeedReader,
     model: Model,
     decoder: DependencyDecoder<Model::Dependencies>,
     limit: NonZeroUsize,
 }
 
-impl<Model> PostgresProjectionAdapter<crate::PostgresEventRepository, Model>
-where
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-{
+impl<Model: Projection> PostgresProjectionAdapter<Model> {
     /// Bind a registered projection to the feed and checkpoints in the same database.
     ///
     /// See the [provisioning contract](crate::projection_checkpoint#provisioning)
@@ -142,7 +242,7 @@ where
             recover,
         } = definition.match_configuration(configuration)?;
 
-        let reader = crate::PostgresEventRepository { pool: pool.clone() };
+        let reader = FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() });
         Self::bind(
             pool,
             projection_id,
@@ -177,7 +277,7 @@ where
     where
         Model::Payload: PartialEq,
     {
-        let reader = crate::PostgresEventRepository { pool: pool.clone() };
+        let reader = FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() });
         let (store, RecoveredDefinition { model, decoder }) = async {
             let MatchedDefinition {
                 configuration,
@@ -197,16 +297,15 @@ where
         .await
         .map_err(CatchUpError::Load)?;
 
-        projection_processor::rebuild(&reader, &store, token, &model, &decoder, limit).await
+        let original = store
+            .load_checkpoint(token)
+            .await
+            .map_err(CatchUpError::Load)?;
+        let head = reader.committed_head().await?;
+        let driver = ReplayDriver::rebuild(original, head, &model, &decoder, limit)?;
+        drive_replay(driver, &reader, &store, token).await
     }
-}
 
-impl<Reader, Model> PostgresProjectionAdapter<Reader, Model>
-where
-    Reader: CommittedEventReader + Sync,
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-{
     /// Bind an existing registration and recover its executable definition.
     ///
     /// Apply [`crate::MIGRATOR`], record immutable inputs in `projection_configuration`,
@@ -227,7 +326,7 @@ where
         pool: PgPool,
         projection_id: ProjectionId,
         token: RegistrationToken,
-        reader: Reader,
+        reader: FeedReader,
         limit: NonZeroUsize,
         configuration: ProjectionConfiguration,
         recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
@@ -266,19 +365,20 @@ where
     /// An unchanged row does not prove rollback while the original commit can still finish.
     pub async fn rebuild(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
     where
         Model::Payload: PartialEq,
     {
-        projection_processor::rebuild(
-            &self.reader,
-            &self.store,
-            self.token,
-            &self.model,
-            &self.decoder,
-            self.limit,
-        )
-        .await
+        let original = self
+            .store
+            .load_checkpoint(self.token)
+            .await
+            .map_err(CatchUpError::Load)?;
+
+        let head = self.reader.committed_head().await?;
+        let driver = ReplayDriver::rebuild(original, head, &self.model, &self.decoder, self.limit)?;
+
+        drive_replay(driver, &self.reader, &self.store, self.token).await
     }
 
     /// Catch up through the committed feed boundary captured by the processor.
@@ -288,19 +388,19 @@ where
     /// before retrying. A matching row does not identify the attempt that wrote it.
     pub async fn catch_up(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
     where
         Model::Payload: PartialEq,
     {
-        projection_processor::catch_up(
-            &self.reader,
-            &self.store,
-            self.token,
-            &self.model,
-            &self.decoder,
-            self.limit,
-        )
-        .await
+        let row = self
+            .store
+            .load(self.token)
+            .await
+            .map_err(CatchUpError::Load)?;
+
+        let head = self.reader.committed_head().await?;
+        let driver = ReplayDriver::catch_up(row, head, &self.model, &self.decoder, self.limit)?;
+        drive_replay(driver, &self.reader, &self.store, self.token).await
     }
 }
 
@@ -372,9 +472,7 @@ impl CheckpointStore {
     }
 }
 
-impl CatchUpStorage for CheckpointStore {
-    type Error = PublishError;
-
+impl CheckpointStore {
     async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, PublishError> {
         let mut transaction = self.pool.begin().await?;
         let binding = lock_registration(&mut transaction, self.projection_id)
@@ -1341,7 +1439,7 @@ mod tests {
             ..store
         };
         assert!(matches!(
-            event_sorcery::projection_processor::CatchUpStorage::load(&different, token).await,
+            different.load(token).await,
             Err(PublishError::IncompatibleConfiguration)
         ));
     }
@@ -1366,8 +1464,7 @@ mod tests {
             },
         };
         let token = registration_token();
-        let verify_result =
-            event_sorcery::projection_processor::CatchUpStorage::load(&store, token).await;
+        let verify_result = store.load(token).await;
         assert!(
             matches!(verify_result, Err(PublishError::IncompatibleConfiguration)),
             "{verify_result:?}"
@@ -1503,10 +1600,7 @@ mod tests {
 
     fn recover_without_upcasters<Model: event_sorcery::Projection>(
         model: Model,
-    ) -> Result<super::RecoveredDefinition<Model>, PublishError>
-    where
-        Model::Dependencies: event_sorcery::projection_processor::DecodeDependencies,
-    {
+    ) -> Result<super::RecoveredDefinition<Model>, PublishError> {
         let decoder = event_sorcery::DependencyDecoder::new(vec![])?;
         Ok(super::RecoveredDefinition { model, decoder })
     }
@@ -1754,7 +1848,7 @@ mod tests {
             pool.clone(),
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty(generation),
             std::num::NonZeroUsize::MIN,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -1781,7 +1875,7 @@ mod tests {
                 pool.clone(),
                 projection_id(),
                 RegistrationToken(TOKEN.parse().unwrap()),
-                EmptyFeed(generation),
+                super::FeedReader::Empty(generation),
                 std::num::NonZeroUsize::MIN,
                 definition,
                 |_| recover_without_upcasters(Totals),
@@ -1878,46 +1972,11 @@ mod tests {
         );
     }
 
-    struct PausedReader {
-        reader: crate::PostgresEventRepository,
-        pause_at: CommittedPosition,
-        waiting: tokio::sync::Notify,
-        resume: tokio::sync::Notify,
-    }
-
-    impl event_sorcery::CommittedEventReader for &PausedReader {
-        type Error = sqlx::Error;
-
-        async fn committed_head(
-            &self,
-        ) -> Result<event_sorcery::CommittedHead, event_sorcery::CommittedReadError<Self::Error>>
-        {
-            self.reader.committed_head().await
-        }
-
-        async fn read_committed(
-            &self,
-            after: Option<CommittedPosition>,
-            through: CommittedPosition,
-            limit: std::num::NonZeroUsize,
-        ) -> Result<
-            Vec<event_sorcery::CommittedEventRef>,
-            event_sorcery::CommittedReadError<Self::Error>,
-        > {
-            self.reader.read_committed(after, through, limit).await
-        }
-
-        async fn load_committed(
-            &self,
-            reference: &event_sorcery::CommittedEventRef,
-        ) -> Result<cqrs_es::persist::SerializedEvent, event_sorcery::CommittedReadError<Self::Error>>
-        {
-            if reference.position == self.pause_at {
-                self.waiting.notify_one();
-                self.resume.notified().await;
-            }
-            self.reader.load_committed(reference).await
-        }
+    pub(super) struct PausedReader {
+        pub(super) reader: crate::PostgresEventRepository,
+        pub(super) pause_at: CommittedPosition,
+        pub(super) waiting: tokio::sync::Notify,
+        pub(super) resume: tokio::sync::Notify,
     }
 
     #[sqlx::test(migrations = false)]
@@ -1968,19 +2027,19 @@ mod tests {
             .rows_affected();
             assert_eq!(affected, 1);
         }
-        let paused = PausedReader {
+        let paused = std::sync::Arc::new(PausedReader {
             reader: crate::PostgresEventRepository { pool: pool.clone() },
             pause_at: CommittedPosition::from_storage(uuid, 9).unwrap(),
             waiting: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
-        };
+        });
         let token = event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap());
         let limit = std::num::NonZeroUsize::MIN;
         let rebuild = super::PostgresProjectionAdapter::bind(
             pool.clone(),
             projection_id(),
             token,
-            &paused,
+            super::FeedReader::Paused(std::sync::Arc::clone(&paused)),
             limit,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -1991,7 +2050,7 @@ mod tests {
             pool.clone(),
             projection_id(),
             token,
-            repository,
+            super::FeedReader::Live(repository),
             limit,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -2118,9 +2177,7 @@ mod tests {
             1
         );
         assert_eq!(
-            event_sorcery::CommittedEventReader::committed_head(&observer.reader)
-                .await
-                .unwrap(),
+            observer.reader.committed_head().await.unwrap(),
             event_sorcery::CommittedHead::At(head)
         );
         assert!(matches!(
@@ -2186,7 +2243,7 @@ mod tests {
             pool,
             projection_id(),
             super::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty(generation),
             std::num::NonZeroUsize::MIN,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -2234,7 +2291,7 @@ mod tests {
             pool.clone(),
             projection_id(),
             event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty(generation),
             std::num::NonZeroUsize::MIN,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -2384,17 +2441,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let paused = PausedReader {
+        let paused = std::sync::Arc::new(PausedReader {
             reader: crate::PostgresEventRepository { pool: pool.clone() },
             pause_at: second,
             waiting: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
-        };
+        });
         let adapter = super::PostgresProjectionAdapter::bind(
             pool.clone(),
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
-            &paused,
+            super::FeedReader::Paused(std::sync::Arc::clone(&paused)),
             std::num::NonZeroUsize::MIN,
             definition,
             recover_weighted_notes,
@@ -2503,10 +2560,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let event_sorcery::CommittedHead::At(head) =
-            event_sorcery::CommittedEventReader::committed_head(&repository)
-                .await
-                .unwrap()
+        let event_sorcery::CommittedHead::At(head) = repository.committed_head().await.unwrap()
         else {
             panic!("enqueue must advance the committed feed");
         };
@@ -2527,9 +2581,9 @@ mod tests {
                 pool,
                 projection_id(),
                 token,
-                crate::PostgresEventRepository {
+                super::FeedReader::Live(crate::PostgresEventRepository {
                     pool: repository.pool.clone(),
-                },
+                }),
                 std::num::NonZeroUsize::MIN,
                 configuration(),
                 |_| recover_without_upcasters(Totals),
@@ -2638,7 +2692,7 @@ mod tests {
             pool.clone(),
             projection_id(),
             event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
-            crate::PostgresEventRepository { pool: pool.clone() },
+            super::FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() }),
             std::num::NonZeroUsize::MIN,
             configuration(),
             |_| recover_without_upcasters(RejectNotes),
@@ -2671,7 +2725,7 @@ mod tests {
             pool.clone(),
             projection_id(),
             event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty(generation),
             std::num::NonZeroUsize::MIN,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -2746,51 +2800,6 @@ mod tests {
             )
         ));
         assert_eq!(persisted().await.unwrap(), expected);
-    }
-
-    struct EmptyFeed(FeedGeneration);
-
-    impl event_sorcery::CommittedEventReader for EmptyFeed {
-        type Error = event_sorcery::Never;
-
-        fn committed_head(
-            &self,
-        ) -> impl Future<
-            Output = Result<
-                event_sorcery::CommittedHead,
-                event_sorcery::CommittedReadError<Self::Error>,
-            >,
-        > {
-            std::future::ready(Ok(event_sorcery::CommittedHead::Empty {
-                generation: self.0,
-            }))
-        }
-
-        fn read_committed(
-            &self,
-            _: Option<CommittedPosition>,
-            _: CommittedPosition,
-            _: std::num::NonZeroUsize,
-        ) -> impl Future<
-            Output = Result<
-                Vec<event_sorcery::CommittedEventRef>,
-                event_sorcery::CommittedReadError<Self::Error>,
-            >,
-        > {
-            std::future::ready(Err(event_sorcery::CommittedReadError::InvalidRange))
-        }
-
-        fn load_committed(
-            &self,
-            _: &event_sorcery::CommittedEventRef,
-        ) -> impl Future<
-            Output = Result<
-                cqrs_es::persist::SerializedEvent,
-                event_sorcery::CommittedReadError<Self::Error>,
-            >,
-        > {
-            std::future::ready(Err(event_sorcery::CommittedReadError::InvalidRange))
-        }
     }
 
     struct Totals;
@@ -2956,7 +2965,7 @@ mod tests {
             pool,
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty(generation),
             std::num::NonZeroUsize::MIN,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -2999,19 +3008,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        let event_sorcery::CommittedHead::At(head) =
-            event_sorcery::CommittedEventReader::committed_head(&reader)
-                .await
-                .unwrap()
-        else {
+        let event_sorcery::CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
             panic!("expected committed job");
         };
-        let paused = PausedReader {
+        let paused = std::sync::Arc::new(PausedReader {
             reader,
             pause_at: head,
             waiting: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
-        };
+        });
         let races = async {
             for (operation, identity) in [
                 ("catch_up", "01ARZ3NDEKTSV4RRFFQ69G5FAX"),
@@ -3032,7 +3037,7 @@ mod tests {
                     pool.clone(),
                     id,
                     token,
-                    &paused,
+                    super::FeedReader::Paused(std::sync::Arc::clone(&paused)),
                     std::num::NonZeroUsize::MIN,
                     configuration(),
                     |_| recover_without_upcasters(Totals),
@@ -3043,7 +3048,7 @@ mod tests {
                     pool.clone(),
                     id,
                     token,
-                    crate::PostgresEventRepository { pool: pool.clone() },
+                    super::FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() }),
                     std::num::NonZeroUsize::MIN,
                     configuration(),
                     |_| recover_without_upcasters(Totals),
@@ -3085,7 +3090,7 @@ mod tests {
             pool,
             projection_id(),
             super::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty(generation),
             std::num::NonZeroUsize::MIN,
             configuration(),
             |_| recover_without_upcasters(Totals),
@@ -3111,7 +3116,7 @@ mod tests {
                 pool.clone(),
                 projection_id(),
                 RegistrationToken(TOKEN.parse().unwrap()),
-                EmptyFeed(generation),
+                super::FeedReader::Empty(generation),
                 std::num::NonZeroUsize::MIN,
                 configuration(),
                 |_| recover_without_upcasters(Totals),
@@ -3170,7 +3175,7 @@ mod tests {
                 pool,
                 projection_id(),
                 RegistrationToken(TOKEN.parse().unwrap()),
-                EmptyFeed(generation),
+                super::FeedReader::Empty(generation),
                 std::num::NonZeroUsize::MIN,
                 configuration(),
                 |_| recover_without_upcasters(Totals),

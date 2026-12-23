@@ -19,8 +19,8 @@ use super::{
     pending_seed_payload, plan_claim,
 };
 use crate::{
-    ClaimOutcome, EventBackend, LeaseRenewal, MaterializedStoreBackend, MaterializedViewError,
-    Never, ReconcileError, SendError, Store,
+    ClaimOutcome, EventBackend, LeaseRenewal, MaterializedViewError, Never, PersistenceBackend,
+    ReconcileError, SendError, Store,
 };
 
 type QueueScan = BoxFuture<'static, Result<Vec<String>, MaterializedViewError<JobState>>>;
@@ -28,14 +28,14 @@ type QueueScan = BoxFuture<'static, Result<Vec<String>, MaterializedViewError<Jo
 /// The durable-jobs runtime over one [`EventBackend`].
 ///
 /// Workers share the job store and the recovered queue projection across job types.
-pub struct JobRuntime<Backend: EventBackend> {
+pub struct JobRuntime<Backend: EventBackend + PersistenceBackend> {
     pub(super) backend: Backend,
     pub(super) jobs: Arc<Store<JobState, Backend>>,
     pub(super) scan: Arc<dyn Fn(Predicate, Order, i64) -> QueueScan + Send + Sync>,
     pub(super) recipients: Arc<super::delivery::Recipients>,
 }
 
-impl<Backend: EventBackend + MaterializedStoreBackend> JobRuntime<Backend> {
+impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
     /// Opens the job store and recovers its queue projection on an already-migrated backend.
     /// The caller owns migrations.
     pub async fn build(backend: Backend) -> Result<Self, ReconcileError> {
@@ -222,7 +222,7 @@ impl<BackendError> From<MaterializedViewError<JobState>> for JobRuntimeError<Bac
     }
 }
 
-impl<Backend: EventBackend> Clone for JobRuntime<Backend> {
+impl<Backend: EventBackend + PersistenceBackend> Clone for JobRuntime<Backend> {
     fn clone(&self) -> Self {
         Self {
             backend: self.backend.clone(),
@@ -233,13 +233,15 @@ impl<Backend: EventBackend> Clone for JobRuntime<Backend> {
     }
 }
 
-impl<Backend: EventBackend> JobRuntime<Backend> {
+impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
     /// Enqueues an ordinary job from an already encoded payload.
     ///
     /// ```
-    /// use event_sorcery::{EventBackend, JobId, JobKind, JobRuntime, JobRuntimeError};
+    /// use event_sorcery::{
+    ///     EventBackend, JobId, JobKind, JobRuntime, JobRuntimeError, PersistenceBackend,
+    /// };
     ///
-    /// async fn submit<B: EventBackend>(
+    /// async fn submit<B: EventBackend + PersistenceBackend>(
     ///     runtime: &JobRuntime<B>,
     /// ) -> Result<Vec<String>, JobRuntimeError<B::Error>> {
     ///     let kind = JobKind::new("cleanup");
@@ -510,7 +512,7 @@ impl<Backend: EventBackend> JobRuntime<Backend> {
     ///
     /// ```compile_fail,E0271
     /// use event_sorcery::{EventBackend, Job, JobRuntime};
-    /// async fn bypass<B: EventBackend, J: Job<Id = u64>>(runtime: &JobRuntime<B>, job: J) {
+    /// async fn bypass<B: EventBackend + PersistenceBackend, J: Job<Id = u64>>(runtime: &JobRuntime<B>, job: J) {
     ///     let _ = runtime.enqueue(job).await;
     /// }
     /// ```

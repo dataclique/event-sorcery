@@ -244,7 +244,8 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
                     schema: &schema,
                 },
             };
-            event_sorcery::recover_materialized_view::<Entity>(&mut staged, &RebuildAll)
+            staged
+                .recover::<Entity>(&RebuildAll)
                 .await
                 .map_err(recovery_error)?;
 
@@ -321,7 +322,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             connection: &mut self.transaction,
             schema: &self.schema,
         };
-        event_sorcery::recover_materialized_view::<Entity>(&mut storage, mode).await
+        storage.recover::<Entity>(mode).await
     }
 
     pub(crate) async fn finish(mut self) -> Result<(), ReconcileError> {

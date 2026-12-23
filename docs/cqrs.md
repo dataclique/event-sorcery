@@ -229,7 +229,7 @@ before building each participating store. The
 committed events; its effects are not part of the originating commit.
 
 A retry can repeat a successful earlier effect. Use `sqlite_es::RetryOnBusy`
-only for an `IdempotentReactor`. The
+only for an idempotent reactor. The
 [SQLite busy-retry notes](sqlx.md#sqlite_busy-vs-sqlite_busy_snapshot) explain
 which errors qualify. If a command and a job must commit together, use dispatch
 rather than enqueueing from a reactor.

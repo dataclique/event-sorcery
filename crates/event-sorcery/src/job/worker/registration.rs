@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::{Clock, EventStoreBackend, Job, JobWorkerConfig};
 use crate::job::delivery::Recipients;
-use crate::{EventBackend, JobContext, JobRuntime, Never, WorkerName};
+use crate::{EventBackend, JobContext, JobRuntime, Never, PersistenceBackend, WorkerName};
 
 /// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
 /// receives the job's durable identity alongside its input.
@@ -35,7 +35,7 @@ impl<Args, Input: Send + Sync + 'static> FromRequest<Task<Args>> for JobInput<In
 
 /// Register a job using the execution path inferred from its implementation.
 #[doc(hidden)]
-pub fn register<J: Job, Backend: EventBackend + Unpin>(
+pub fn register<J: Job, Backend: EventBackend + PersistenceBackend + Unpin>(
     monitor: Monitor,
     runtime: JobRuntime<Backend>,
     config: JobWorkerConfig,

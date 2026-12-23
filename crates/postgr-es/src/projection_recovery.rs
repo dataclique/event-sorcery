@@ -4,8 +4,8 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use std::num::NonZeroU64;
 
 use event_sorcery::{
-    MaterializedViewRecoveryMode, MaterializedViewRecoveryStorage, MaterializedViewReplayRow,
-    SnapshotHistory, Table,
+    EventSourced, MaterializedViewError, MaterializedViewRecoveryMode, MaterializedViewReplay,
+    MaterializedViewReplayRow, SnapshotHistory, Table, validate_materialized_view_recovery,
 };
 use indexed_query::quote_identifier;
 
@@ -23,7 +23,45 @@ pub(crate) struct StagedProjection<'connection> {
     pub(crate) source: PostgresMaterializedViewRecovery<'connection>,
 }
 
-impl MaterializedViewRecoveryStorage for StagedProjection<'_> {
+impl StagedProjection<'_> {
+    pub(crate) async fn recover<Entity: EventSourced<Materialized = Table>>(
+        &mut self,
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<(), MaterializedViewError<Entity>> {
+        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
+
+        let aggregate_type = Entity::AGGREGATE_TYPE;
+        let histories = match mode {
+            RebuildAll => self.snapshot_histories(aggregate_type, None).await?,
+            RebuildOne { aggregate_id } => {
+                self.snapshot_histories(aggregate_type, Some(aggregate_id))
+                    .await?
+            }
+            CatchUp | CatchUpOne { .. } => Vec::new(),
+        };
+
+        validate_materialized_view_recovery::<Entity>(&histories)?;
+
+        let table = Entity::MATERIALIZED_VIEW;
+        self.reset(table, mode).await?;
+        let streams = self.streams(table, aggregate_type, mode).await?;
+
+        for stream in streams {
+            let aggregate_id = stream.aggregate_id.clone();
+            let maximum_sequence = stream.maximum_sequence;
+            let (replay, after) = MaterializedViewReplay::<Entity>::start(stream);
+            let events = self
+                .events(aggregate_type, &aggregate_id, after, maximum_sequence)
+                .await?;
+
+            let payload = replay.finish(events)?;
+            self.save(table, &aggregate_id, maximum_sequence, &payload)
+                .await?;
+        }
+
+        Ok(())
+    }
+
     async fn snapshot_histories(
         &mut self,
         aggregate_type: &str,
@@ -132,7 +170,45 @@ pub(crate) async fn snapshot_histories(
     Ok(rows.into_iter().map(SnapshotHistory::from).collect())
 }
 
-impl MaterializedViewRecoveryStorage for PostgresMaterializedViewRecovery<'_> {
+impl PostgresMaterializedViewRecovery<'_> {
+    pub(crate) async fn recover<Entity: EventSourced<Materialized = Table>>(
+        &mut self,
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<(), MaterializedViewError<Entity>> {
+        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
+
+        let aggregate_type = Entity::AGGREGATE_TYPE;
+        let histories = match mode {
+            RebuildAll => self.snapshot_histories(aggregate_type, None).await?,
+            RebuildOne { aggregate_id } => {
+                self.snapshot_histories(aggregate_type, Some(aggregate_id))
+                    .await?
+            }
+            CatchUp | CatchUpOne { .. } => Vec::new(),
+        };
+
+        validate_materialized_view_recovery::<Entity>(&histories)?;
+
+        let table = Entity::MATERIALIZED_VIEW;
+        self.reset(table, mode).await?;
+        let streams = self.streams(table, aggregate_type, mode).await?;
+
+        for stream in streams {
+            let aggregate_id = stream.aggregate_id.clone();
+            let maximum_sequence = stream.maximum_sequence;
+            let (replay, after) = MaterializedViewReplay::<Entity>::start(stream);
+            let events = self
+                .events(aggregate_type, &aggregate_id, after, maximum_sequence)
+                .await?;
+
+            let payload = replay.finish(events)?;
+            self.save(table, &aggregate_id, maximum_sequence, &payload)
+                .await?;
+        }
+
+        Ok(())
+    }
+
     async fn snapshot_histories(
         &mut self,
         aggregate_type: &str,

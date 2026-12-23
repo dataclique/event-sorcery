@@ -2,8 +2,6 @@
 
 use std::num::NonZeroU64;
 
-use crate::Table;
-
 /// Retained history selected for a materialized-view recovery pass.
 #[derive(Clone, Debug)]
 pub enum MaterializedViewRecoveryMode {
@@ -111,54 +109,6 @@ impl From<(String, i64, i64)> for SnapshotHistory {
             retained_events,
         }
     }
-}
-
-/// Database operations performed inside the caller's recovery transaction.
-///
-/// Implementations never commit through this interface. The caller owns commit
-/// and schema-registration ordering; schema versions must not advance over
-/// failed replay. A backend may include registration in the same transaction.
-pub trait MaterializedViewRecoveryStorage: Send {
-    /// Reads history evidence for snapshots within the requested rebuild scope.
-    /// A missing ID selects all snapshots for the aggregate type.
-    fn snapshot_histories(
-        &mut self,
-        aggregate_type: &str,
-        aggregate_id: Option<&str>,
-    ) -> impl Future<Output = Result<Vec<SnapshotHistory>, sqlx::Error>> + Send;
-
-    /// Deletes only rows selected by an explicit rebuild; catch-up keeps rows.
-    fn reset(
-        &mut self,
-        table: Table,
-        mode: &MaterializedViewRecoveryMode,
-    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
-
-    /// Captures stream maxima and materialized state in one consistent query.
-    fn streams(
-        &mut self,
-        table: Table,
-        aggregate_type: &str,
-        mode: &MaterializedViewRecoveryMode,
-    ) -> impl Future<Output = Result<Vec<MaterializedViewReplayRow>, sqlx::Error>> + Send;
-
-    /// Reads ordered (sequence, payload) rows after `after` through the captured maximum.
-    fn events(
-        &mut self,
-        aggregate_type: &str,
-        aggregate_id: &str,
-        after: u64,
-        through: NonZeroU64,
-    ) -> impl Future<Output = Result<Vec<(i64, String)>, sqlx::Error>> + Send;
-
-    /// Writes replayed state at the captured event checkpoint, not version + 1.
-    fn save(
-        &mut self,
-        table: Table,
-        aggregate_id: &str,
-        sequence: NonZeroU64,
-        payload: &str,
-    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
 #[cfg(test)]
