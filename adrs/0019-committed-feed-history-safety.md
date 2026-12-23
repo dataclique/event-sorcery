@@ -25,7 +25,7 @@ reads validate the requested interval and boundaries; verification from genesis
 checks the full prefix. Do not infer the outcome of a writer's lost commit
 acknowledgement from a matching event or snapshot.
 
-The [reader specification](../SPEC.md#committed-event-reader) defines
+The [committed feed specification](../SPEC.md#committed-event-feed) defines
 validation, backup/restore, and the storage acceptance cases.
 
 ## Alternatives considered

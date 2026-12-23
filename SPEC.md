@@ -630,11 +630,12 @@ a higher schema version, a different configuration revision, or both.
 The shared sans-I/O `ReplayDriver` in `event_sorcery::projection_processor`
 owns boundary validation, page monotonicity checks, envelope decoding, folding,
 JSON round-trip validation, and row-fence progression. Each concrete backend
-projection adapter (such as `postgr_es::PostgresProjectionAdapter`) binds a
-registered instance, verifies registration and configuration inputs, drives
-`ReplayDriver` against its feed and checkpoint storage, and exposes `load`,
-`catch_up`, `rebuild`, `rebuild_with`, and store-scoped `inspect_instance`
-operations directly without separate adapter or registry-reader traits.
+projection adapter binds a registered instance, verifies registration and
+configuration inputs, and drives `ReplayDriver` against its feed and checkpoint
+storage without separate adapter or registry-reader traits.
+`postgr_es::PostgresProjectionAdapter` currently exposes `load`, `catch_up`, and
+`rebuild`; `rebuild_with` and store-scoped `inspect_instance` remain
+specification requirements awaiting concrete adapter implementation.
 
 ```rust,ignore
 pub struct ProjectionDefinition<Model: Projection> {

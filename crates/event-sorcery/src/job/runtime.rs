@@ -511,7 +511,7 @@ impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
     /// Only jobs without a caller ID can be enqueued directly.
     ///
     /// ```compile_fail,E0271
-    /// use event_sorcery::{EventBackend, Job, JobRuntime};
+    /// use event_sorcery::{EventBackend, Job, JobRuntime, PersistenceBackend};
     /// async fn bypass<B: EventBackend + PersistenceBackend, J: Job<Id = u64>>(runtime: &JobRuntime<B>, job: J) {
     ///     let _ = runtime.enqueue(job).await;
     /// }

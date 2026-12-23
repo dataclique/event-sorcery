@@ -524,16 +524,32 @@ impl<Model: Projection> PageFold<'_, '_, Model> {
     /// Complete the page fold, advancing the driver's checkpoint and staging
     /// publication for catch-up pages.
     ///
+    /// Every reference in the page must be applied via [`Self::apply_envelope`]
+    /// before calling `finish`. If this method returns an error (or if a
+    /// `PageFold` is dropped before `finish` succeeds), discard the parent
+    /// [`ReplayDriver`] rather than reusing it: [`ReplayDriver::begin_page`]
+    /// moves the payload out of the driver for the duration of the fold.
+    ///
     /// # Errors
     ///
-    /// Returns [`CatchUpError::EncodePayload`] or [`CatchUpError::LossyPayload`]
-    /// if the resulting catch-up payload fails the JSON round-trip check.
+    /// Returns [`CatchUpError::Replay`] naming the first unapplied reference if
+    /// any page reference was skipped, or [`CatchUpError::EncodePayload`] /
+    /// [`CatchUpError::LossyPayload`] if the resulting catch-up payload fails
+    /// the JSON round-trip check.
     pub fn finish<ReaderError, StorageError>(
         self,
     ) -> Result<(), CatchUpError<ReaderError, StorageError, Model::Error>>
     where
         Model::Payload: PartialEq,
     {
+        if let Some(unapplied) = self.page.get(self.index) {
+            return Err(ReplayError::Envelope {
+                position: unapplied.position,
+                source: HistoryFault::MissingEnvelope(unapplied.position).into(),
+            }
+            .into());
+        }
+
         self.driver.checkpoint = Some(self.last_position);
         self.driver.payload = self.payload;
 
@@ -2731,6 +2747,61 @@ mod tests {
                 source: CommittedReadError::IncompleteHistory(HistoryFault::MissingEnvelope(cursor)),
             } if failed_position == position && cursor == position
         ));
+    }
+
+    #[test]
+    fn incomplete_page_fold_rejects_finish_without_advancing_checkpoint() {
+        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
+        let first = CommittedPosition::from_storage(generation, 1).unwrap();
+        let second = CommittedPosition::from_storage(generation, 2).unwrap();
+        let page = vec![
+            CommittedEventRef {
+                position: first,
+                stream: StreamIdentity::new("Undeclared", "first"),
+                sequence: NonZeroUsize::MIN,
+            },
+            CommittedEventRef {
+                position: second,
+                stream: StreamIdentity::new("Undeclared", "second"),
+                sequence: NonZeroUsize::MIN,
+            },
+        ];
+
+        let decoder = DependencyDecoder::new(vec![]).unwrap();
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            None,
+            CommittedHead::At(second),
+            &NoDependencies,
+            &decoder,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(request) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected initial page request");
+        };
+
+        let mut fold = driver.begin_page::<Never>(request, page).unwrap().unwrap();
+        fold.apply_envelope::<Never>(SerializedEvent::new(
+            "first".into(),
+            1,
+            "Undeclared".into(),
+            "UnrelatedEvent".into(),
+            "1".into(),
+            json!({}),
+            json!({}),
+        ))
+        .unwrap();
+
+        let error = fold.finish::<Never, Never>().unwrap_err();
+        assert!(matches!(
+            error,
+            CatchUpError::Replay(ReplayError::Envelope {
+                position,
+                source: CommittedReadError::IncompleteHistory(HistoryFault::MissingEnvelope(cursor)),
+            }) if position == second && cursor == second
+        ));
+        assert_eq!(driver.checkpoint, None);
     }
 
     #[test]
