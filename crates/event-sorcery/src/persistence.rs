@@ -267,7 +267,7 @@ mod tests {
         let error =
             reconcile_schema::<SchemaProbe<2, false>>(vec![json!({"obsolete": true}).to_string()])
                 .unwrap_err();
-        let ReconcileError::Json(source) = error else {
+        let ReconcileError::Json { source, .. } = error else {
             panic!("expected a registry payload error, got {error:?}");
         };
         assert_eq!(source.classify(), serde_json::error::Category::Data);

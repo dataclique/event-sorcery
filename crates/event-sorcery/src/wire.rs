@@ -166,7 +166,12 @@ where
             );
         }
 
-        let projection = Arc::new(self.backend.reconcile_materialized::<Entity>().await?);
+        let projection = Arc::new(
+            self.backend
+                .reconcile_materialized::<Entity>()
+                .await
+                .map_err(|error| error.with_aggregate(Entity::AGGREGATE_TYPE))?,
+        );
 
         self.queries.push(Box::new(ProjectionQuery {
             projection: projection.clone(),
@@ -181,7 +186,10 @@ impl<Entity: EventSourced<Materialized = Nil>, Backend: PersistenceBackend>
     StoreBuilder<Entity, Backend, Nil>
 {
     pub async fn build(self) -> Result<Arc<Store<Entity, Backend>>, ReconcileError> {
-        self.backend.reconcile_unmaterialized::<Entity>().await?;
+        self.backend
+            .reconcile_unmaterialized::<Entity>()
+            .await
+            .map_err(|error| error.with_aggregate(Entity::AGGREGATE_TYPE))?;
 
         Ok(self.finish().await)
     }

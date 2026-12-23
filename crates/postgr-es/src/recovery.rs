@@ -261,9 +261,10 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
             let (mut recovery, _) =
                 match Box::pin(Self::begin_with_head(pool, snapshot, Some(head))).await {
                     Ok(result) => result,
-                    Err(ReconcileError::Persistence(PersistenceError::UnknownError(source)))
-                        if source.is::<StagedProjectionChanged>() =>
-                    {
+                    Err(ReconcileError::Persistence {
+                        source: PersistenceError::UnknownError(source),
+                        ..
+                    }) if source.is::<StagedProjectionChanged>() => {
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -337,7 +338,7 @@ impl<Entity: EventSourced> PostgresRecovery<Entity> {
         if let Err(error) = self.transaction.commit().await {
             let rejection =
                 UnknownCommitOutcome::classify(error).map_err(PersistenceError::from)?;
-            return Err(ReconcileError::Sqlx(rejection));
+            return Err(ReconcileError::from(rejection));
         }
         Ok(())
     }
@@ -356,10 +357,8 @@ fn recovery_error<Entity: EventSourced>(
 ) -> ReconcileError {
     match error {
         event_sorcery::MaterializedViewError::UnprovenSnapshotHistory(source) => source,
-        event_sorcery::MaterializedViewError::Sqlx(source) => ReconcileError::Sqlx(source),
-        event_sorcery::MaterializedViewError::Persistence(source) => {
-            ReconcileError::Persistence(source)
-        }
+        event_sorcery::MaterializedViewError::Sqlx(source) => ReconcileError::from(source),
+        event_sorcery::MaterializedViewError::Persistence(source) => ReconcileError::from(source),
         other => PersistenceError::UnknownError(Box::new(other)).into(),
     }
 }
@@ -670,7 +669,10 @@ mod tests {
             Some(head),
         )
         .await;
-        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) = result
+        let Err(ReconcileError::Persistence {
+            source: PersistenceError::UnknownError(source),
+            ..
+        }) = result
         else {
             panic!("the entity and registry both advanced");
         };
@@ -700,7 +702,10 @@ mod tests {
             Some(head),
         ))
         .await;
-        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) = result
+        let Err(ReconcileError::Persistence {
+            source: PersistenceError::UnknownError(source),
+            ..
+        }) = result
         else {
             panic!("a staged publisher must not return a fenced catch-up transaction");
         };
@@ -740,8 +745,10 @@ mod tests {
         )
         .await;
         registry.rollback().await.unwrap();
-        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) =
-            result.expect("staged publication must decline a busy registry immediately")
+        let Err(ReconcileError::Persistence {
+            source: PersistenceError::UnknownError(source),
+            ..
+        }) = result.expect("staged publication must decline a busy registry immediately")
         else {
             panic!("expected retryable staged publication rejection");
         };
@@ -779,7 +786,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-        let ReconcileError::Persistence(PersistenceError::UnknownError(source)) = error else {
+        let ReconcileError::Persistence {
+            source: PersistenceError::UnknownError(source),
+            ..
+        } = error
+        else {
             panic!("expected a schema change error, got {error:?}");
         };
         let changed = source
@@ -958,7 +969,7 @@ mod tests {
             .unwrap();
         assert_eq!(cleared, None);
         let error = recovery.finish().await.unwrap_err();
-        let ReconcileError::Sqlx(source) = error else {
+        let ReconcileError::Sqlx { source, .. } = error else {
             panic!("expected definitive database rejection: {error:?}");
         };
         assert_eq!(
@@ -1003,9 +1014,10 @@ mod tests {
 
         let (recovery, _) = PostgresRecovery::<Note<1>>::begin(&pool).await.unwrap();
         let error = recovery.finish().await.unwrap_err();
-        let event_sorcery::ReconcileError::Persistence(
-            cqrs_es::persist::PersistenceError::UnknownError(source),
-        ) = error
+        let event_sorcery::ReconcileError::Persistence {
+            source: cqrs_es::persist::PersistenceError::UnknownError(source),
+            ..
+        } = error
         else {
             panic!("expected an unknown outcome, got {error:?}");
         };

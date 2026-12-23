@@ -756,7 +756,10 @@ pub(crate) mod tests {
         let restarted = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
             .build()
             .await;
-        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) = restarted
+        let Err(ReconcileError::Persistence {
+            source: PersistenceError::UnknownError(source),
+            ..
+        }) = restarted
         else {
             panic!("startup must reject missing history for a snapshot-only stream");
         };
@@ -1791,7 +1794,11 @@ pub(crate) mod tests {
             })
             .build()
             .await;
-        let Err(ReconcileError::Sqlx(sqlx::Error::Database(source))) = result else {
+        let Err(ReconcileError::Sqlx {
+            source: sqlx::Error::Database(source),
+            ..
+        }) = result
+        else {
             panic!("recovery write rejection must preserve its SQL failure");
         };
         assert_eq!(source.code().as_deref(), Some("23514"));
@@ -1844,7 +1851,7 @@ pub(crate) mod tests {
         let Err(error) = result else {
             panic!("registry rejection must prevent projected startup");
         };
-        assert!(matches!(error, ReconcileError::Aggregate(_)));
+        assert!(matches!(error, ReconcileError::Aggregate { .. }));
         assert_eq!(projected_state(&pool).await, before);
         sqlx::query("ALTER TABLE events DROP CONSTRAINT reject_projected_registration")
             .execute(&pool)
@@ -1883,8 +1890,53 @@ pub(crate) mod tests {
 
         assert!(matches!(
             error,
-            ReconcileError::Sqlx(sqlx::Error::PoolClosed)
+            ReconcileError::Sqlx {
+                aggregate_type: Some("NativeNote"),
+                source: sqlx::Error::PoolClosed,
+            }
         ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn store_builder_reconcile_errors_include_aggregate_type_and_source(pool: PgPool) {
+        pool.close().await;
+        let backend = PostgresBackend { pool };
+
+        let unmaterialized = StoreBuilder::<Note<1>, _>::with_backend(backend.clone())
+            .build()
+            .await
+            .err()
+            .expect("closed pool must fail unmaterialized startup");
+
+        assert!(
+            unmaterialized
+                .to_string()
+                .contains(Note::<1>::AGGREGATE_TYPE),
+            "unexpected display: {unmaterialized}"
+        );
+        assert!(
+            std::error::Error::source(&unmaterialized)
+                .and_then(|source| source.downcast_ref::<sqlx::Error>())
+                .is_some()
+        );
+
+        let materialized = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
+            .build()
+            .await
+            .err()
+            .expect("closed pool must fail materialized startup");
+
+        assert!(
+            materialized
+                .to_string()
+                .contains(ProjectedNote::<1>::AGGREGATE_TYPE),
+            "unexpected display: {materialized}"
+        );
+        assert!(
+            std::error::Error::source(&materialized)
+                .and_then(|source| source.downcast_ref::<sqlx::Error>())
+                .is_some()
+        );
     }
 
     #[sqlx::test(migrations = false)]
@@ -2049,7 +2101,7 @@ pub(crate) mod tests {
         let Err(error) = result else {
             panic!("registry rejection must prevent startup");
         };
-        assert!(matches!(error, ReconcileError::Aggregate(_)));
+        assert!(matches!(error, ReconcileError::Aggregate { .. }));
 
         let after: (i64, i64, serde_json::Value) =
             sqlx::query_as(snapshot_sql).fetch_one(&pool).await.unwrap();

@@ -418,7 +418,11 @@ async fn schema_registration_preserves_the_storage_error_chain() {
     let error = register_schema::<SchemaProbe<1, false>, _>(repository)
         .await
         .unwrap_err();
-    let ReconcileError::Aggregate(AggregateError::DatabaseConnectionError(source)) = error else {
+    let ReconcileError::Aggregate {
+        source: AggregateError::DatabaseConnectionError(source),
+        ..
+    } = error
+    else {
         panic!("expected the registry storage error, got {error:?}");
     };
     let source = source.downcast::<sqlx::Error>().unwrap();

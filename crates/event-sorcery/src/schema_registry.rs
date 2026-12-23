@@ -235,6 +235,15 @@ pub fn validate_snapshot_history(
     Ok(())
 }
 
+struct AggregateLabel(Option<&'static str>);
+
+impl std::fmt::Display for AggregateLabel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(aggregate_type) = self;
+        aggregate_type.map_or(Ok(()), |name| write!(formatter, " for aggregate '{name}'"))
+    }
+}
+
 /// Errors from schema reconciliation during startup.
 #[derive(Debug, thiserror::Error)]
 pub enum ReconcileError {
@@ -255,14 +264,48 @@ pub enum ReconcileError {
         covered_sequence: i64,
         retained_events: i64,
     },
-    #[error(transparent)]
-    Sqlx(#[from] sqlx::Error),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Aggregate(#[from] AggregateError<LifecycleError<SchemaRegistry>>),
-    #[error(transparent)]
-    Persistence(#[from] PersistenceError),
+    /// Database error during schema reconciliation.
+    #[error("database error reconciling schema{}: {source}", AggregateLabel(*aggregate_type))]
+    Sqlx {
+        /// Aggregate being reconciled when known (always populated by [`crate::StoreBuilder::build`]).
+        aggregate_type: Option<&'static str>,
+        /// Underlying SQLx error.
+        #[source]
+        source: sqlx::Error,
+    },
+    /// JSON serialization or deserialization error during schema reconciliation.
+    #[error("JSON error reconciling schema{}: {source}", AggregateLabel(*aggregate_type))]
+    Json {
+        /// Aggregate being reconciled when known (always populated by [`crate::StoreBuilder::build`]).
+        aggregate_type: Option<&'static str>,
+        /// Underlying serde JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Schema registry aggregate execution error during reconciliation.
+    #[error(
+        "schema registry error reconciling{}: {source}",
+        AggregateLabel(*aggregate_type)
+    )]
+    Aggregate {
+        /// Aggregate being reconciled when known (always populated by [`crate::StoreBuilder::build`]).
+        aggregate_type: Option<&'static str>,
+        /// Underlying schema registry aggregate error.
+        #[source]
+        source: AggregateError<LifecycleError<SchemaRegistry>>,
+    },
+    /// Persistence error during schema reconciliation.
+    #[error(
+        "persistence error reconciling schema{}: {source}",
+        AggregateLabel(*aggregate_type)
+    )]
+    Persistence {
+        /// Aggregate being reconciled when known (always populated by [`crate::StoreBuilder::build`]).
+        aggregate_type: Option<&'static str>,
+        /// Underlying persistence error.
+        #[source]
+        source: PersistenceError,
+    },
 
     /// A compactable aggregate's schema version changed but its
     /// snapshots cannot be safely deleted because compacted events
@@ -279,6 +322,103 @@ pub enum ReconcileError {
         old_version: Option<u64>,
         new_version: u64,
     },
+}
+
+impl ReconcileError {
+    /// Attaches the reconciled aggregate type when not already present.
+    #[must_use]
+    pub fn with_aggregate(self, aggregate_type: &'static str) -> Self {
+        use ReconcileError::{
+            Aggregate, CompactedSnapshotClear, Json, Persistence,
+            ProjectionRequiresRetainedHistory, Sqlx, UnprovenSnapshotHistory,
+        };
+
+        match self {
+            Sqlx {
+                aggregate_type: None,
+                source,
+            } => Sqlx {
+                aggregate_type: Some(aggregate_type),
+                source,
+            },
+            Json {
+                aggregate_type: None,
+                source,
+            } => Json {
+                aggregate_type: Some(aggregate_type),
+                source,
+            },
+            Aggregate {
+                aggregate_type: None,
+                source,
+            } => Aggregate {
+                aggregate_type: Some(aggregate_type),
+                source,
+            },
+            Persistence {
+                aggregate_type: None,
+                source,
+            } => Persistence {
+                aggregate_type: Some(aggregate_type),
+                source,
+            },
+            other @ (ProjectionRequiresRetainedHistory { .. }
+            | UnprovenSnapshotHistory { .. }
+            | CompactedSnapshotClear { .. }
+            | Sqlx {
+                aggregate_type: Some(_),
+                ..
+            }
+            | Json {
+                aggregate_type: Some(_),
+                ..
+            }
+            | Aggregate {
+                aggregate_type: Some(_),
+                ..
+            }
+            | Persistence {
+                aggregate_type: Some(_),
+                ..
+            }) => other,
+        }
+    }
+}
+
+impl From<sqlx::Error> for ReconcileError {
+    fn from(source: sqlx::Error) -> Self {
+        Self::Sqlx {
+            aggregate_type: None,
+            source,
+        }
+    }
+}
+
+impl From<serde_json::Error> for ReconcileError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json {
+            aggregate_type: None,
+            source,
+        }
+    }
+}
+
+impl From<AggregateError<LifecycleError<SchemaRegistry>>> for ReconcileError {
+    fn from(source: AggregateError<LifecycleError<SchemaRegistry>>) -> Self {
+        Self::Aggregate {
+            aggregate_type: None,
+            source,
+        }
+    }
+}
+
+impl From<PersistenceError> for ReconcileError {
+    fn from(source: PersistenceError) -> Self {
+        Self::Persistence {
+            aggregate_type: None,
+            source,
+        }
+    }
 }
 
 impl From<Never> for ReconcileError {
@@ -333,7 +473,7 @@ mod tests {
     fn registry_replay_rejects_incompatible_event_payloads() {
         let error =
             SchemaRegistry::from_payloads(vec![json!({"obsolete": true}).to_string()]).unwrap_err();
-        let ReconcileError::Json(source) = error else {
+        let ReconcileError::Json { source, .. } = error else {
             panic!("expected a typed registry payload error");
         };
         assert_eq!(source.classify(), serde_json::error::Category::Data);
@@ -469,5 +609,47 @@ mod tests {
         assert_eq!(registry.version_of("Position"), Some(1));
         assert_eq!(registry.version_of("OffchainOrder"), Some(3));
         assert_eq!(registry.version_of("Unknown"), None);
+    }
+
+    #[test]
+    fn reconcile_error_with_aggregate_includes_name_and_preserves_source_chain() {
+        let sqlx_err = ReconcileError::from(sqlx::Error::PoolClosed).with_aggregate("Order");
+        assert!(sqlx_err.to_string().contains("Order"));
+        assert!(
+            std::error::Error::source(&sqlx_err)
+                .and_then(|source| source.downcast_ref::<sqlx::Error>())
+                .is_some()
+        );
+
+        let json_source = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let json_err = ReconcileError::from(json_source).with_aggregate("Ledger");
+        assert!(json_err.to_string().contains("Ledger"));
+        assert!(
+            std::error::Error::source(&json_err)
+                .and_then(|source| source.downcast_ref::<serde_json::Error>())
+                .is_some()
+        );
+
+        let persistence_err =
+            ReconcileError::from(PersistenceError::OptimisticLockError).with_aggregate("Ticket");
+
+        assert!(persistence_err.to_string().contains("Ticket"));
+        assert!(
+            std::error::Error::source(&persistence_err)
+                .and_then(|source| source.downcast_ref::<PersistenceError>())
+                .is_some()
+        );
+
+        let aggregate_err =
+            ReconcileError::from(AggregateError::AggregateConflict).with_aggregate("Position");
+
+        assert!(aggregate_err.to_string().contains("Position"));
+        assert!(
+            std::error::Error::source(&aggregate_err)
+                .and_then(|source| {
+                    source.downcast_ref::<AggregateError<LifecycleError<SchemaRegistry>>>()
+                })
+                .is_some()
+        );
     }
 }

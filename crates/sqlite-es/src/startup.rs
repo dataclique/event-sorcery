@@ -67,7 +67,7 @@ impl PersistenceBackend for SqliteBackend {
             MaterializedViewError::Persistence(persistence_error) => {
                 ReconcileError::from(persistence_error)
             }
-            other => ReconcileError::Persistence(PersistenceError::UnknownError(Box::new(other))),
+            other => ReconcileError::from(PersistenceError::UnknownError(Box::new(other))),
         })?;
 
         // Mark the schema version reconciled only after the snapshot clear and

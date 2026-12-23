@@ -105,8 +105,10 @@ async fn catch_up_rejects_history_that_enters_a_failed_lifecycle() {
     })
     .build()
     .await;
-    let Err(ReconcileError::Persistence(cqrs_es::persist::PersistenceError::UnknownError(source))) =
-        restarted
+    let Err(ReconcileError::Persistence {
+        source: cqrs_es::persist::PersistenceError::UnknownError(source),
+        ..
+    }) = restarted
     else {
         panic!("startup must refuse the failed lifecycle");
     };

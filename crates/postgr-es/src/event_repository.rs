@@ -3908,7 +3908,7 @@ mod tests {
         assert!(matches!(
             error,
             event_sorcery::RecoveredJobQueryError::Reconcile(
-                event_sorcery::ReconcileError::Aggregate(_)
+                event_sorcery::ReconcileError::Aggregate { .. }
             )
         ));
         assert!(
