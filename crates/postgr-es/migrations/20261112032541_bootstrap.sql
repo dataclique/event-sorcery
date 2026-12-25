@@ -1,4 +1,8 @@
+-- Authoritative append-only event log, ordered per (aggregate_type, aggregate_id) stream
+-- and globally ordered across streams by (txid, id) below pg_snapshot_xmin.
 CREATE TABLE events (
+    id BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL,
+    txid xid8 NOT NULL DEFAULT pg_current_xact_id(),
     aggregate_type TEXT NOT NULL,
     aggregate_id TEXT NOT NULL,
     sequence BIGINT NOT NULL CHECK (sequence > 0),
@@ -9,6 +13,10 @@ CREATE TABLE events (
     PRIMARY KEY (aggregate_type, aggregate_id, sequence)
 );
 
+-- Supports lock-free global event scans ordered by (txid, id) below pg_snapshot_xmin.
+CREATE INDEX events_global_order ON events (txid, id);
+
+-- Latest folded aggregate snapshot per stream to avoid replaying from sequence 1.
 CREATE TABLE snapshots (
     aggregate_type TEXT NOT NULL,
     aggregate_id TEXT NOT NULL,
@@ -19,6 +27,7 @@ CREATE TABLE snapshots (
     PRIMARY KEY (aggregate_type, aggregate_id)
 );
 
+-- Rebuildable materialized view of the event-sourced job aggregate for worker polling and claims.
 CREATE TABLE job_queue_projection (
     view_id TEXT NOT NULL PRIMARY KEY,
     version BIGINT NOT NULL CHECK (version > 0),
@@ -49,5 +58,8 @@ CREATE TABLE job_queue_projection (
     ) STORED
 );
 
+-- Supports polling pending jobs of a kind whose run_at timestamp is due.
 CREATE INDEX job_queue_projection_runnable ON job_queue_projection (kind, status, run_at);
+
+-- Supports reclaiming claimed jobs of a kind whose lease_until deadline has expired.
 CREATE INDEX job_queue_projection_reclaim ON job_queue_projection (kind, status, lease_until);

@@ -1,0 +1,757 @@
+//! Synchronous folds over typed events from multiple aggregates, plus
+//! shared replay and publication for deterministic projections.
+
+use cqrs_es::persist::{EventUpcaster, SerializedEvent};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::num::{NonZeroU64, NonZeroUsize};
+use thiserror::Error;
+use ulid::Ulid;
+
+use crate::{DecodeError, Dependent, EntityList};
+
+/// Derives a read model from ordered dependency events without external effects.
+///
+/// Replay must use the same ordered inputs and equivalent immutable, versioned
+/// configuration. Implementations must not consult mutable settings, the clock,
+/// or current aggregate state, and must not dispatch commands or invoke reactors.
+pub trait Projection: Dependent {
+    /// Read model payload; `Default` represents its empty state.
+    ///
+    /// A storage-free fold does not need payload equality:
+    ///
+    /// ```
+    /// use event_sorcery_core::{Dependent, Never, Nil, Projection};
+    ///
+    /// #[derive(Default, serde::Serialize, serde::Deserialize)]
+    /// struct Payload;
+    ///
+    /// struct Fold;
+    ///
+    /// impl Dependent for Fold {
+    ///     type Dependencies = Nil;
+    /// }
+    ///
+    /// impl Projection for Fold {
+    ///     type Payload = Payload;
+    ///     type Error = Never;
+    ///
+    ///     fn apply(&self, _: Payload, event: Never) -> Result<Payload, Never> {
+    ///         match event {}
+    ///     }
+    /// }
+    /// ```
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
+
+    /// Domain failure when a dependency event cannot be folded.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Return the next payload or a typed failure for this dependency event.
+    fn apply(
+        &self,
+        current: Self::Payload,
+        event: <Self::Dependencies as EntityList>::Event,
+    ) -> Result<Self::Payload, Self::Error>;
+}
+
+/// Immutable global position of a persisted event across all streams.
+///
+/// Ordered lexicographically by `(tx, id)`. Single-writer backends such as
+/// SQLite set `tx = 0` and use `events.rowid` for `id`; PostgreSQL uses the
+/// 64-bit transaction id (`xid8`) and `events.id` (`BIGSERIAL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EventPosition {
+    /// Monotonic transaction order (`0` on single-writer backends, `xid8` on PostgreSQL).
+    pub tx: u64,
+    /// Monotonic event identifier (`rowid` on SQLite, `BIGSERIAL` on PostgreSQL).
+    pub id: NonZeroU64,
+}
+
+impl EventPosition {
+    /// Constructs a global position from raw storage integers.
+    ///
+    /// Returns `None` when `tx` is negative or `id` is not positive.
+    #[must_use]
+    pub fn from_storage(tx: i64, id: i64) -> Option<Self> {
+        let tx = u64::try_from(tx).ok()?;
+        let id = u64::try_from(id).ok().and_then(NonZeroU64::new)?;
+        Some(Self { tx, id })
+    }
+
+    /// Converts the position into signed 64-bit storage integers.
+    ///
+    /// Returns `None` when either component exceeds `i64::MAX`.
+    #[must_use]
+    pub fn into_storage(self) -> Option<(i64, i64)> {
+        let tx = i64::try_from(self.tx).ok()?;
+        let id = i64::try_from(self.id.get()).ok()?;
+        Some((tx, id))
+    }
+}
+
+/// Failure while reading, decoding, or applying globally ordered events.
+#[derive(Debug, Error)]
+pub enum ReplayError<ReaderError, FoldError> {
+    /// A page of global events could not be read.
+    #[error("cannot read event page through {through:?}")]
+    Page {
+        /// Inclusive boundary captured for this operation.
+        through: EventPosition,
+        /// Storage reader failure.
+        #[source]
+        source: ReaderError,
+    },
+    /// A returned event fell outside the requested `(after, through]` range
+    /// or was not strictly ordered.
+    #[error("event position {observed:?} is out of order for page through {through:?}")]
+    OutOfOrder {
+        /// Position observed out of order.
+        observed: EventPosition,
+        /// Inclusive boundary captured for this operation.
+        through: EventPosition,
+    },
+    /// A declared dependency event did not decode.
+    #[error("cannot decode projection input at {position:?}")]
+    Decode {
+        /// Position of the undecodable event.
+        position: EventPosition,
+        /// Dependency decode failure.
+        #[source]
+        source: Box<DecodeError>,
+    },
+    /// The projection rejected a decoded event.
+    #[error("cannot fold projection input at {position:?}")]
+    Fold {
+        /// Position of the rejected event.
+        position: EventPosition,
+        /// Model-specific fold failure.
+        #[source]
+        source: FoldError,
+    },
+}
+
+/// Opaque identity of a registered projection instance.
+///
+/// Stored as canonical ULID text at the persistence boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProjectionId(Ulid);
+
+impl ProjectionId {
+    /// Mints a fresh projection identity.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(Ulid::new())
+    }
+}
+
+impl std::fmt::Display for ProjectionId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(ulid) = self;
+        std::fmt::Display::fmt(ulid, formatter)
+    }
+}
+
+impl std::str::FromStr for ProjectionId {
+    type Err = ulid::DecodeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.parse().map(Self)
+    }
+}
+
+/// Non-reusable token identifying one active registration revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistrationToken(
+    /// Token persisted by the adapter's instance registry.
+    pub Ulid,
+);
+
+/// Optimistic version of a published row, not a global event position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteVersion(
+    /// Positive persisted version, starting at one.
+    pub NonZeroU64,
+);
+
+/// Compare-and-set condition for the projection row within an active registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowFence {
+    /// Insert only if no row exists.
+    Absent,
+    /// Update only if the durable row still has this version.
+    At(WriteVersion),
+}
+
+/// Payload and checkpoint that must become durable together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// Last applied position, including irrelevant events; `None` means genesis.
+    pub checkpoint: Option<EventPosition>,
+    /// JSON state after consuming the checkpoint.
+    pub payload: Value,
+}
+
+/// Durable state of the registered projection instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedRow {
+    /// Version to fence the next publication.
+    pub version: WriteVersion,
+    /// State and checkpoint published together at this version.
+    pub state: Candidate,
+}
+
+/// Durable checkpoint metadata needed to fence rebuild without reading its payload.
+#[derive(Clone, Copy, Debug)]
+pub struct PublishedCheckpoint {
+    /// Version of the row observed before replay.
+    pub version: WriteVersion,
+    /// Last position covered by the durable row; `None` means genesis.
+    pub checkpoint: Option<EventPosition>,
+}
+
+impl From<&PublishedRow> for PublishedCheckpoint {
+    fn from(row: &PublishedRow) -> Self {
+        Self {
+            version: row.version,
+            checkpoint: row.state.checkpoint,
+        }
+    }
+}
+
+/// Failure of an adapter's bounded catch-up or rebuild operation.
+#[derive(Debug, Error)]
+pub enum CatchUpError<ReaderError, StorageError, FoldError> {
+    /// Loading registration metadata, durable inputs, or saved state failed.
+    #[error("cannot load projection state")]
+    Load(#[source] StorageError),
+    /// Reading the global event head failed.
+    #[error("cannot capture event head")]
+    Head(#[source] ReaderError),
+    /// The saved checkpoint is ahead of the captured event head.
+    #[error("published checkpoint is ahead of the captured event head")]
+    IncompatibleCheckpoint,
+    /// The saved payload JSON could not be decoded into `Model::Payload`.
+    #[error("cannot decode projection payload")]
+    DecodePayload(#[source] serde_json::Error),
+    /// The candidate payload could not be serialized to or reloaded from JSON.
+    #[error("cannot serialize or reload candidate projection payload")]
+    EncodePayload(#[source] serde_json::Error),
+    /// Serializing and reloading the candidate payload produced an unequal value.
+    #[error("projection payload changed after a JSON round trip")]
+    LossyPayload,
+    /// Reading, decoding, or folding a page failed.
+    #[error("projection page replay failed")]
+    Replay(#[from] ReplayError<ReaderError, FoldError>),
+    /// Publishing the candidate checkpoint and payload failed.
+    #[error("cannot publish projection state")]
+    Publish(#[source] StorageError),
+}
+
+/// One bounded page read requested by [`ReplayDriver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRequest {
+    /// Last validated position, or `None` at genesis.
+    pub after: Option<EventPosition>,
+    /// Inclusive captured boundary for this operation.
+    pub through: EventPosition,
+    /// Maximum events to fetch in this page.
+    pub limit: NonZeroUsize,
+}
+
+/// Next action required from the storage adapter during catch-up or rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayStep {
+    /// Read one bounded page of globally ordered events.
+    ReadPage(PageRequest),
+    /// Atomically publish the candidate state under the observed row fence.
+    Publish {
+        /// Optimistic row fence matching the last observed durable version.
+        fence: RowFence,
+        /// Validated checkpoint and JSON payload to make durable.
+        candidate: Candidate,
+    },
+    /// Operation finished cleanly; returns the final durable row.
+    Complete(PublishedRow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayMode {
+    CatchUp,
+    Rebuild,
+}
+
+/// Drives bounded catch-up or rebuild for one [`Projection`] without owning
+/// storage I/O.
+pub struct ReplayDriver<'a, Model: Projection> {
+    mode: ReplayMode,
+    head: Option<EventPosition>,
+    model: &'a Model,
+    upcasters: &'a [Box<dyn EventUpcaster>],
+    limit: NonZeroUsize,
+    row: Option<PublishedRow>,
+    fence: RowFence,
+    checkpoint: Option<EventPosition>,
+    payload: Model::Payload,
+    finished_pages: bool,
+    pending_publish: Option<Candidate>,
+}
+
+impl<'a, Model: Projection> ReplayDriver<'a, Model> {
+    /// Starts a bounded catch-up from the loaded row through `head`.
+    pub fn catch_up<ReaderError, StorageError>(
+        row: Option<PublishedRow>,
+        head: Option<EventPosition>,
+        model: &'a Model,
+        upcasters: &'a [Box<dyn EventUpcaster>],
+        limit: NonZeroUsize,
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+        let checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
+        if !checkpoint_compatible(checkpoint, head) {
+            return Err(CatchUpError::IncompatibleCheckpoint);
+        }
+
+        let payload = row
+            .as_ref()
+            .map_or_else(
+                || Ok(Model::Payload::default()),
+                |row| serde_json::from_value(row.state.payload.clone()),
+            )
+            .map_err(CatchUpError::DecodePayload)?;
+
+        let fence = row
+            .as_ref()
+            .map_or(RowFence::Absent, |row| RowFence::At(row.version));
+
+        let finished_pages = head.is_none() || checkpoint == head;
+
+        Ok(Self {
+            mode: ReplayMode::CatchUp,
+            head,
+            model,
+            upcasters,
+            limit,
+            row,
+            fence,
+            checkpoint,
+            payload,
+            finished_pages,
+            pending_publish: None,
+        })
+    }
+
+    /// Starts a rebuild from genesis through `head`, keeping `original` as the
+    /// publication fence without decoding its payload.
+    pub fn rebuild<ReaderError, StorageError>(
+        original: Option<PublishedCheckpoint>,
+        head: Option<EventPosition>,
+        model: &'a Model,
+        upcasters: &'a [Box<dyn EventUpcaster>],
+        limit: NonZeroUsize,
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+        if let Some(original) = original
+            && !checkpoint_compatible(original.checkpoint, head)
+        {
+            return Err(CatchUpError::IncompatibleCheckpoint);
+        }
+
+        let fence = original.map_or(RowFence::Absent, |row| RowFence::At(row.version));
+        let finished_pages = head.is_none();
+
+        Ok(Self {
+            mode: ReplayMode::Rebuild,
+            head,
+            model,
+            upcasters,
+            limit,
+            row: None,
+            fence,
+            checkpoint: None,
+            payload: Model::Payload::default(),
+            finished_pages,
+            pending_publish: None,
+        })
+    }
+
+    /// Returns the next storage action, or [`ReplayStep::Complete`] when done.
+    pub fn next_step<ReaderError, StorageError>(
+        &mut self,
+    ) -> Result<ReplayStep, CatchUpError<ReaderError, StorageError, Model::Error>> {
+        if let Some(candidate) = self.pending_publish.clone() {
+            return Ok(ReplayStep::Publish {
+                fence: self.fence,
+                candidate,
+            });
+        }
+
+        if let Some(through) = self.head
+            && !self.finished_pages
+        {
+            return Ok(ReplayStep::ReadPage(PageRequest {
+                after: self.checkpoint,
+                through,
+                limit: self.limit,
+            }));
+        }
+
+        if let Some(row) = &self.row {
+            return Ok(ReplayStep::Complete(row.clone()));
+        }
+
+        let candidate = self.stage_candidate()?;
+        Ok(ReplayStep::Publish {
+            fence: self.fence,
+            candidate,
+        })
+    }
+
+    /// Validates, decodes, and folds one page returned for `request`.
+    pub fn apply_page<ReaderError, StorageError>(
+        &mut self,
+        request: PageRequest,
+        events: Vec<(EventPosition, SerializedEvent)>,
+    ) -> Result<(), CatchUpError<ReaderError, StorageError, Model::Error>> {
+        let mut cursor = request.after;
+        let mut payload = std::mem::take(&mut self.payload);
+        let page_len = events.len();
+
+        for (position, stored) in events {
+            let valid_order =
+                cursor.is_none_or(|previous| position > previous) && position <= request.through;
+            if !valid_order {
+                self.payload = payload;
+                return Err(ReplayError::OutOfOrder {
+                    observed: position,
+                    through: request.through,
+                }
+                .into());
+            }
+
+            let decoded =
+                Model::Dependencies::decode(stored, self.upcasters).map_err(|source| {
+                    ReplayError::Decode {
+                        position,
+                        source: Box::new(source),
+                    }
+                })?;
+
+            if let Some(event) = decoded {
+                payload = self
+                    .model
+                    .apply(payload, event)
+                    .map_err(|source| ReplayError::Fold { position, source })?;
+            }
+
+            cursor = Some(position);
+        }
+
+        self.payload = payload;
+
+        if page_len < request.limit.get() || cursor == Some(request.through) {
+            self.checkpoint = Some(request.through);
+            self.finished_pages = true;
+        } else {
+            self.checkpoint = cursor;
+        }
+
+        if self.mode == ReplayMode::CatchUp || self.finished_pages {
+            self.stage_candidate()?;
+        }
+
+        Ok(())
+    }
+
+    /// Records the durable version assigned when the staged candidate published.
+    pub fn confirm_published(&mut self, version: WriteVersion) {
+        if let Some(state) = self.pending_publish.take() {
+            self.fence = RowFence::At(version);
+            self.row = Some(PublishedRow { version, state });
+        }
+    }
+
+    fn stage_candidate<ReaderError, StorageError>(
+        &mut self,
+    ) -> Result<Candidate, CatchUpError<ReaderError, StorageError, Model::Error>> {
+        let encoded = serde_json::to_value(&self.payload).map_err(CatchUpError::EncodePayload)?;
+        let reloaded: Model::Payload =
+            serde_json::from_value(encoded.clone()).map_err(CatchUpError::EncodePayload)?;
+        let reencoded = serde_json::to_value(&reloaded).map_err(CatchUpError::EncodePayload)?;
+        if reencoded != encoded {
+            return Err(CatchUpError::LossyPayload);
+        }
+
+        let candidate = Candidate {
+            checkpoint: self.checkpoint,
+            payload: encoded,
+        };
+        self.pending_publish = Some(candidate.clone());
+        Ok(candidate)
+    }
+}
+
+fn checkpoint_compatible(checkpoint: Option<EventPosition>, head: Option<EventPosition>) -> bool {
+    match (checkpoint, head) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(checkpoint), Some(head)) => checkpoint <= head,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cqrs_es::DomainEvent;
+    use cqrs_es::persist::{EventUpcaster, SerializedEvent};
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    use super::*;
+    use crate::{CompactionPolicy, Effect, EventSourced, Never, Nil, StreamIdentity, deps};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Counter {
+        value: i64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum CounterEvent {
+        Added(i64),
+    }
+
+    impl DomainEvent for CounterEvent {
+        fn event_type(&self) -> String {
+            "Added".to_string()
+        }
+
+        fn event_version(&self) -> String {
+            "1".to_string()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EventSourced for Counter {
+        type Id = String;
+        type Error = Never;
+        type Command = ();
+        type Event = CounterEvent;
+        type Materialized = Nil;
+        type Jobs = Nil;
+
+        const MATERIALIZED_VIEW: Nil = Nil;
+        const SCHEMA_VERSION: u64 = 1;
+        const SNAPSHOT_SIZE: usize = 10;
+        const AGGREGATE_TYPE: &'static str = "Counter";
+        const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
+
+        fn originate(_: &Self::Event) -> Option<Self> {
+            None
+        }
+
+        fn evolve(_: &Self, _: &Self::Event) -> Result<Option<Self>, Never> {
+            Ok(None)
+        }
+
+        async fn initialize(_: ()) -> Result<Effect<Self>, Never> {
+            Ok(Effect::Events(vec![]))
+        }
+
+        async fn transition(&self, _: ()) -> Result<Effect<Self>, Never> {
+            Ok(Effect::Events(vec![]))
+        }
+    }
+
+    struct SumProjection;
+
+    impl Dependent for SumProjection {
+        type Dependencies = deps![Counter];
+    }
+
+    impl Projection for SumProjection {
+        type Payload = i64;
+        type Error = Never;
+
+        fn apply(
+            &self,
+            current: i64,
+            event: <Self::Dependencies as EntityList>::Event,
+        ) -> Result<i64, Never> {
+            let (_, CounterEvent::Added(delta)) = event.into_inner();
+            Ok(current + delta)
+        }
+    }
+
+    fn pos(id: u64) -> EventPosition {
+        EventPosition {
+            tx: 0,
+            id: NonZeroU64::new(id).unwrap(),
+        }
+    }
+
+    fn added_event(aggregate_id: &str, sequence: usize, delta: i64) -> SerializedEvent {
+        SerializedEvent::new(
+            aggregate_id.to_string(),
+            sequence,
+            "Counter".to_string(),
+            "Added".to_string(),
+            "1".to_string(),
+            json!({ "Added": delta }),
+            json!({}),
+        )
+    }
+
+    #[test]
+    fn catch_up_folds_pages_and_publishes_each_page() {
+        let upcasters: [Box<dyn EventUpcaster>; 0] = [];
+        let limit = NonZeroUsize::new(2).unwrap();
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            None,
+            Some(pos(3)),
+            &SumProjection,
+            &upcasters,
+            limit,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(first) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected first page read");
+        };
+        assert_eq!(first.after, None);
+        assert_eq!(first.through, pos(3));
+
+        driver
+            .apply_page::<Never, Never>(
+                first,
+                vec![
+                    (pos(1), added_event("a", 1, 10)),
+                    (pos(2), added_event("b", 1, 5)),
+                ],
+            )
+            .unwrap();
+
+        let ReplayStep::Publish { fence, candidate } = driver.next_step::<Never, Never>().unwrap()
+        else {
+            panic!("expected publish after first page");
+        };
+        assert_eq!(fence, RowFence::Absent);
+        assert_eq!(candidate.checkpoint, Some(pos(2)));
+        assert_eq!(candidate.payload, json!(15));
+
+        driver.confirm_published(WriteVersion(NonZeroU64::new(1).unwrap()));
+
+        let ReplayStep::ReadPage(second) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected second page read");
+        };
+        assert_eq!(second.after, Some(pos(2)));
+
+        driver
+            .apply_page::<Never, Never>(second, vec![(pos(3), added_event("a", 2, 7))])
+            .unwrap();
+
+        let ReplayStep::Publish { fence, candidate } = driver.next_step::<Never, Never>().unwrap()
+        else {
+            panic!("expected final publish");
+        };
+        assert_eq!(
+            fence,
+            RowFence::At(WriteVersion(NonZeroU64::new(1).unwrap()))
+        );
+        assert_eq!(candidate.checkpoint, Some(pos(3)));
+        assert_eq!(candidate.payload, json!(22));
+
+        driver.confirm_published(WriteVersion(NonZeroU64::new(2).unwrap()));
+        let ReplayStep::Complete(row) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected complete");
+        };
+        assert_eq!(row.state.payload, json!(22));
+    }
+
+    #[test]
+    fn rebuild_publishes_once_at_head_and_rejects_ahead_checkpoint() {
+        let upcasters: [Box<dyn EventUpcaster>; 0] = [];
+        let limit = NonZeroUsize::new(1).unwrap();
+        let err = ReplayDriver::catch_up::<Never, Never>(
+            Some(PublishedRow {
+                version: WriteVersion(NonZeroU64::new(1).unwrap()),
+                state: Candidate {
+                    checkpoint: Some(pos(5)),
+                    payload: json!(0),
+                },
+            }),
+            Some(pos(3)),
+            &SumProjection,
+            &upcasters,
+            limit,
+        );
+        assert!(matches!(err, Err(CatchUpError::IncompatibleCheckpoint)));
+
+        let original = PublishedCheckpoint {
+            version: WriteVersion(NonZeroU64::new(4).unwrap()),
+            checkpoint: Some(pos(1)),
+        };
+        let mut driver = ReplayDriver::rebuild::<Never, Never>(
+            Some(original),
+            Some(pos(2)),
+            &SumProjection,
+            &upcasters,
+            limit,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page1) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected page 1");
+        };
+        driver
+            .apply_page::<Never, Never>(page1, vec![(pos(1), added_event("a", 1, 3))])
+            .unwrap();
+
+        // Rebuild does not publish intermediate pages.
+        let ReplayStep::ReadPage(page2) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected page 2 without intermediate publish");
+        };
+        driver
+            .apply_page::<Never, Never>(page2, vec![(pos(2), added_event("a", 2, 4))])
+            .unwrap();
+
+        let ReplayStep::Publish { fence, candidate } = driver.next_step::<Never, Never>().unwrap()
+        else {
+            panic!("expected single final publish");
+        };
+        assert_eq!(fence, RowFence::At(original.version));
+        assert_eq!(candidate.checkpoint, Some(pos(2)));
+        assert_eq!(candidate.payload, json!(7));
+    }
+
+    #[test]
+    fn decode_error_reports_failing_position() {
+        let upcasters: [Box<dyn EventUpcaster>; 0] = [];
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            None,
+            Some(pos(1)),
+            &SumProjection,
+            &upcasters,
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected page");
+        };
+        let mut bad = added_event("a", 1, 1);
+        bad.event_version = "99".to_string();
+
+        let err = driver
+            .apply_page::<Never, Never>(page, vec![(pos(1), bad)])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CatchUpError::Replay(ReplayError::Decode {
+                position,
+                source,
+            }) if position == pos(1) && matches!(
+                *source,
+                DecodeError::UnsupportedVersion { ref stream, sequence: 1, ref event_version }
+                    if *stream == StreamIdentity::new("Counter", "a") && event_version == "99"
+            )
+        ));
+    }
+}

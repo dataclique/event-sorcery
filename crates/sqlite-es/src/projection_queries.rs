@@ -43,7 +43,7 @@ where
         return Err(SqliteProjectionFilterError::ColumnNotFound);
     }
 
-    let quoted_column = indexed_query::quote_identifier(column);
+    let quoted_column = format!("\"{}\"", column.replace('"', "\"\""));
     let (row_count, non_null_count): (i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT COUNT(*), COUNT({quoted_column}) FROM {table}"
     )))

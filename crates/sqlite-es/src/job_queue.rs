@@ -3,12 +3,85 @@
 use cqrs_es::persist::SerializedEvent;
 use sqlx::{SqliteConnection, SqlitePool};
 
-use event_sorcery::{JobSettlementFoldError, PreparedJobRenewal, plan_job_renewal};
-use event_sorcery_core::{
-    ClaimDecision, ClaimOutcome, ClaimRead, JOB_AGGREGATE_TYPE, LeaseRenewal,
+use event_sorcery::{
+    ClaimDecision, ClaimOutcome, ClaimRead, JOB_AGGREGATE_TYPE, JobId, JobKind, JobPollOrder,
+    JobSettlementFoldError, LeaseRenewal, PreparedJobRenewal, plan_job_renewal,
 };
 
 use crate::{SqliteAggregateError, insert_serialized_events_batch};
+
+/// Returns up to `limit` due job IDs for `kind` at `now_ms`.
+pub async fn poll_due_jobs(
+    pool: &SqlitePool,
+    kind: &JobKind,
+    now_ms: i64,
+    order: JobPollOrder<'_>,
+    limit: i64,
+) -> Result<Vec<JobId>, SqliteJobError> {
+    use JobPollOrder::{ById, Oldest};
+
+    if limit <= 0 {
+        return Ok(vec![]);
+    }
+
+    let kind = kind.as_str();
+    let rows = match order {
+        Oldest => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT view_id FROM job_queue_projection
+                 WHERE kind = ?1
+                   AND ((status = 'pending' AND run_at <= ?2)
+                     OR (status = 'claimed' AND lease_until < ?2))
+                 ORDER BY run_at ASC, view_id ASC
+                 LIMIT ?3",
+            )
+            .bind(kind)
+            .bind(now_ms)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+        ById { after: None } => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT view_id FROM job_queue_projection
+                 WHERE kind = ?1
+                   AND ((status = 'pending' AND run_at <= ?2)
+                     OR (status = 'claimed' AND lease_until < ?2))
+                 ORDER BY view_id ASC
+                 LIMIT ?3",
+            )
+            .bind(kind)
+            .bind(now_ms)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+        ById {
+            after: Some(cursor),
+        } => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT view_id FROM job_queue_projection
+                 WHERE kind = ?1
+                   AND view_id > ?2
+                   AND ((status = 'pending' AND run_at <= ?3)
+                     OR (status = 'claimed' AND lease_until < ?3))
+                 ORDER BY view_id ASC
+                 LIMIT ?4",
+            )
+            .bind(kind)
+            .bind(cursor.to_string())
+            .bind(now_ms)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|view_id| JobId::from_stream_key(&view_id).ok())
+        .collect())
+}
 
 /// Reads the queue row under a write lock and applies the caller's claim decision.
 pub async fn claim_job<Decide, Won>(
@@ -323,7 +396,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use event_sorcery::{
-        JobClaimResult, JobId, JobKind, JobLeaseResult, JobRuntime, JobSeed, WorkerName,
+        JobClaimResult, JobId, JobKind, JobLeaseResult, JobRuntime, WorkerName, job_seed,
     };
 
     use super::{
@@ -419,7 +492,7 @@ mod tests {
         let pool = create_test_pool().await.unwrap();
         let job_id = JobId::new();
         let id = job_id.to_string();
-        let existing = JobSeed::new(
+        let existing = job_seed(
             job_id.clone(),
             "fixture",
             serde_json::json!({"value": "existing"}),
@@ -436,7 +509,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let replacement = JobSeed::new(job_id, "fixture", serde_json::json!({"value": "new"}), 0);
+        let replacement = job_seed(job_id, "fixture", serde_json::json!({"value": "new"}), 0);
 
         let error = enqueue_job(
             &pool,
@@ -470,7 +543,7 @@ mod tests {
         let pool = create_test_pool().await.unwrap();
         let target = JobId::new();
         let other = JobId::new();
-        let seed = JobSeed::new(target.clone(), "fixture", serde_json::json!({}), 0);
+        let seed = job_seed(target.clone(), "fixture", serde_json::json!({}), 0);
         let initial_event = seed.event().unwrap();
         let initial_payload = seed.queue_payload().unwrap();
         enqueue_job(&pool, initial_event.clone(), initial_payload.clone())

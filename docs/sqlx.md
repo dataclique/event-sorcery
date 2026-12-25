@@ -74,16 +74,8 @@ from identifiers or clauses selected at runtime.
 
 ## Dynamic PostgreSQL queries
 
-Indexed projection queries use SQLx `QueryBuilder` and `PgArguments`. The
-PostgreSQL driver encodes values and formats its own numbered placeholders;
-there is no separate placeholder allocator or binding list. Argument counts are
-checked against the protocol's `u16` range, including the row limit. Identifiers
-are quoted separately from bound values.
-
-In SQLx 0.9, `QueryBuilder::push_bind` can panic when argument encoding fails.
-The indexed-query extension instead uses fallible `Arguments::add`, then passes
-the encoded arguments to `QueryBuilder::with_arguments`. Encoding failures
-return typed errors without executing SQL.
+Dynamic projection and queue queries quote table and column identifiers
+separately from bound values and validate numeric limits before executing SQL.
 
 ## Cancellation and pooled transactions
 

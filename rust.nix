@@ -9,6 +9,7 @@ let
       craneLib.filterCargoSources path type
       || pkgs.lib.hasPrefix (toString ./crates/sqlite-es/migrations) path
       || pkgs.lib.hasPrefix (toString ./crates/postgr-es/migrations) path
+      || path == toString ./.config/nextest.toml
       || path == toString ./crates/sqlite-es/src/renewal_fence.sql
       || (pkgs.lib.hasPrefix "${toString ./crates/postgr-es/src}/" path && pkgs.lib.hasSuffix ".sql" path)
       || pkgs.lib.hasPrefix (toString ./.sqlx) path
@@ -83,9 +84,12 @@ in
             --locked --offline --package "$package" --lib
         done
 
-        for package in event-sorcery-core event-sorcery sqlite-es postgr-es; do
+        for package in event-sorcery-core event-sorcery-job event-sorcery sqlite-es postgr-es; do
           case "$package" in
-            event-sorcery-core|event-sorcery)
+            event-sorcery-core)
+              forbidden='apalis-core|tower|sqlite-es|postgr-es|postgres-es|sqlx-sqlite|sqlx-postgres|libsqlite3-sys'
+              ;;
+            event-sorcery-job|event-sorcery)
               forbidden='sqlite-es|postgr-es|postgres-es|sqlx-sqlite|sqlx-postgres|libsqlite3-sys'
               ;;
             sqlite-es) forbidden='postgr-es|postgres-es|sqlx-postgres' ;;

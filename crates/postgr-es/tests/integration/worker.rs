@@ -19,8 +19,8 @@ use tokio::{
 
 use event_sorcery::{
     Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
-    JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, JobWorkerConfig, Never,
-    PersistenceBackend, WorkerName, build_supervised_worker,
+    JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, Never, PersistenceBackend,
+    WorkerConfig, WorkerName, worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -79,9 +79,9 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
     let job_key = job_id.to_string();
     let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
 
-    let monitor = build_supervised_worker!(
+    let monitor = worker!(
         runtime,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::system(),
         { WorkerProbe => sender }
     );
@@ -483,14 +483,14 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
     });
 
     let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         max_concurrency: 1,
         lease_duration: Duration::from_millis(u64::try_from(lease_ms).unwrap()),
         renew_interval: Duration::from_millis(25),
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
-    let monitor = build_supervised_worker!(runtime, config, clock, { WorkerProbe => sender });
+    let monitor = worker!(runtime, config, clock, { WorkerProbe => sender });
     let mut worker = Box::pin(monitor.run());
     tokio::select! {
         blocked = timeout(
@@ -730,72 +730,6 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
 }
 
 #[sqlx::test(migrations = false)]
-async fn settlement_feed_fence_abort_preserves_the_database_error(pool: PgPool) {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
-    let runtime = JobRuntime::build(backend).await.unwrap();
-    let run_at = 1_700_000_000_000_i64;
-    let job_id = JobId::new();
-    runtime
-        .enqueue_raw(
-            job_id.clone(),
-            JobKind::new(WorkerProbe::KIND),
-            serde_json::json!({"value": 7}),
-            run_at,
-        )
-        .await
-        .unwrap();
-    let JobClaimResult::Claimed(claim) = runtime
-        .claim_job(
-            job_id.clone(),
-            WorkerName::new("settling"),
-            run_at,
-            1_000,
-            10,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected an active claim");
-    };
-
-    // A marked store must use the protected lock, even before activation.
-    sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "CREATE OR REPLACE FUNCTION public.lock_committed_feed() RETURNS uuid
-         LANGUAGE plpgsql AS $$
-         BEGIN
-             RAISE EXCEPTION 'fixture feed fence abort' USING ERRCODE = '40001';
-         END;
-         $$",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let outcome = runtime.acknowledge_job(claim.handle).await;
-    let Err(JobRuntimeError::Aggregate(source)) = outcome else {
-        panic!("expected the original transaction error, got {outcome:?}");
-    };
-
-    let error = source
-        .downcast_ref::<sqlx::Error>()
-        .unwrap()
-        .as_database_error()
-        .unwrap();
-
-    assert_eq!(error.code().as_deref(), Some("40001"));
-    assert_eq!(error.message(), "fixture feed fence abort");
-    assert_eq!(
-        event_types(&pool, job_id).await.unwrap(),
-        ["JobEnqueued", "JobClaimed"]
-    );
-}
-
-#[sqlx::test(migrations = false)]
 async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) {
     let backend = PostgresBackend { pool: pool.clone() };
     backend.bootstrap_persistence().await.unwrap();
@@ -915,14 +849,13 @@ async fn verify_settlement_failure_releases_slot(
             .await?;
     }
     let (sender, mut received) = mpsc::unbounded_channel::<(JobId, u32)>();
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         max_concurrency: 1,
         settlement_timeout: Duration::from_millis(250),
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
-    let monitor =
-        build_supervised_worker!(runtime, config, Clock::system(), { WorkerProbe => sender });
+    let monitor = worker!(runtime, config, Clock::system(), { WorkerProbe => sender });
 
     let completed_bodies = async {
         assert_eq!(received.recv().await, Some((rejected.clone(), 7)));

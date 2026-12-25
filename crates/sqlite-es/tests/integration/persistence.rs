@@ -1,20 +1,22 @@
 use async_trait::async_trait;
-use cqrs_es::AggregateError;
-use cqrs_es::persist::SerializedEvent;
+use cqrs_es::persist::{SerializedEvent, ViewContext};
+use cqrs_es::{Aggregate, AggregateError, View};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{SqlitePool, migrate::MigrateError, sqlite::SqlitePoolOptions};
+use sqlx::{Sqlite, SqlitePool, migrate::MigrateError, sqlite::SqlitePoolOptions};
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, CommittedEventRef, CommittedHead,
-    CommittedPosition, CommittedReadError, CompactionPolicy, DomainEvent, Effect, EventBackend,
-    EventSourced, JobId, LeaseRenewal, MaterializedView, Never, Nil, PersistenceBackend,
-    ReconcileError, SchemaRegistry, Store, StoreBuilder, StreamIdentity, Table, buffer_pending_job,
-    register_schema, with_pending_jobs,
+    ClaimDecision, ClaimOutcome, ClaimRead, Column, CommitRequest, CompactionPolicy, DomainEvent,
+    Effect, EventBackend, EventPosition, EventSourced, JobId, JobKind, JobPollOrder, LeaseRenewal,
+    MaterializedView, MaterializedViewError, MaterializedViewRecoveryMode, Never, Nil,
+    PersistenceBackend, Reconcile, ReconcileError, ReconcileOutput, SchemaRegistry, Store,
+    StoreBuilder, StreamIdentity, Table, ViewUpdateError, buffer_pending_job, register_schema,
+    with_pending_jobs,
 };
-use sqlite_es::{Engine, SqliteBackend, SqliteJobError, SqliteViewBackend};
+use sqlite_es::{Engine, SqliteBackend, SqliteJobError, SqliteViewRepository};
 
 #[tokio::test]
 async fn event_backend_migrate_initializes_the_existing_sqlite_schema() {
@@ -123,6 +125,16 @@ impl EventBackend for LegacyBackend {
         self.backend.migrate().await
     }
 
+    async fn poll_due_jobs(
+        &self,
+        kind: &JobKind,
+        now_ms: i64,
+        order: JobPollOrder<'_>,
+        limit: i64,
+    ) -> Result<Vec<JobId>, Self::Error> {
+        self.backend.poll_due_jobs(kind, now_ms, order, limit).await
+    }
+
     async fn claim<Decide, Won>(
         &self,
         job_id: &str,
@@ -155,13 +167,79 @@ struct NarrowBackend(SqliteBackend);
 impl PersistenceBackend for NarrowBackend {
     type PersistenceRepo = <SqliteBackend as EventBackend>::EventRepo;
 
-    type BootstrapError = SqliteJobError;
+    type ViewRepo<ViewState, AggregateType>
+        = SqliteViewRepository<ViewState, AggregateType>
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static;
 
-    type ViewBackend = SqliteViewBackend;
+    type Database = Sqlite;
+
+    type BootstrapError = SqliteJobError;
 
     fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
         let Self(backend) = self;
         backend.event_repo(policy)
+    }
+
+    fn view_repo<ViewState, AggregateType>(
+        &self,
+        table: Table,
+    ) -> Self::ViewRepo<ViewState, AggregateType>
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static,
+    {
+        let Self(backend) = self;
+        backend.view_repo(table)
+    }
+
+    async fn view_rows(&self, table: Table) -> Result<Vec<(String, String)>, sqlx::Error> {
+        let Self(backend) = self;
+        backend.view_rows(table).await
+    }
+
+    async fn filter_view<Entity, Value>(
+        &self,
+        table: Table,
+        column: Column,
+        value: &Value,
+    ) -> Result<Vec<(String, String)>, MaterializedViewError<Entity>>
+    where
+        Entity: EventSourced,
+        for<'query> &'query Value: sqlx::Encode<'query, Self::Database>,
+        Value: sqlx::Type<Self::Database> + Send + Sync,
+    {
+        let Self(backend) = self;
+        backend.filter_view(table, column, value).await
+    }
+
+    async fn recover_view<Entity>(
+        &self,
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<(), MaterializedViewError<Entity>>
+    where
+        Entity: EventSourced<Materialized = Table>,
+    {
+        let Self(backend) = self;
+        backend.recover_view(mode).await
+    }
+
+    async fn try_update_view<ViewState, AggregateType, Skip>(
+        repository: &Self::ViewRepo<ViewState, AggregateType>,
+        view_id: &str,
+        apply: impl FnOnce(Option<ViewState>, &ViewContext) -> ControlFlow<Skip, ViewState> + Send,
+    ) -> Result<Option<Skip>, ViewUpdateError>
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static,
+        Skip: Send,
+    {
+        SqliteBackend::try_update_view(repository, view_id, apply).await
+    }
+
+    fn is_retryable_view_error(error: &(dyn std::error::Error + 'static)) -> bool {
+        SqliteBackend::is_retryable_view_error(error)
     }
 
     async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
@@ -169,44 +247,44 @@ impl PersistenceBackend for NarrowBackend {
         backend.migrate().await
     }
 
-    async fn reconcile_unmaterialized<Entity: EventSourced<Materialized = Nil>>(
-        &self,
-    ) -> Result<(), ReconcileError> {
+    async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
         let Self(backend) = self;
-        backend.reconcile_unmaterialized::<Entity>().await
+        backend.event_head().await
     }
 
-    async fn reconcile_materialized<Entity>(
+    async fn read_events(
         &self,
-    ) -> Result<MaterializedView<Entity, Self::ViewBackend>, ReconcileError>
+        after: Option<EventPosition>,
+        through: EventPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
+        let Self(backend) = self;
+        backend.read_events(after, through, limit).await
+    }
+}
+
+impl Reconcile<Nil> for NarrowBackend {
+    async fn reconcile<Entity>(
+        &self,
+    ) -> Result<<Nil as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
+    where
+        Entity: EventSourced<Materialized = Nil> + 'static,
+    {
+        let Self(backend) = self;
+        backend.reconcile::<Entity>().await
+    }
+}
+
+impl Reconcile<Table> for NarrowBackend {
+    async fn reconcile<Entity>(
+        &self,
+    ) -> Result<<Table as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
         let Self(backend) = self;
-        backend.reconcile_materialized::<Entity>().await
-    }
-
-    async fn committed_head(&self) -> Result<CommittedHead, CommittedReadError<sqlx::Error>> {
-        let Self(backend) = self;
-        backend.committed_head().await
-    }
-
-    async fn read_committed(
-        &self,
-        after: Option<CommittedPosition>,
-        through: CommittedPosition,
-        limit: NonZeroUsize,
-    ) -> Result<Vec<CommittedEventRef>, CommittedReadError<sqlx::Error>> {
-        let Self(backend) = self;
-        backend.read_committed(after, through, limit).await
-    }
-
-    async fn load_committed(
-        &self,
-        reference: &CommittedEventRef,
-    ) -> Result<SerializedEvent, CommittedReadError<sqlx::Error>> {
-        let Self(backend) = self;
-        backend.load_committed(reference).await
+        let _ = backend.reconcile::<Entity>().await?;
+        Ok(MaterializedView::with_backend(self.clone()))
     }
 }
 

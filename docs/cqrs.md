@@ -314,10 +314,9 @@ field so materialized views rebuild with the new shape.
 When an event structure changes incompatibly and a default would be misleading,
 use `cqrs_es::persist::EventUpcaster` (such as `SemanticVersionEventUpcaster`)
 to transform old payloads at load time and bump `DomainEvent::event_version()`
-for newly emitted events. `StoreBuilder` does not register `EventUpcaster`s
-directly: register them via `DependencyDecoder::new` with
-`ScopedUpcaster::for_entity` for deterministic multi-aggregate projections, or
-directly on `cqrs_es::persist::PersistedEventStore::with_upcasters`.
+for newly emitted events. `StoreBuilder` does not register `EventUpcaster`s directly: pass ordered
+`Box<dyn EventUpcaster>` values to deterministic multi-aggregate projections, or
+register them on `cqrs_es::persist::PersistedEventStore::with_upcasters`.
 
 ## Testing
 

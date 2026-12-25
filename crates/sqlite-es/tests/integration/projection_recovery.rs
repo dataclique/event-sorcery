@@ -8,7 +8,7 @@ use event_sorcery::{
     MaterializedViewError, Never, Nil, ReconcileError, StoreBuilder, StreamIdentity, Table,
     uneventful,
 };
-use sqlite_es::{SqliteBackend, SqliteViewBackend};
+use sqlite_es::SqliteBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RecoveryEntity<const ACCEPT_HISTORY: bool>;
@@ -87,7 +87,9 @@ async fn catch_up_rejects_history_that_enters_a_failed_lifecycle() {
         .await
         .unwrap();
     let projection =
-        MaterializedView::<RecoveryEntity<false>, SqliteViewBackend>::with_backend(pool.clone());
+        MaterializedView::<RecoveryEntity<false>, SqliteBackend>::with_backend(SqliteBackend {
+            pool: pool.clone(),
+        });
     let error = projection.catch_up().await.unwrap_err();
     assert!(matches!(error, MaterializedViewError::Lifecycle(source)
             if matches!(*source, LifecycleError::EventCantOriginate { event: RecoveryEvent::Created })));
@@ -295,7 +297,8 @@ async fn load_all_orders_views_by_id_not_insertion_order() {
     let pool = setup_catch_up_db().await;
     insert_stale_view(&pool, "z", 1, &Counter { value: 2 }).await;
     insert_stale_view(&pool, "a", 1, &Counter { value: 1 }).await;
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     assert_eq!(
         projection.load_all().await.unwrap(),
@@ -318,7 +321,8 @@ async fn catch_up_replays_missed_events() {
     // View is stale at version 1 (only saw Created)
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 4 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     projection.catch_up().await.unwrap();
 
@@ -335,7 +339,8 @@ async fn catch_up_skips_up_to_date_views() {
     // A different value makes replay from scratch observable.
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 99 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     projection.catch_up().await.unwrap();
 
@@ -347,7 +352,8 @@ async fn catch_up_skips_up_to_date_views() {
 async fn catch_up_with_no_events_is_noop() {
     let pool = setup_catch_up_db().await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     projection.catch_up().await.unwrap();
 }
@@ -363,7 +369,9 @@ async fn catch_up_is_idempotent() {
 
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 4 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
+        pool: pool.clone(),
+    });
 
     projection.catch_up().await.unwrap();
     projection.catch_up().await.unwrap();
@@ -395,7 +403,8 @@ async fn catch_up_rebuilds_missing_view_row() {
     .await;
     insert_event(&pool, "counter-1", 2, &CounterEvent::Incremented).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     projection.catch_up().await.unwrap();
 
@@ -416,7 +425,9 @@ async fn catch_up_tolerates_sequence_gap() {
 
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 0 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
+        pool: pool.clone(),
+    });
 
     projection.catch_up().await.unwrap();
 
@@ -454,7 +465,9 @@ async fn catch_up_and_rebuild_accept_sparse_unsnapshotted_history() {
     insert_event(&pool, "counter-1", 4560, &CounterEvent::Incremented).await;
     insert_event(&pool, "counter-1", 4561, &CounterEvent::Incremented).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
+        pool: pool.clone(),
+    });
 
     projection.catch_up().await.unwrap();
 
@@ -507,7 +520,9 @@ async fn catch_up_recovers_from_incompatible_view_payload() {
         .await
         .unwrap();
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool.clone());
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
+        pool: pool.clone(),
+    });
     projection.catch_up().await.unwrap();
 
     let payload: String =
@@ -555,7 +570,8 @@ async fn catch_up_fails_on_malformed_payload() {
 
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 0 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     let error = projection.catch_up().await.unwrap_err();
     assert!(
@@ -666,7 +682,8 @@ async fn rebuild_replays_all_events_from_scratch() {
 
     insert_stale_view(&pool, "counter-1", 3, &Counter { value: 99 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     // catch_up would not fix this because version matches max_seq
     projection.rebuild(&"counter-1".to_string()).await.unwrap();
@@ -693,7 +710,8 @@ async fn rebuild_all_replays_all_aggregates() {
     insert_stale_view(&pool, "counter-1", 2, &Counter { value: 99 }).await;
     insert_stale_view(&pool, "counter-2", 1, &Counter { value: 99 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteViewBackend>::with_backend(pool);
+    let projection =
+        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
 
     projection.rebuild_all().await.unwrap();
 

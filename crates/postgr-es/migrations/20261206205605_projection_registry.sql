@@ -1,3 +1,4 @@
+-- Catalog of registered deterministic projections, their checkpoint tables, and active revisions.
 CREATE TABLE public.projection_registry (
     projection_id TEXT PRIMARY KEY CHECK (projection_id <> ''),
     token TEXT NOT NULL UNIQUE CHECK (token <> ''),

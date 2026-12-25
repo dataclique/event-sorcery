@@ -10,8 +10,8 @@ use tokio::{sync::Notify, time::timeout};
 use event_sorcery::{
     Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus,
     EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
-    JobRuntime, JobStatus, JobWorkerConfig, LoadError, SchemaTarget, WorkerName,
-    WorkerSettlementError, build_supervised_worker, plan_test_claim,
+    JobRuntime, JobStatus, LoadError, SchemaTarget, WorkerConfig, WorkerName,
+    WorkerSettlementError, plan_test_claim, worker,
 };
 use sqlite_es::{SqliteBackend, testing::create_test_pool};
 
@@ -71,12 +71,12 @@ impl Job for Receipt {
 async fn run_claim<J: Job>(runtime: JobRuntime<SqliteBackend>, input: J::Input, now: SystemTime) {
     let finished = Arc::new(Notify::new());
     let acknowledged = Arc::clone(&finished);
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         scan_limit: 1,
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
-    let monitor = build_supervised_worker!(runtime, config, Clock::from_fn(move || now.into()), {
+    let monitor = worker!(runtime, config, Clock::from_fn(move || now.into()), {
         J => input
     })
     .on_event(move |_, event| {
@@ -341,9 +341,9 @@ async fn check_settlement(
     };
 
     let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    let monitor = build_supervised_worker!(
+    let monitor = worker!(
         runtime.clone(),
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::system(),
         { Candidate => value }
     )

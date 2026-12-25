@@ -10,8 +10,8 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 
 use event_sorcery::{
-    Clock, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime, JobStatus,
-    JobWorkerConfig, Never, PersistenceBackend, build_supervised_worker,
+    Clock, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime, JobStatus, Never,
+    PersistenceBackend, WorkerConfig, worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -164,13 +164,13 @@ async fn verify_claim_clock(
     });
 
     let (sender, mut received) = mpsc::unbounded_channel::<JobId>();
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         lease_duration: Duration::from_millis(u64::try_from(lease_ms)?),
         max_concurrency: 1,
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
-    let monitor = build_supervised_worker!(runtime, config, clock, { ClaimClockProbe => sender });
+    let monitor = worker!(runtime, config, clock, { ClaimClockProbe => sender });
 
     let mut worker = Box::pin(monitor.run());
     let wait_for_blocker = async {

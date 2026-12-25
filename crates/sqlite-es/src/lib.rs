@@ -91,7 +91,7 @@ pub use event_repository::{
     SqliteAggregateError, SqliteEventRepository, StoredEventRow, insert_serialized_events_batch,
     load_event_rows, replay_events,
 };
-pub use job_queue::{SqliteJobError, claim_job, enqueue_job, renew_job};
+pub use job_queue::{SqliteJobError, claim_job, enqueue_job, poll_due_jobs, renew_job};
 pub use native_repository::NativeRepository;
 pub use projection_queries::{SqliteProjectionFilterError, filter_projection, projection_rows};
 pub use projection_recovery::{SqliteMaterializedViewRecovery, recover_materialized_view};
@@ -104,10 +104,7 @@ pub use snapshot::{
 };
 pub use stream_version::committed_stream_version;
 pub use vacuum::{incremental_vacuum, vacuum};
-pub use view_repository::{
-    Cmp, IndexedView, Order, Predicate, SqliteViewBackend, SqliteViewError, SqliteViewRepository,
-    Term, Value,
-};
+pub use view_repository::{SqliteViewError, SqliteViewRepository};
 
 #[cfg(test)]
 mod tests {

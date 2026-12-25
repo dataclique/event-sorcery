@@ -6,6 +6,7 @@ BEGIN
 END;
 $$;
 
+-- Blocks changing projection_id on an existing registration while still allowing FOR SHARE locks.
 CREATE TRIGGER projection_identity_immutable
 BEFORE UPDATE OF projection_id ON public.projection_registry
 FOR EACH ROW WHEN (OLD.projection_id IS DISTINCT FROM NEW.projection_id)

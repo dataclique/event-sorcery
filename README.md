@@ -6,35 +6,34 @@ persistence.
 
 ## Crates
 
-- **[`crates/core`](crates/core)** (`event-sorcery-core`) -- shared persistence
-  contracts, including snapshot compaction policy. No database driver.
-- **[`crates/indexed-query`](crates/indexed-query)** -- backend-neutral
-  indexed-view query contracts, typed validation errors, and shared SQL
-  lowering. Repositories own native argument encoding and execution. Existing
-  SQLite query imports reexport the shared definitions.
+- **[`crates/core`](crates/core)** (`event-sorcery-core`) -- the core
+  event-sourcing framework: `EventSourced`, typed `Store`, `MaterializedView`,
+  deterministic `Projection`, schema registry, `Reactor`, and driver-free
+  persistence contracts. No database driver, Apalis, or Tower dependency.
+- **[`crates/job`](crates/job)** (`event-sorcery-job`) -- durable job dispatch,
+  worker runtime, leases, retries, and recovery (see
+  [ADR-0008](adrs/0008-entity-scoped-durable-operations.md) and
+  [ADR-0009](adrs/0009-handlers-return-events-or-one-job-dispatch.md)). No
+  database driver dependency.
+- **`event-sorcery`** (workspace root, [`src/`](src/)) -- facade crate
+  re-exporting `event-sorcery-core` and, under the default `jobs` feature,
+  `event-sorcery-job`.
 - **[`crates/sqlite-es`](crates/sqlite-es)** -- SQLite implementation of
   `cqrs-es`'s event repository, view repository, and `CqrsFramework` glue.
   Standalone -- usable wherever you'd plug in a `cqrs-es` backend.
-- **[`crates/event-sorcery`](crates/event-sorcery)** -- the public framework:
-  the `EventSourced` trait, typed `Store`, projections, schema registry,
-  reactor, and durable job dispatch enforced by the handler signature
-  (dispatch/confirm/fail lifecycles with submit/reconcile retry safety and
-  outcome feedback; see
-  [ADR-0008](adrs/0008-entity-scoped-durable-operations.md) and
-  [ADR-0009](adrs/0009-handlers-return-events-or-one-job-dispatch.md)).
-- **[`crates/event-sorcery-ffi`](crates/event-sorcery-ffi)** -- C ABI over the
-  shared Rust engine, with a generated C header and static library for language
-  bindings.
 - **[`crates/postgr-es`](crates/postgr-es)** -- PostgreSQL repositories,
   migrations, and native backend integration for `event-sorcery`.
+- **[`crates/ffi`](crates/ffi)** (`event-sorcery-ffi`) -- C ABI over the shared
+  Rust engine, with a generated C header and static library for language
+  bindings.
 
 Use `event-sorcery` for the framework and select `sqlite-es` or `postgr-es` for
 persistence. Pass the adapter's backend to `StoreBuilder::with_backend`. The
 framework and its tests depend on neither adapter.
 
 The serialized `Engine` and SQLite maintenance operations live in `sqlite-es`.
-The FFI crate uses that adapter directly. Custom view backends can classify
-retryable storage errors through `ViewBackend::is_retryable_error`.
+The FFI crate uses that adapter directly. Custom backends can classify retryable
+view storage errors through `PersistenceBackend::is_retryable_view_error`.
 
 `EventSourced` implementations must declare `SNAPSHOT_SIZE` and
 `COMPACTION_POLICY`. Jobs implement `Job::perform` and `Job::check` whether
@@ -72,13 +71,9 @@ Runnable end-to-end examples live in [`examples/simple`](examples/simple/) and
 manifest). Run both examples' formatting, linting, tests, and demos with
 `nix run .#check-examples`.
 
-The
-[deterministic projection example](crates/event-sorcery/tests/deterministic_projection.rs)
-folds events from two aggregates in the order supplied by the test, without a
-database. It does not read the committed feed or persist checkpoints. Durable
-replay must validate each reference and envelope in
-[committed feed order](SPEC.md#committed-event-feed) before filtering by
-dependency. Run the test with
+The [deterministic projection example](tests/deterministic_projection.rs) folds
+events from two aggregates in the order supplied by the test, without a
+database. Run the test with
 `cargo nextest run -p event-sorcery --test deterministic_projection`.
 
 ## Documentation

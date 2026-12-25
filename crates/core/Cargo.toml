@@ -5,12 +5,27 @@ version.workspace = true
 license.workspace = true
 homepage.workspace = true
 
+[features]
+test-support = []
+
 [lints]
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
+backon.workspace = true
 cqrs-es.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+futures-util.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+proptest = "1.11.0"
+sqlx = { workspace = true, features = ["any"] }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-test = "0.2.6"

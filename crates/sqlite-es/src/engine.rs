@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use event_sorcery::{
-    CheckedCommit, ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError,
+    CheckedCommit, ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, JobSeed,
     LeaseRenewal, OpaqueCommitRequest, OpaqueStoredEvent, SchemaReconciliation, SchemaTarget,
     StreamIdentity,
 };
@@ -269,8 +269,8 @@ pub(crate) async fn commit_serialized(
                 current_snapshot: snapshot.snapshot_version,
             })
         },
-        |job| Ok(job.event()?),
-        |job| Ok(job.queue_payload()?),
+        JobSeed::event,
+        |job| job.queue_payload(),
     )
     .await
 }
@@ -327,8 +327,8 @@ mod tests {
 
     use super::*;
     use event_sorcery::{
-        CompactionPolicy, JobClaimResult, JobId, JobRuntime, JobSeed, JobStoreError,
-        ReconcileError, SnapshotUpdate, WorkerName,
+        CompactionPolicy, JobClaimResult, JobId, JobRuntime, JobStoreError, ReconcileError,
+        SnapshotUpdate, WorkerName, job_seed,
     };
 
     use crate::SqliteBackend;
@@ -909,7 +909,7 @@ mod tests {
     async fn job_operations_preserve_the_existing_claim_protocol() {
         let engine = Engine::new(create_test_pool().await.unwrap());
         let id = JobId::new();
-        let seed = JobSeed::new(
+        let seed = job_seed(
             id.clone(),
             "engine-test",
             serde_json::json!({"value": 42}),
@@ -988,14 +988,13 @@ mod tests {
             metadata: serde_json::json!({}),
         };
         let job_id = JobId::new();
-        let request = CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(
-            JobSeed::new(
+        let request =
+            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(job_seed(
                 job_id.clone(),
                 "haskell-test",
                 serde_json::json!([0, 1, 255]),
                 1_000,
-            ),
-        );
+            ));
 
         engine.commit(request).await.unwrap();
 
@@ -1029,20 +1028,23 @@ mod tests {
             metadata: serde_json::json!({}),
         };
         let job_id = JobId::new();
-        let request = CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(
-            JobSeed::new(
+        let request =
+            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(job_seed(
                 job_id.clone(),
                 "haskell-test",
                 serde_json::json!([]),
                 i64::MAX,
-            ),
-        );
+            ));
 
         let error = engine.commit(request).await.unwrap_err();
 
         assert!(matches!(
             error,
-            EngineError::JobFlush(JobStoreError::InvalidInstant(i64::MAX))
+            EngineError::JobFlush(ref source)
+                if matches!(
+                    source.downcast_ref::<JobStoreError>(),
+                    Some(JobStoreError::InvalidInstant(i64::MAX))
+                )
         ));
         assert_eq!(
             engine.load_events(&stream, None).await.unwrap(),

@@ -15,8 +15,7 @@ use tokio::{sync::Notify, time::timeout};
 use event_sorcery::{
     Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
     DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome,
-    JobRuntime, JobStatus, JobWorkerConfig, Nil, PersistenceBackend, build_supervised_worker, fx,
-    jobs,
+    JobRuntime, JobStatus, Nil, PersistenceBackend, WorkerConfig, fx, jobs, worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -204,12 +203,12 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     });
 
     let renew_interval = Duration::from_millis(25);
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         renew_interval,
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
-    let monitor = build_supervised_worker!(original, config, clock, {
+    let monitor = worker!(original, config, clock, {
         SubmitRequest => external.clone()
     });
 
@@ -249,9 +248,9 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     let check_at =
         SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(lease_until).unwrap() + 1);
 
-    let monitor = build_supervised_worker!(
+    let monitor = worker!(
         runtime,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(move || check_at.into()),
         { SubmitRequest => external.clone() }
     );
@@ -294,9 +293,9 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     let runtime = JobRuntime::build(backend).await.unwrap();
     runtime.store::<Request>().build().await.unwrap();
     let next_check = check_at + Duration::from_secs(10);
-    let monitor = build_supervised_worker!(
+    let monitor = worker!(
         runtime,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(move || next_check.into()),
         { SubmitRequest => external.clone() }
     );

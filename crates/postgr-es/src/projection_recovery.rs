@@ -7,139 +7,15 @@ use event_sorcery::{
     EventSourced, MaterializedViewError, MaterializedViewRecoveryMode, MaterializedViewReplay,
     MaterializedViewReplayRow, SnapshotHistory, Table, validate_materialized_view_recovery,
 };
-use indexed_query::quote_identifier;
 
 use crate::event_repository::storage_table;
+use crate::quote_identifier;
 
 pub(crate) struct PostgresMaterializedViewRecovery<'connection> {
     /// Connection borrowed from the transaction that also owns schema registration.
     pub(crate) connection: &'connection mut PgConnection,
     /// Storage schema selected for the lifetime of the recovery transaction.
     pub(crate) schema: &'connection str,
-}
-
-pub(crate) struct StagedProjection<'connection> {
-    /// Transaction holding the private replacement until publication.
-    pub(crate) source: PostgresMaterializedViewRecovery<'connection>,
-}
-
-impl StagedProjection<'_> {
-    pub(crate) async fn recover<Entity: EventSourced<Materialized = Table>>(
-        &mut self,
-        mode: &MaterializedViewRecoveryMode,
-    ) -> Result<(), MaterializedViewError<Entity>> {
-        use MaterializedViewRecoveryMode::{CatchUp, CatchUpOne, RebuildAll, RebuildOne};
-
-        let aggregate_type = Entity::AGGREGATE_TYPE;
-        let histories = match mode {
-            RebuildAll => self.snapshot_histories(aggregate_type, None).await?,
-            RebuildOne { aggregate_id } => {
-                self.snapshot_histories(aggregate_type, Some(aggregate_id))
-                    .await?
-            }
-            CatchUp | CatchUpOne { .. } => Vec::new(),
-        };
-
-        validate_materialized_view_recovery::<Entity>(&histories)?;
-
-        let table = Entity::MATERIALIZED_VIEW;
-        self.reset(table, mode).await?;
-        let streams = self.streams(table, aggregate_type, mode).await?;
-
-        for stream in streams {
-            let aggregate_id = stream.aggregate_id.clone();
-            let maximum_sequence = stream.maximum_sequence;
-            let (replay, after) = MaterializedViewReplay::<Entity>::start(stream);
-            let events = self
-                .events(aggregate_type, &aggregate_id, after, maximum_sequence)
-                .await?;
-
-            let payload = replay.finish(events)?;
-            self.save(table, &aggregate_id, maximum_sequence, &payload)
-                .await?;
-        }
-
-        Ok(())
-    }
-
-    async fn snapshot_histories(
-        &mut self,
-        aggregate_type: &str,
-        aggregate_id: Option<&str>,
-    ) -> Result<Vec<SnapshotHistory>, sqlx::Error> {
-        self.source
-            .snapshot_histories(aggregate_type, aggregate_id)
-            .await
-    }
-
-    async fn reset(
-        &mut self,
-        _table: Table,
-        _mode: &MaterializedViewRecoveryMode,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "CREATE TEMP TABLE es_staged_projection (
-            view_id text PRIMARY KEY, version bigint NOT NULL, payload jsonb NOT NULL
-        ) ON COMMIT DROP",
-        )
-        .execute(&mut *self.source.connection)
-        .await?;
-        Ok(())
-    }
-
-    async fn streams(
-        &mut self,
-        _table: Table,
-        aggregate_type: &str,
-        _mode: &MaterializedViewRecoveryMode,
-    ) -> Result<Vec<MaterializedViewReplayRow>, sqlx::Error> {
-        let events = storage_table(self.source.schema, "events");
-        sqlx::query_as::<_, (String, Option<i64>, Option<String>, i64, Option<i64>)>(
-            AssertSqlSafe(format!(
-                "SELECT aggregate_id, NULL::bigint, NULL::text, MAX(sequence), NULL::bigint
-                 FROM {events} WHERE aggregate_type = $1 GROUP BY aggregate_id ORDER BY aggregate_id"
-            )),
-        )
-        .bind(aggregate_type)
-        .fetch_all(&mut *self.source.connection)
-        .await?
-        .into_iter()
-        .map(MaterializedViewReplayRow::try_from)
-        .collect()
-    }
-
-    async fn events(
-        &mut self,
-        aggregate_type: &str,
-        aggregate_id: &str,
-        after: u64,
-        through: NonZeroU64,
-    ) -> Result<Vec<(i64, String)>, sqlx::Error> {
-        self.source
-            .events(aggregate_type, aggregate_id, after, through)
-            .await
-    }
-
-    async fn save(
-        &mut self,
-        _table: Table,
-        aggregate_id: &str,
-        sequence: NonZeroU64,
-        payload: &str,
-    ) -> Result<(), sqlx::Error> {
-        let version = i64::try_from(sequence.get())
-            .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
-        sqlx::query(
-            "INSERT INTO pg_temp.es_staged_projection (view_id, version, payload)
-                     VALUES ($1, $2, $3::jsonb)",
-        )
-        .bind(aggregate_id)
-        .bind(version)
-        .bind(payload)
-        .execute(&mut *self.source.connection)
-        .await?;
-        Ok(())
-    }
 }
 
 pub(crate) fn view_table(schema: &str, table: &str) -> String {

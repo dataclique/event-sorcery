@@ -137,12 +137,12 @@ async fn invalid_backoff_is_rejected_before_claiming() {
         .await
         .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         backoff: Backoff {
             factor: f32::NAN,
             ..Backoff::default()
         },
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
     let mut worker =
         test_job_poller::<TestJob, _>(runtime, config, Clock::from_fn(|| from_millis(1_000)));
@@ -167,9 +167,9 @@ async fn an_unrepresentable_lease_cannot_claim_with_a_fallback_duration() {
         .unwrap();
 
     let id = enqueue(&runtime, 1_000).await;
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         lease_duration: Duration::MAX,
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
     let mut worker =
@@ -582,7 +582,7 @@ async fn the_native_worker_adapter_claims_through_the_shared_facade() {
     let job_id = enqueue(&runtime, 1_000).await;
     let mut worker = test_job_poller::<TestJob, _>(
         runtime,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
     );
     let context = WorkerContext::new("native-worker");
@@ -622,9 +622,9 @@ async fn native_worker_runs_a_send_only_job_and_durably_acknowledges_success() {
     let captured_errors = worker_errors.clone();
     let task_finished = Arc::new(Notify::new());
     let event_finished = task_finished.clone();
-    let monitor = build_supervised_worker!(
+    let monitor = worker!(
         runtime,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
         { WorkerProbe => sender }
     )
@@ -676,9 +676,9 @@ async fn native_worker_remains_live_after_an_empty_scan() {
     });
     let task_finished = Arc::new(Notify::new());
     let event_finished = task_finished.clone();
-    let monitor = build_supervised_worker!(
+    let monitor = worker!(
         runtime.clone(),
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         clock,
         { WorkerProbe => sender }
     )
@@ -728,7 +728,7 @@ async fn closing_the_native_backend_prevents_further_claims() {
     let job_id = enqueue(&runtime, 1_000).await;
     let mut worker = test_job_poller::<TestJob, _>(
         runtime,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
     );
     let context = WorkerContext::new("native-worker");
@@ -844,7 +844,7 @@ async fn runtime_facade_reports_a_refused_settlement_as_terminal() {
     // A stray `Enqueued` on an already-claimed stream is an event the job
     // entity cannot evolve, so replay lands the lifecycle in `Failed` and
     // the aggregate refuses every later command.
-    let mut stray = JobSeed::new(
+    let mut stray = job_seed(
         job_id.clone(),
         TestJob::KIND,
         serde_json::json!({"n": 1}),
@@ -1043,7 +1043,7 @@ async fn enqueue_rejects_a_reused_job_id() {
 
     let backend = SqliteBackend { pool: pool.clone() };
     let id = JobId::new();
-    let seed = JobSeed::new(
+    let seed = job_seed(
         id.clone(),
         TestJob::KIND,
         serde_json::json!({"n": 1}),
@@ -1167,7 +1167,7 @@ struct TestPerformError;
 async fn poll_task(runtime: &JobRuntime<SqliteBackend>, now_ms: i64) -> Task<TestJob> {
     let mut worker = test_job_poller::<TestJob, _>(
         runtime.clone(),
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(move || from_millis(now_ms)),
     );
     let context = WorkerContext::new("poll-test");
@@ -1184,7 +1184,7 @@ async fn poll_task(runtime: &JobRuntime<SqliteBackend>, now_ms: i64) -> Task<Tes
 async fn process_task(
     runtime: &JobRuntime<SqliteBackend>,
     task: Task<TestJob>,
-    config: JobWorkerConfig,
+    config: WorkerConfig,
     clock: Clock,
     handler: impl Fn(TestJob) -> Result<JobOutcome<()>, JobFailure<TestPerformError>>
     + Clone
@@ -1222,7 +1222,7 @@ async fn a_task_reclaimed_after_polling_does_not_run_on_its_old_lease() {
     let result = process_task(
         &runtime,
         task,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(move || from_millis(reclaimed_at)),
         |_| panic!("the old worker must not call its handler"),
     )
@@ -1254,7 +1254,7 @@ async fn retry_timestamp_overflow_preserves_the_claim() {
     });
     let task = poll_task(&runtime, 1_000).await;
 
-    let error = process_task(&runtime, task, JobWorkerConfig::default(), clock, |_| {
+    let error = process_task(&runtime, task, WorkerConfig::default(), clock, |_| {
         Err(JobFailure::Transient(TestPerformError))
     })
     .await
@@ -1286,7 +1286,7 @@ async fn unrepresentable_deferral_does_not_schedule_a_fallback() {
     let error = process_task(
         &runtime,
         task,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
         |_| Ok(JobOutcome::Defer(Duration::MAX)),
     )
@@ -1319,9 +1319,9 @@ async fn schedule_failure_returns_typed_error_and_stops_renewal() {
     let observed = Arc::clone(&performed);
     let clock_reads = Arc::new(AtomicU32::new(0));
     let observed_clock = Arc::clone(&clock_reads);
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         renew_interval: Duration::from_millis(10),
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
     let clock = Clock::from_fn(move || {
         if observed_clock.fetch_add(1, Ordering::SeqCst) < 2 {
@@ -1369,7 +1369,7 @@ async fn perform_receives_the_claimed_jobs_identity() {
     let error = process_task(
         &runtime,
         first,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
         |_| Err(JobFailure::Transient(TestPerformError)),
     )
@@ -1417,7 +1417,7 @@ async fn terminal_failure_dead_letters_without_retries() {
     let error = process_task(
         &runtime,
         task,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
         |_| Err(JobFailure::Terminal(TestPerformError)),
     )
@@ -1454,7 +1454,7 @@ async fn deferred_job_reschedules_to_pending_and_resets_the_claim_budget() {
     let outcome = process_task(
         &runtime,
         task,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::from_fn(|| from_millis(1_000)),
         |_| Ok(JobOutcome::Defer(Duration::from_hours(1))),
     )
@@ -1578,7 +1578,7 @@ async fn ack_is_fenced_when_a_reclaimer_holds_the_job() {
     let outcome = process_test_task(
         &runtime,
         stale_task,
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         clock,
         handler,
     )
@@ -1604,7 +1604,7 @@ async fn a_task_without_claim_context_cannot_invoke_the_handler() {
     let error = process_task(
         &runtime,
         Task::new(TestJob { n: 1 }),
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::system(),
         move |_| {
             observed.store(true, Ordering::SeqCst);

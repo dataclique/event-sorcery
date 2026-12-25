@@ -1,0 +1,6 @@
+# PostgreSQL `pg_snapshot_xmin(pg_current_snapshot())` is cluster-wide across
+# all databases, so tests that assert immediate global event visibility must not
+# overlap with parallel tests holding open write transactions on the same server.
+[[profile.default.overrides]]
+filter = 'package(postgr-es) & (test(projection_checkpoint) | test(encoded_enqueue_commits_event_and_seed_together) | test(direct_job_commits_distinguish_rejection_from_disconnect) | test(expired_claims_are_reclaimed_then_abandoned_at_the_claim_budget) | test(disconnected_commit_is_not_attributed_to_an_identical_later_write))'
+threads-required = "num-cpus"
