@@ -4,13 +4,11 @@ use cqrs_es::persist::SerializedEvent;
 use sqlx::SqlitePool;
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, JobId, JobKind,
-    JobPollOrder, LeaseRenewal,
+    ClaimDecision, ClaimOutcome, ClaimRead, JobId, JobKind, JobPollOrder, LeaseRenewal,
+    PersistenceBackend,
 };
 
-use crate::{
-    MIGRATOR, NativeRepository, SqliteJobError, claim_job, enqueue_job, poll_due_jobs, renew_job,
-};
+use crate::{SqliteJobError, claim_job, enqueue_job, poll_due_jobs, renew_job};
 
 /// SQLite backend for atomic native commands and durable job operations.
 ///
@@ -21,18 +19,8 @@ pub struct SqliteBackend {
     pub pool: SqlitePool,
 }
 
-impl EventBackend for SqliteBackend {
-    type EventRepo = NativeRepository;
+impl PersistenceBackend for SqliteBackend {
     type Error = SqliteJobError;
-
-    fn event_repo(&self, compaction_policy: CompactionPolicy) -> NativeRepository {
-        NativeRepository::new(self.pool.clone(), compaction_policy)
-    }
-
-    async fn migrate(&self) -> Result<(), SqliteJobError> {
-        MIGRATOR.run(&self.pool).await.map_err(sqlx::Error::from)?;
-        Ok(())
-    }
 
     async fn poll_due_jobs(
         &self,

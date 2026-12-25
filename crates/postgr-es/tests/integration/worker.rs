@@ -18,9 +18,9 @@ use tokio::{
 };
 
 use event_sorcery::{
-    Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
-    JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, Never, PersistenceBackend,
-    WorkerConfig, WorkerName, worker,
+    Clock, DeadReason, EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind,
+    JobOutcome, JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, Never, WorkerConfig,
+    WorkerName, worker,
 };
 use postgr_es::PostgresBackend;
 

@@ -14,8 +14,8 @@ use tokio::{sync::Notify, time::timeout};
 
 use event_sorcery::{
     Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
-    DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome,
-    JobRuntime, JobStatus, Nil, PersistenceBackend, WorkerConfig, fx, jobs, worker,
+    DispatchedJob, Effect, EventBackend, EventSourced, Job, JobContext, JobFailure, JobId,
+    JobOutcome, JobRuntime, JobStatus, Nil, WorkerConfig, fx, jobs, worker,
 };
 use postgr_es::PostgresBackend;
 

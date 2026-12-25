@@ -8,7 +8,7 @@
 //!
 //! A job is its own event stream (`aggregate_type = "job"`): [`JobState`] is an
 //! [`EventSourced`] aggregate, so the claim/ack lifecycle rides cqrs-es. The
-//! claim itself is a backend transaction ([`crate::EventBackend::claim`]) so
+//! claim itself is a backend transaction ([`crate::PersistenceBackend::claim`]) so
 //! the queue decision and event append use the same locked checkpoint. The ack
 //! (succeed / retry / dead) is fenced on the [`ClaimId`] of the claim that ran it.
 //!
@@ -491,7 +491,7 @@ pub(crate) fn contains_nul(json: &serde_json::Value) -> bool {
 }
 
 /// The strongly-typed success payload of a claim, handed back to the worker (and
-/// carried opaquely through [`crate::EventBackend::claim`] as its `Won`).
+/// carried opaquely through [`crate::PersistenceBackend::claim`] as its `Won`).
 pub(crate) struct WonClaim {
     /// Sequence of the appended `Claimed` event; the renew/ack key.
     pub(crate) claim_seq: i64,

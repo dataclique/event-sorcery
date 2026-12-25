@@ -1,6 +1,6 @@
 //! Durable, retryable jobs for event-sourced command side effects.
 //!
-//! `event-sorcery-jobs` owns [`Job`], [`JobRuntime`], [`EventBackend`],
+//! `event-sorcery-job` owns [`Job`], [`JobRuntime`], [`PersistenceBackend`],
 //! [`DispatchedJob`], the Apalis worker builder, and durable settlement
 //! delivery back to originating entities.
 
@@ -14,10 +14,10 @@ mod runtime;
 mod testing;
 mod worker;
 
-use cqrs_es::persist::{PersistedEventRepository, SerializedEvent};
+use cqrs_es::persist::SerializedEvent;
 use std::future::Future;
 
-use event_sorcery_core::{CompactionPolicy, PreparedJob, StreamIdentity};
+use event_sorcery_core::{EventBackend, PreparedJob, StreamIdentity};
 
 pub use dispatch::{
     DeliveryPolicy, DispatchEvent, DispatchFailure, DispatchOutcome, DispatchRefused,
@@ -123,13 +123,9 @@ pub enum LeaseRenewal {
     Lost,
 }
 
-/// Storage contract for atomic commands and durable job operations.
-pub trait EventBackend: Clone + Send + Sync + 'static {
-    /// The cqrs-es event repository. Its `persist` flushes staged `Enqueued`
-    /// events AND seeds their `job_queue_projection` rows in the same
-    /// transaction that commits the triggering events.
-    type EventRepo: PersistedEventRepository + Send + Sync + 'static;
-
+/// Full persistence contract: event and view storage ([`EventBackend`]) plus
+/// durable job queue operations.
+pub trait PersistenceBackend: EventBackend {
     /// Backend-native error.
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -138,12 +134,6 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
     fn settlement_outcome_unknown(_source: &(dyn std::error::Error + 'static)) -> bool {
         false
     }
-
-    /// Builds the flush-aware event repository for `compaction_policy`.
-    fn event_repo(&self, compaction_policy: CompactionPolicy) -> Self::EventRepo;
-
-    /// Applies the canonical events + snapshots + `job_queue_projection` schema.
-    fn migrate(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Returns up to `limit` due job IDs for `kind` at `now_ms`.
     fn poll_due_jobs(

@@ -190,7 +190,7 @@ pub(crate) enum JobState {
 }
 
 /// A command against a claimed job: the ack of the claim `claim_id` ran. The
-/// claim itself is not a command -- it is [`crate::EventBackend::claim`].
+/// claim itself is not a command -- it is [`crate::PersistenceBackend::claim`].
 #[derive(Debug, Clone)]
 pub(crate) enum JobCommand {
     /// Persist the handler result before any delivery.

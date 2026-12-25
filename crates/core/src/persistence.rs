@@ -27,19 +27,19 @@ use crate::{
 /// ```
 /// use event_sorcery_core::*;
 ///
-/// fn persistence_only<Backend: PersistenceBackend>(backend: Backend) {
+/// fn persistence_only<Backend: EventBackend>(backend: Backend) {
 ///     let _builder = StoreBuilder::<SchemaRegistry, Backend>::with_backend(backend);
 ///
 ///     let _store: Option<Store<SchemaRegistry, Backend>> = None;
 /// }
 ///
-/// async fn bootstrap<Backend: PersistenceBackend>(
+/// async fn bootstrap<Backend: EventBackend>(
 ///     backend: &Backend,
 /// ) -> Result<(), Backend::BootstrapError> {
 ///     backend.bootstrap_persistence().await
 /// }
 /// ```
-pub trait PersistenceBackend: Clone + Send + Sync + 'static {
+pub trait EventBackend: Clone + Send + Sync + 'static {
     /// The repository used by the existing cqrs-es execution path.
     type PersistenceRepo: PersistedEventRepository + Send + Sync + 'static;
 
@@ -154,7 +154,7 @@ pub trait PersistenceBackend: Clone + Send + Sync + 'static {
 }
 
 /// Result type produced when reconciling an entity with materialization marker `Self`.
-pub trait ReconcileOutput<Entity: EventSourced, Backend: PersistenceBackend> {
+pub trait ReconcileOutput<Entity: EventSourced, Backend: EventBackend> {
     /// `()` for [`Nil`] entities, [`MaterializedView`] for [`Table`] entities.
     type Output;
 }
@@ -162,7 +162,7 @@ pub trait ReconcileOutput<Entity: EventSourced, Backend: PersistenceBackend> {
 impl<Entity, Backend> ReconcileOutput<Entity, Backend> for Nil
 where
     Entity: EventSourced<Materialized = Self>,
-    Backend: PersistenceBackend,
+    Backend: EventBackend,
 {
     type Output = ();
 }
@@ -170,13 +170,13 @@ where
 impl<Entity, Backend> ReconcileOutput<Entity, Backend> for Table
 where
     Entity: EventSourced<Materialized = Self>,
-    Backend: PersistenceBackend,
+    Backend: EventBackend,
 {
     type Output = MaterializedView<Entity, Backend>;
 }
 
 /// Startup schema reconciliation for entities with materialization `Marker`.
-pub trait Reconcile<Marker>: PersistenceBackend {
+pub trait Reconcile<Marker>: EventBackend {
     /// Reconciles schema state and recovers any materialized view for `Entity`.
     fn reconcile<Entity>(
         &self,

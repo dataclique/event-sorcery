@@ -46,9 +46,7 @@ use crate::lifecycle::{Lifecycle, ReactorBridge};
 use crate::reactor::Reactor;
 use crate::schema::ReconcileError;
 use crate::view::{MaterializedView, ProjectionQuery};
-use crate::{
-    CompactionPolicy, EventSourced, PersistenceBackend, Reconcile, SendError, Store, Table,
-};
+use crate::{CompactionPolicy, EventBackend, EventSourced, Reconcile, SendError, Store, Table};
 
 type BindJobs<Entity, Backend> = Box<
     dyn FnOnce(Arc<Store<Entity, Backend>>) -> futures_util::future::BoxFuture<'static, ()> + Send,
@@ -66,7 +64,7 @@ type BindJobs<Entity, Backend> = Box<
 /// [`.build()`](Self::build) to construct the framework.
 pub struct StoreBuilder<
     Entity: EventSourced,
-    Backend: PersistenceBackend,
+    Backend: EventBackend,
     Materialized = <Entity as EventSourced>::Materialized,
 > {
     backend: Backend,
@@ -75,8 +73,8 @@ pub struct StoreBuilder<
     _materialized: std::marker::PhantomData<Materialized>,
 }
 
-impl<Entity: EventSourced, Backend: PersistenceBackend> StoreBuilder<Entity, Backend> {
-    /// Creates a new builder over an arbitrary [`PersistenceBackend`].
+impl<Entity: EventSourced, Backend: EventBackend> StoreBuilder<Entity, Backend> {
+    /// Creates a new builder over an arbitrary [`EventBackend`].
     pub fn with_backend(backend: Backend) -> Self {
         Self {
             backend,
@@ -206,7 +204,7 @@ where
 /// Loads raw serialized events for one aggregate stream.
 #[doc(hidden)]
 pub async fn load_serialized_events<Entity: EventSourced>(
-    backend: &impl PersistenceBackend,
+    backend: &impl EventBackend,
     id: &Entity::Id,
 ) -> Result<Vec<SerializedEvent>, PersistenceError> {
     backend
@@ -222,7 +220,7 @@ pub async fn load_serialized_events<Entity: EventSourced>(
 ///
 /// Returns an error if reading storage or reconstructing the entity fails.
 pub async fn load_entity<Entity: EventSourced>(
-    backend: &impl PersistenceBackend,
+    backend: &impl EventBackend,
     id: &Entity::Id,
 ) -> Result<Option<Entity>, SendError<Entity>> {
     let repository = backend.persistence_repo(Entity::COMPACTION_POLICY);
@@ -247,7 +245,7 @@ pub async fn load_entity<Entity: EventSourced>(
 /// The caller must reconcile the entity's schema before sending commands.
 /// This helper loads state without running startup reconciliation.
 pub async fn send_command<Entity: EventSourced>(
-    backend: &impl PersistenceBackend,
+    backend: &impl EventBackend,
     id: &Entity::Id,
     command: Entity::Command,
 ) -> Result<(), SendError<Entity>> {
@@ -260,7 +258,7 @@ pub async fn send_command<Entity: EventSourced>(
 
 #[cfg(any(test, feature = "test-support"))]
 /// Opens a store without startup recovery or reactors for isolated behavior tests.
-pub fn test_store<Entity: EventSourced, Backend: PersistenceBackend>(
+pub fn test_store<Entity: EventSourced, Backend: EventBackend>(
     backend: &Backend,
 ) -> Store<Entity, Backend> {
     let event_store = PersistedEventStore::new_snapshot_store(

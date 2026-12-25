@@ -3,30 +3,27 @@ use cqrs_es::persist::{SerializedEvent, ViewContext};
 use cqrs_es::{Aggregate, AggregateError, View};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Sqlite, SqlitePool, migrate::MigrateError, sqlite::SqlitePoolOptions};
+use sqlx::{Sqlite, SqlitePool, sqlite::SqlitePoolOptions};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, Column, CommitRequest, CompactionPolicy, DomainEvent,
-    Effect, EventBackend, EventPosition, EventSourced, JobId, JobKind, JobPollOrder, LeaseRenewal,
-    MaterializedView, MaterializedViewError, MaterializedViewRecoveryMode, Never, Nil,
-    PersistenceBackend, Reconcile, ReconcileError, ReconcileOutput, SchemaRegistry, Store,
-    StoreBuilder, StreamIdentity, Table, ViewUpdateError, buffer_pending_job, register_schema,
-    with_pending_jobs,
+    Column, CommitRequest, CompactionPolicy, DomainEvent, Effect, EventBackend, EventPosition,
+    EventSourced, JobId, MaterializedView, MaterializedViewError, MaterializedViewRecoveryMode,
+    Never, Nil, Reconcile, ReconcileError, ReconcileOutput, SchemaRegistry, Store, StoreBuilder,
+    StreamIdentity, Table, ViewUpdateError, buffer_pending_job, register_schema, with_pending_jobs,
 };
 use sqlite_es::{Engine, SqliteBackend, SqliteJobError, SqliteViewRepository};
 
 #[tokio::test]
-async fn event_backend_migrate_initializes_the_existing_sqlite_schema() {
+async fn event_backend_bootstrap_initializes_the_existing_sqlite_schema() {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect(":memory:")
         .await
         .unwrap();
     let backend = SqliteBackend { pool };
-    EventBackend::migrate(&backend).await.unwrap();
+    backend.bootstrap_persistence().await.unwrap();
 
     let stream = StreamIdentity::new("backend-migration-test", "one");
     let event = SerializedEvent {
@@ -107,65 +104,10 @@ impl<const VERSION: u64, const COMPACT: bool> EventSourced for SchemaProbe<VERSI
 }
 
 #[derive(Clone)]
-struct LegacyBackend {
-    backend: SqliteBackend,
-    policies: Arc<Mutex<Vec<CompactionPolicy>>>,
-}
-
-impl EventBackend for LegacyBackend {
-    type EventRepo = <SqliteBackend as EventBackend>::EventRepo;
-    type Error = SqliteJobError;
-
-    fn event_repo(&self, policy: CompactionPolicy) -> Self::EventRepo {
-        self.policies.lock().unwrap().push(policy);
-        self.backend.event_repo(policy)
-    }
-
-    async fn migrate(&self) -> Result<(), Self::Error> {
-        self.backend.migrate().await
-    }
-
-    async fn poll_due_jobs(
-        &self,
-        kind: &JobKind,
-        now_ms: i64,
-        order: JobPollOrder<'_>,
-        limit: i64,
-    ) -> Result<Vec<JobId>, Self::Error> {
-        self.backend.poll_due_jobs(kind, now_ms, order, limit).await
-    }
-
-    async fn claim<Decide, Won>(
-        &self,
-        job_id: &str,
-        decide: Decide,
-    ) -> Result<ClaimOutcome<Won>, Self::Error>
-    where
-        Decide: FnOnce(Option<ClaimRead>) -> ClaimDecision<Won> + Send,
-        Won: Send,
-    {
-        self.backend.claim(job_id, decide).await
-    }
-
-    async fn renew(
-        &self,
-        job_id: &str,
-        claim_seq: i64,
-        lease_until: i64,
-    ) -> Result<LeaseRenewal, Self::Error> {
-        self.backend.renew(job_id, claim_seq, lease_until).await
-    }
-
-    async fn enqueue(&self, event: SerializedEvent, payload: String) -> Result<(), Self::Error> {
-        self.backend.enqueue(event, payload).await
-    }
-}
-
-#[derive(Clone)]
 struct NarrowBackend(SqliteBackend);
 
-impl PersistenceBackend for NarrowBackend {
-    type PersistenceRepo = <SqliteBackend as EventBackend>::EventRepo;
+impl EventBackend for NarrowBackend {
+    type PersistenceRepo = <SqliteBackend as EventBackend>::PersistenceRepo;
 
     type ViewRepo<ViewState, AggregateType>
         = SqliteViewRepository<ViewState, AggregateType>
@@ -179,7 +121,7 @@ impl PersistenceBackend for NarrowBackend {
 
     fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
         let Self(backend) = self;
-        backend.event_repo(policy)
+        backend.persistence_repo(policy)
     }
 
     fn view_repo<ViewState, AggregateType>(
@@ -244,7 +186,7 @@ impl PersistenceBackend for NarrowBackend {
 
     async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
         let Self(backend) = self;
-        backend.migrate().await
+        backend.bootstrap_persistence().await
     }
 
     async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
@@ -288,59 +230,13 @@ impl Reconcile<Table> for NarrowBackend {
     }
 }
 
-async fn legacy_contract<Backend: EventBackend>(
-    backend: &Backend,
-) -> Result<Backend::EventRepo, Backend::Error> {
-    backend.migrate().await?;
-    Ok(backend.event_repo(CompactionPolicy::Retain))
-}
-
-#[tokio::test]
-async fn legacy_backends_retain_event_backend_contract() {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(":memory:")
-        .await
-        .unwrap();
-    let backend = LegacyBackend {
-        backend: SqliteBackend { pool: pool.clone() },
-        policies: Arc::new(Mutex::new(vec![])),
-    };
-
-    backend.migrate().await.unwrap();
-    let _: <SqliteBackend as EventBackend>::EventRepo = legacy_contract(&backend).await.unwrap();
-    let _: <SqliteBackend as EventBackend>::EventRepo =
-        backend.event_repo(CompactionPolicy::Retain);
-
-    let _store =
-        StoreBuilder::<SchemaRegistry, _>::with_backend(SqliteBackend { pool: pool.clone() })
-            .build()
-            .await
-            .unwrap();
-    let before: Vec<(String, i64, String)> =
-        sqlx::query_as("SELECT aggregate_id, sequence, payload FROM events ORDER BY sequence")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(before.len(), 1);
-
-    backend.migrate().await.unwrap();
-
-    let after: Vec<(String, i64, String)> =
-        sqlx::query_as("SELECT aggregate_id, sequence, payload FROM events ORDER BY sequence")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(after, before);
-}
-
 #[tokio::test]
 async fn narrow_backend_types_do_not_require_worker_capabilities() {
     let pool = SqlitePool::connect(":memory:").await.unwrap();
     let backend = NarrowBackend(SqliteBackend { pool: pool.clone() });
 
     backend.bootstrap_persistence().await.unwrap();
-    let _: <SqliteBackend as EventBackend>::EventRepo =
+    let _: <SqliteBackend as EventBackend>::PersistenceRepo =
         backend.persistence_repo(CompactionPolicy::Retain);
     let _: Option<Store<SchemaRegistry, NarrowBackend>> = None;
     let _builder = StoreBuilder::<SchemaRegistry, NarrowBackend>::with_backend(backend);
@@ -350,44 +246,6 @@ async fn narrow_backend_types_do_not_require_worker_capabilities() {
         .await
         .unwrap();
     assert_eq!(count, 0);
-}
-
-#[tokio::test]
-async fn bootstrap_preserves_the_legacy_backend_error() {
-    let pool = SqlitePool::connect(":memory:").await.unwrap();
-    let backend = LegacyBackend {
-        backend: SqliteBackend { pool: pool.clone() },
-        policies: Arc::new(Mutex::new(vec![])),
-    };
-    pool.close().await;
-
-    let error = backend.migrate().await.unwrap_err();
-
-    let SqliteJobError::Sql(sqlx::Error::Migrate(source)) = error else {
-        panic!("expected the migration error from the legacy backend");
-    };
-    assert!(matches!(
-        *source,
-        MigrateError::Execute(sqlx::Error::PoolClosed)
-    ));
-}
-
-#[tokio::test]
-async fn legacy_repository_factory_receives_each_policy_unchanged() {
-    let pool = SqlitePool::connect(":memory:").await.unwrap();
-    let backend = LegacyBackend {
-        backend: SqliteBackend { pool },
-        policies: Arc::new(Mutex::new(vec![])),
-    };
-    let policies = [
-        CompactionPolicy::Retain,
-        CompactionPolicy::CompactAfterSnapshot,
-        CompactionPolicy::RetainLast { events: 17 },
-    ];
-    for policy in policies {
-        let _repository = backend.event_repo(policy);
-    }
-    assert_eq!(*backend.policies.lock().unwrap(), policies);
 }
 
 #[tokio::test]

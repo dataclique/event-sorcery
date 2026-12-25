@@ -26,12 +26,14 @@ use tower::limit::ConcurrencyLimitLayer;
 use tower::{Layer, Service, ServiceExt};
 use tower_layer::Stack;
 
-use event_sorcery_core::{Never, PersistenceBackend};
+use event_sorcery_core::Never;
 
 use crate::delivery::Recipients;
 use crate::dispatch::deliver_recorded;
 use crate::job::{JobFailure, Route, WorkerId, WorkerName};
-use crate::{DeliveryPolicy, EventBackend, Job, JobContext, JobOutcome, JobRuntime, JobStatus};
+use crate::{
+    DeliveryPolicy, Job, JobContext, JobOutcome, JobRuntime, JobStatus, PersistenceBackend,
+};
 use acknowledgement::{AckService, SETTLEMENT_TIMEOUT};
 use polling::{JobPoller, poll_jobs};
 
@@ -101,7 +103,7 @@ async fn run_job<J: Job>(
 
 /// Register a job using the execution path inferred from its implementation.
 #[doc(hidden)]
-pub fn register<J: Job, StoreBackend: EventBackend + PersistenceBackend + Unpin>(
+pub fn register<J: Job, StoreBackend: PersistenceBackend + Unpin>(
     monitor: Monitor,
     runtime: JobRuntime<StoreBackend>,
     config: WorkerConfig,
@@ -167,15 +169,15 @@ macro_rules! worker {
     };
 }
 
-/// Event-sourced queue stream for a single job type `J` over an [`EventBackend`].
-struct Queue<J: Job, StoreBackend: EventBackend + PersistenceBackend> {
+/// Event-sourced queue stream for a single job type `J` over a [`PersistenceBackend`].
+struct Queue<J: Job, StoreBackend: PersistenceBackend> {
     runtime: JobRuntime<StoreBackend>,
     config: WorkerConfig,
     clock: Clock,
     tasks: BoxStream<'static, Task<J>>,
 }
 
-impl<J: Job, StoreBackend: EventBackend + PersistenceBackend> Queue<J, StoreBackend> {
+impl<J: Job, StoreBackend: PersistenceBackend> Queue<J, StoreBackend> {
     fn configured(
         runtime: JobRuntime<StoreBackend>,
         name: WorkerName,
@@ -200,7 +202,7 @@ impl<J: Job, StoreBackend: EventBackend + PersistenceBackend> Queue<J, StoreBack
     }
 }
 
-impl<J: Job, StoreBackend: EventBackend + PersistenceBackend> Backend for Queue<J, StoreBackend> {
+impl<J: Job, StoreBackend: PersistenceBackend> Backend for Queue<J, StoreBackend> {
     type Task = Task<J>;
     type Error = JobScheduleError;
 
@@ -233,9 +235,7 @@ impl<J: Job, StoreBackend: EventBackend + PersistenceBackend> Backend for Queue<
     }
 }
 
-impl<J: Job, StoreBackend: EventBackend + PersistenceBackend> BackendConfig
-    for Queue<J, StoreBackend>
-{
+impl<J: Job, StoreBackend: PersistenceBackend> BackendConfig for Queue<J, StoreBackend> {
     type Args = J;
     type Id = String;
     // Tasks are already decoded; the event store and AckService own durability.
@@ -256,7 +256,7 @@ impl<J: Job, StoreBackend: EventBackend + PersistenceBackend> BackendConfig
 }
 
 #[cfg(feature = "test-support")]
-pub fn test_job_poller<J: Job<Id = Never>, StoreBackend: EventBackend + PersistenceBackend>(
+pub fn test_job_poller<J: Job<Id = Never>, StoreBackend: PersistenceBackend>(
     runtime: JobRuntime<StoreBackend>,
     config: WorkerConfig,
     clock: Clock,
@@ -271,10 +271,7 @@ pub fn test_job_poller<J: Job<Id = Never>, StoreBackend: EventBackend + Persiste
 }
 
 #[cfg(feature = "test-support")]
-pub async fn process_test_task<
-    J: Job<Id = Never>,
-    StoreBackend: EventBackend + PersistenceBackend,
->(
+pub async fn process_test_task<J: Job<Id = Never>, StoreBackend: PersistenceBackend>(
     runtime: &JobRuntime<StoreBackend>,
     task: Task<J>,
     config: WorkerConfig,

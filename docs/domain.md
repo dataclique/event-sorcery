@@ -55,7 +55,7 @@ storage and execution guarantees.
   the separate multi-aggregate design.
 - **Materialized view**: `MaterializedView<Entity, Backend>` stores one entity's
   state per ID. Native Rust stores support this on SQLite and PostgreSQL. The C
-  ABI uses SQLite. `PersistenceBackend` supplies the underlying view repository.
+  ABI uses SQLite. `EventBackend` supplies the underlying view repository.
 - **View table**: an application-owned table for derived state. Use snake case
   and the `_projection` suffix, or `_view` for a simple materialized view.
   Declare it with `type Materialized = Table` and, for example,

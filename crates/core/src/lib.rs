@@ -2,7 +2,7 @@
 //!
 //! This crate owns the driver-free, worker-free event-sourcing engine:
 //! [`EventSourced`], [`Store`], [`StoreBuilder`], [`MaterializedView`],
-//! [`Projection`], [`Reactor`], [`SchemaRegistry`], and [`PersistenceBackend`].
+//! [`Projection`], [`Reactor`], [`SchemaRegistry`], and [`EventBackend`].
 
 pub(crate) mod dependency;
 mod effect;
@@ -51,8 +51,8 @@ pub use lifecycle::{LifecycleError, Never};
 #[doc(hidden)]
 pub use lifecycle::{decode_live_lifecycle, encode_live_lifecycle};
 pub use persistence::{
-    PersistenceBackend, Reconcile, ReconcileOutput, SCHEMA_REGISTRY_ID, ViewUpdateError,
-    guard_snapshot, reconcile_schema, register_schema,
+    EventBackend, Reconcile, ReconcileOutput, SCHEMA_REGISTRY_ID, ViewUpdateError, guard_snapshot,
+    reconcile_schema, register_schema,
 };
 pub use projection::{EventPosition, Projection, ProjectionId};
 pub use reactor::{
@@ -111,7 +111,7 @@ pub enum CompactionPolicy {
 
 pub(crate) type EsCqrs<Entity, Backend> = CqrsFramework<
     Lifecycle<Entity>,
-    PersistedEventStore<<Backend as PersistenceBackend>::PersistenceRepo, Lifecycle<Entity>>,
+    PersistedEventStore<<Backend as EventBackend>::PersistenceRepo, Lifecycle<Entity>>,
 >;
 
 /// The core abstraction for event-sourced domain entities.
@@ -162,12 +162,12 @@ pub trait EventSourced:
 }
 
 /// Type-safe command dispatch for an event-sourced entity.
-pub struct Store<Entity: EventSourced, Backend: PersistenceBackend> {
+pub struct Store<Entity: EventSourced, Backend: EventBackend> {
     cqrs: EsCqrs<Entity, Backend>,
     event_store: PersistedEventStore<Backend::PersistenceRepo, Lifecycle<Entity>>,
 }
 
-impl<Entity: EventSourced, Backend: PersistenceBackend> Store<Entity, Backend> {
+impl<Entity: EventSourced, Backend: EventBackend> Store<Entity, Backend> {
     pub(crate) fn new(cqrs: EsCqrs<Entity, Backend>, backend: &Backend) -> Self {
         let event_store = PersistedEventStore::new_snapshot_store(
             backend.persistence_repo(Entity::COMPACTION_POLICY),

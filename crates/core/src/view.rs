@@ -1,7 +1,7 @@
 //! Backend-agnostic projection for loading entity state from
 //! materialized views.
 //!
-//! Generic over an explicitly selected [`PersistenceBackend`](crate::PersistenceBackend).
+//! Generic over an explicitly selected [`EventBackend`](crate::EventBackend).
 //! Database-specific construction and recovery live in the backend integrations.
 
 use async_trait::async_trait;
@@ -18,7 +18,7 @@ use tracing::{error, trace, warn};
 
 use crate::dependency::{Cons, Dependent, EntityList, Nil};
 use crate::lifecycle::{Lifecycle, LifecycleError, Never};
-use crate::persistence::{PersistenceBackend, ViewUpdateError};
+use crate::persistence::{EventBackend, ViewUpdateError};
 use crate::reactor::{
     RETRY_BASE_DELAY_MS, RETRY_MAX_ATTEMPTS, RETRY_MAX_DELAY_MS, Reactor, ReactorContext,
     retry_delays,
@@ -109,7 +109,7 @@ impl<Entity: EventSourced> From<LifecycleError<Entity>> for MaterializedViewErro
 /// The backend is explicit in named types: `MaterializedView<Position, Backend>`.
 /// Constructed through the selected native backend during wiring or directly
 /// in CLI/test code.
-pub struct MaterializedView<Entity: EventSourced, Backend: PersistenceBackend> {
+pub struct MaterializedView<Entity: EventSourced, Backend: EventBackend> {
     repo: Arc<Backend::ViewRepo<Lifecycle<Entity>, Lifecycle<Entity>>>,
     backend: Option<Backend>,
     table: Option<Table>,
@@ -119,7 +119,7 @@ pub struct MaterializedView<Entity: EventSourced, Backend: PersistenceBackend> {
 impl<Entity, Backend> MaterializedView<Entity, Backend>
 where
     Entity: EventSourced<Materialized = Table>,
-    Backend: PersistenceBackend,
+    Backend: EventBackend,
 {
     /// Constructs a native projection without applying migrations or recording schema.
     pub fn with_backend(backend: Backend) -> Self {
@@ -230,7 +230,7 @@ where
     }
 }
 
-impl<Entity: EventSourced, Backend: PersistenceBackend> MaterializedView<Entity, Backend> {
+impl<Entity: EventSourced, Backend: EventBackend> MaterializedView<Entity, Backend> {
     #[cfg(test)]
     pub(crate) fn new(repo: Arc<Backend::ViewRepo<Lifecycle<Entity>, Lifecycle<Entity>>>) -> Self {
         Self {
@@ -515,9 +515,7 @@ impl<Entity: EventSourced<Materialized = Table>> MaterializedViewReplay<Entity> 
     }
 }
 
-impl<Entity: EventSourced, Backend: PersistenceBackend> Clone
-    for MaterializedView<Entity, Backend>
-{
+impl<Entity: EventSourced, Backend: EventBackend> Clone for MaterializedView<Entity, Backend> {
     fn clone(&self) -> Self {
         Self {
             repo: Arc::clone(&self.repo),
@@ -531,7 +529,7 @@ impl<Entity: EventSourced, Backend: PersistenceBackend> Clone
 impl<Entity, Backend> Dependent for MaterializedView<Entity, Backend>
 where
     Entity: EventSourced + 'static,
-    Backend: PersistenceBackend,
+    Backend: EventBackend,
 {
     type Dependencies = Cons<Entity, Nil>;
 }
@@ -570,7 +568,7 @@ impl GapWait {
     }
 }
 
-pub(crate) struct ProjectionQuery<Entity: EventSourced, Backend: PersistenceBackend> {
+pub(crate) struct ProjectionQuery<Entity: EventSourced, Backend: EventBackend> {
     /// The builder's recovered native projection, shared with the caller.
     pub(crate) projection: Arc<MaterializedView<Entity, Backend>>,
 }
@@ -579,7 +577,7 @@ pub(crate) struct ProjectionQuery<Entity: EventSourced, Backend: PersistenceBack
 impl<Entity, Backend> Query<Lifecycle<Entity>> for ProjectionQuery<Entity, Backend>
 where
     Entity: EventSourced<Materialized = Table> + 'static,
-    Backend: PersistenceBackend,
+    Backend: EventBackend,
     <Entity::Id as FromStr>::Err: Debug,
 {
     async fn dispatch(&self, aggregate_id: &str, events: &[EventEnvelope<Lifecycle<Entity>>]) {
@@ -629,7 +627,7 @@ where
 impl<Entity, Backend> Reactor for MaterializedView<Entity, Backend>
 where
     Entity: EventSourced + 'static,
-    Backend: PersistenceBackend,
+    Backend: EventBackend,
 {
     type Error = Never;
 
@@ -662,7 +660,7 @@ where
     }
 }
 
-impl<Entity: EventSourced, Backend: PersistenceBackend> MaterializedView<Entity, Backend> {
+impl<Entity: EventSourced, Backend: EventBackend> MaterializedView<Entity, Backend> {
     async fn deliver(
         &self,
         view_id: &str,
@@ -959,7 +957,7 @@ mod tests {
     #[derive(Clone)]
     struct InMemoryViewBackend;
 
-    impl PersistenceBackend for InMemoryViewBackend {
+    impl EventBackend for InMemoryViewBackend {
         type PersistenceRepo = StubEventRepo;
 
         type ViewRepo<ViewState, AggregateType>
@@ -1135,7 +1133,7 @@ mod tests {
     #[derive(Clone)]
     struct ConflictingViewBackend;
 
-    impl PersistenceBackend for ConflictingViewBackend {
+    impl EventBackend for ConflictingViewBackend {
         type PersistenceRepo = StubEventRepo;
 
         type ViewRepo<ViewState, AggregateType>
@@ -1386,7 +1384,7 @@ mod tests {
         recoveries: Arc<AtomicU32>,
     }
 
-    impl PersistenceBackend for BusyViewBackend {
+    impl EventBackend for BusyViewBackend {
         type PersistenceRepo = StubEventRepo;
 
         type ViewRepo<ViewState, AggregateType>

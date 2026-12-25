@@ -7,11 +7,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use event_sorcery_core::{
-    AggregateError, Cons, EventSourced, Nil, PersistenceBackend, SendError, Store, StoreBuilder,
-    StreamIdentity,
+    AggregateError, Cons, EventSourced, Nil, SendError, Store, StoreBuilder, StreamIdentity,
 };
 
-use crate::{DispatchOutcome, EventBackend, Job, JobRuntime, OriginDeliveryError};
+use crate::{DispatchOutcome, Job, JobRuntime, OriginDeliveryError, PersistenceBackend};
 
 type DestinationMap = HashMap<(&'static str, TypeId), Arc<dyn Any + Send + Sync>>;
 
@@ -138,16 +137,14 @@ impl<Entity: EventSourced> From<SendError<Entity>> for OriginDeliveryError {
     }
 }
 
-pub trait Bind<Entity: EventSourced, Backend: EventBackend + PersistenceBackend> {
+pub trait Bind<Entity: EventSourced, Backend: PersistenceBackend> {
     fn bind(
         store: Arc<Store<Entity, Backend>>,
         recipients: &Recipients,
     ) -> impl Future<Output = ()> + Send;
 }
 
-impl<Entity: EventSourced, Backend: EventBackend + PersistenceBackend> Bind<Entity, Backend>
-    for Nil
-{
+impl<Entity: EventSourced, Backend: PersistenceBackend> Bind<Entity, Backend> for Nil {
     async fn bind(_: Arc<Store<Entity, Backend>>, _: &Recipients) {}
 }
 
@@ -155,7 +152,7 @@ impl<Entity, Backend, Head, Tail> Bind<Entity, Backend> for Cons<Head, Tail>
 where
     Entity: EventSourced,
     Entity::Command: From<DispatchOutcome<Head>>,
-    Backend: EventBackend + PersistenceBackend,
+    Backend: PersistenceBackend,
     Head: Job,
     Tail: Bind<Entity, Backend>,
 {
@@ -172,7 +169,7 @@ where
     }
 }
 
-impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
+impl<Backend: PersistenceBackend> JobRuntime<Backend> {
     /// Build an entity store whose declared jobs can deliver results through this runtime.
     pub fn store<Entity: EventSourced>(&self) -> StoreBuilder<Entity, Backend>
     where

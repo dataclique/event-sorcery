@@ -8,10 +8,10 @@ use std::time::{Duration, SystemTime};
 use tokio::{sync::Notify, time::timeout};
 
 use event_sorcery::{
-    Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus,
-    EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
-    JobRuntime, JobStatus, LoadError, SchemaTarget, WorkerConfig, WorkerName,
-    WorkerSettlementError, plan_test_claim, worker,
+    Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus, Job,
+    JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime, JobStatus,
+    LoadError, PersistenceBackend, SchemaTarget, WorkerConfig, WorkerName, WorkerSettlementError,
+    plan_test_claim, worker,
 };
 use sqlite_es::{SqliteBackend, testing::create_test_pool};
 

@@ -3,13 +3,13 @@
 use cqrs_es::DomainEvent;
 use cqrs_es::persist::{PersistenceError, SerializedEvent};
 
-use event_sorcery_core::{EventSourced, PersistenceBackend, load_serialized_events};
+use event_sorcery_core::{EventSourced, load_serialized_events};
 
 use crate::job::{
     EnqueueRequest, Job, JobEvent, JobKind, JobState, Route, Verdict, enqueued_event,
     pending_seed_payload, resolve_run_at_ms, survives_storage,
 };
-use crate::{DeadReason, EventBackend, JobId, JobRuntime, JobStoreError};
+use crate::{DeadReason, JobId, JobRuntime, JobStoreError, PersistenceBackend};
 
 /// The committed job, regardless of which caller won the dispatch.
 pub enum DispatchResult<J: Job> {
@@ -130,7 +130,7 @@ pub enum DispatchError {
     Load(#[from] LoadError),
 }
 
-impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
+impl<Backend: PersistenceBackend> JobRuntime<Backend> {
     /// Commit one job per kind and caller ID. Equal retries recover the original job.
     pub async fn dispatch<J: Job>(
         &self,

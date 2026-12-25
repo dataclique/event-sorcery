@@ -8,16 +8,16 @@ use std::ops::ControlFlow;
 
 use event_sorcery::{
     Column, CompactionPolicy, EventBackend, EventPosition, EventSourced, MaterializedView,
-    MaterializedViewError, MaterializedViewRecoveryMode, Nil, PersistenceBackend, Reconcile,
-    ReconcileError, ReconcileOutput, SchemaReconciliation, Table, ViewUpdateError,
+    MaterializedViewError, MaterializedViewRecoveryMode, Nil, Reconcile, ReconcileError,
+    ReconcileOutput, SchemaReconciliation, Table, ViewUpdateError,
 };
 
 use crate::{
-    NativeRepository, Reconciler, SqliteBackend, SqliteJobError, SqliteProjectionFilterError,
-    SqliteViewError, SqliteViewRepository,
+    MIGRATOR, NativeRepository, Reconciler, SqliteBackend, SqliteJobError,
+    SqliteProjectionFilterError, SqliteViewError, SqliteViewRepository,
 };
 
-impl PersistenceBackend for SqliteBackend {
+impl EventBackend for SqliteBackend {
     type PersistenceRepo = NativeRepository;
 
     type ViewRepo<ViewState, AggregateType>
@@ -31,7 +31,7 @@ impl PersistenceBackend for SqliteBackend {
     type BootstrapError = SqliteJobError;
 
     fn persistence_repo(&self, policy: CompactionPolicy) -> NativeRepository {
-        self.event_repo(policy)
+        NativeRepository::new(self.pool.clone(), policy)
     }
 
     fn view_repo<ViewState, AggregateType>(
@@ -139,7 +139,8 @@ impl PersistenceBackend for SqliteBackend {
     }
 
     async fn bootstrap_persistence(&self) -> Result<(), SqliteJobError> {
-        self.migrate().await
+        MIGRATOR.run(&self.pool).await.map_err(sqlx::Error::from)?;
+        Ok(())
     }
 
     async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {

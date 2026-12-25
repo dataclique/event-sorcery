@@ -33,7 +33,7 @@ framework and its tests depend on neither adapter.
 
 The serialized `Engine` and SQLite maintenance operations live in `sqlite-es`.
 The FFI crate uses that adapter directly. Custom backends can classify retryable
-view storage errors through `PersistenceBackend::is_retryable_view_error`.
+view storage errors through `EventBackend::is_retryable_view_error`.
 
 `EventSourced` implementations must declare `SNAPSHOT_SIZE` and
 `COMPACTION_POLICY`. Jobs implement `Job::perform` and `Job::check` whether

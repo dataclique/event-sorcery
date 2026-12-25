@@ -3414,7 +3414,7 @@ mod tests {
             JobLeaseResult::Held
         );
 
-        SchemaRegistryWriter::new(backend.event_repo(CompactionPolicy::Retain))
+        SchemaRegistryWriter::new(backend.persistence_repo(CompactionPolicy::Retain))
             .record(&SchemaTarget::new("job", 2, CompactionPolicy::Retain))
             .await
             .unwrap();
@@ -3452,7 +3452,7 @@ mod tests {
 
         drop(runtime);
 
-        SchemaRegistryWriter::new(backend.event_repo(CompactionPolicy::Retain))
+        SchemaRegistryWriter::new(backend.persistence_repo(CompactionPolicy::Retain))
             .record(&SchemaTarget::new("job", 2, CompactionPolicy::Retain))
             .await
             .unwrap();

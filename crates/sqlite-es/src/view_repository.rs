@@ -263,7 +263,7 @@ mod tests {
     use std::ops::ControlFlow;
     use std::time::Duration;
 
-    use event_sorcery::PersistenceBackend;
+    use event_sorcery::EventBackend;
 
     use super::*;
     use crate::SqliteBackend;

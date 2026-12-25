@@ -6,8 +6,7 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use event_sorcery_core::{
-    MaterializedViewError, Never, PersistenceBackend, Reconcile, ReconcileError, SendError, Store,
-    StoreBuilder, Table,
+    MaterializedViewError, Never, Reconcile, ReconcileError, SendError, Store, StoreBuilder, Table,
 };
 
 use crate::delivery::Recipients;
@@ -20,18 +19,18 @@ use crate::worker::acknowledgement::{
     SETTLEMENT_TIMEOUT, SettlementDeadlineElapsed, SettlementTimeoutOutOfRange, SettlementVerdict,
     report_fenced_settlement, settled_outcome, settlement_attempt,
 };
-use crate::{ClaimOutcome, EventBackend, JobPollOrder, LeaseRenewal};
+use crate::{ClaimOutcome, JobPollOrder, LeaseRenewal, PersistenceBackend};
 
-/// The durable-jobs runtime over one [`EventBackend`].
+/// The durable-jobs runtime over one [`PersistenceBackend`].
 ///
 /// Workers share the job store and the recovered queue projection across job types.
-pub struct JobRuntime<Backend: EventBackend + PersistenceBackend> {
+pub struct JobRuntime<Backend: PersistenceBackend> {
     pub(crate) backend: Backend,
     pub(crate) jobs: Arc<Store<JobState, Backend>>,
     pub(crate) recipients: Arc<Recipients>,
 }
 
-impl<Backend: EventBackend + PersistenceBackend + Reconcile<Table>> JobRuntime<Backend> {
+impl<Backend: PersistenceBackend + Reconcile<Table>> JobRuntime<Backend> {
     /// Opens the job store and recovers its queue projection on an already-migrated backend.
     /// The caller owns migrations.
     pub async fn build(backend: Backend) -> Result<Self, ReconcileError> {
@@ -214,7 +213,7 @@ impl<BackendError> From<MaterializedViewError<JobState>> for JobRuntimeError<Bac
     }
 }
 
-impl<Backend: EventBackend + PersistenceBackend> Clone for JobRuntime<Backend> {
+impl<Backend: PersistenceBackend> Clone for JobRuntime<Backend> {
     fn clone(&self) -> Self {
         Self {
             backend: self.backend.clone(),
@@ -224,14 +223,13 @@ impl<Backend: EventBackend + PersistenceBackend> Clone for JobRuntime<Backend> {
     }
 }
 
-impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
+impl<Backend: PersistenceBackend> JobRuntime<Backend> {
     /// Enqueues an ordinary job from an already encoded payload.
     ///
     /// ```
-    /// use event_sorcery_core::PersistenceBackend;
-    /// use event_sorcery_job::{EventBackend, JobId, JobKind, JobRuntime, JobRuntimeError};
+    /// use event_sorcery_job::{JobId, JobKind, JobRuntime, JobRuntimeError, PersistenceBackend};
     ///
-    /// async fn submit<B: EventBackend + PersistenceBackend>(
+    /// async fn submit<B: PersistenceBackend>(
     ///     runtime: &JobRuntime<B>,
     /// ) -> Result<Vec<String>, JobRuntimeError<B::Error>> {
     ///     let kind = JobKind::new("cleanup");
@@ -506,9 +504,8 @@ impl<Backend: EventBackend + PersistenceBackend> JobRuntime<Backend> {
     /// Only jobs without a caller ID can be enqueued directly.
     ///
     /// ```compile_fail,E0271
-    /// use event_sorcery_core::PersistenceBackend;
-    /// use event_sorcery_job::{EventBackend, Job, JobRuntime};
-    /// async fn bypass<B: EventBackend + PersistenceBackend, J: Job<Id = u64>>(
+    /// use event_sorcery_job::{Job, JobRuntime, PersistenceBackend};
+    /// async fn bypass<B: PersistenceBackend, J: Job<Id = u64>>(
     ///     runtime: &JobRuntime<B>,
     ///     job: J,
     /// ) {

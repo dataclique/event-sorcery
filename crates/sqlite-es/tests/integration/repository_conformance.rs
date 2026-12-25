@@ -20,7 +20,7 @@ use tokio::time::timeout;
 
 use event_sorcery::{
     CompactionPolicy, Effect, EngineError, EventBackend, EventSourced, JobId, Never, Nil,
-    StreamIdentity, buffer_pending_job, job_seed, with_pending_jobs,
+    PersistenceBackend, StreamIdentity, buffer_pending_job, job_seed, with_pending_jobs,
 };
 use sqlite_es::testing::create_test_pool;
 use sqlite_es::{Engine, NativeRepository, SqliteBackend, StoredEventRow, compact_events};
@@ -31,7 +31,7 @@ fn creating_native_replay_futures_does_not_start_background_io() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let pool = runtime.block_on(create_test_pool()).unwrap();
     let backend = SqliteBackend { pool: pool.clone() };
-    let repository = backend.event_repo(CompactionPolicy::Retain);
+    let repository = backend.persistence_repo(CompactionPolicy::Retain);
 
     drop(repository.stream_events::<TestAggregate>("unpolled"));
     drop(repository.stream_all_events::<TestAggregate>());

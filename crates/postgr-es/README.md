@@ -36,7 +36,7 @@ connection pool and shares it with the backend:
 ```rust
 use sqlx::PgPool;
 
-use event_sorcery::PersistenceBackend;
+use event_sorcery::EventBackend;
 use postgr_es::{PostgresBackend, PostgresBackendError};
 
 async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, PostgresBackendError> {
@@ -191,7 +191,7 @@ a partial queue or advance the schema registry.
 
 ### Job ownership
 
-`PostgresBackend` implements `EventBackend`. A claim locks the job's queue row,
+`PostgresBackend` implements `PersistenceBackend` (which extends `EventBackend`). A claim locks the job's queue row,
 reads its current lease, and lets the library decide whether to claim, skip, or
 abandon the job. The claim event, queue version, and lease commit in one
 transaction. An abandoned job records a terminal event and clears the lease. The
@@ -248,7 +248,7 @@ instead of `sqlx::Error::Migrate`. The inner `sqlx::migrate::MigrateError` is
 unchanged. Import `PersistenceBackend` to call the method:
 
 ```rust,ignore
-use event_sorcery::PersistenceBackend;
+use event_sorcery::EventBackend;
 use postgr_es::PostgresBackendError;
 
 match backend.bootstrap_persistence().await {

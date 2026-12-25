@@ -9,17 +9,15 @@ use std::sync::Arc;
 use tokio::time::sleep;
 use tracing::{error, warn};
 
-use event_sorcery_core::PersistenceBackend;
-
 use super::acknowledgement::InitialLeaseDeadline;
 use super::{Clock, Job, WorkerConfig};
 use crate::job::{EntityEnvelope, Route, WorkerId};
 use crate::{
-    ClaimedJob, EventBackend, JobClaimResult, JobContext, JobId, JobKind, JobPollOrder, JobRuntime,
-    JobRuntimeError,
+    ClaimedJob, JobClaimResult, JobContext, JobId, JobKind, JobPollOrder, JobRuntime,
+    JobRuntimeError, PersistenceBackend,
 };
 
-pub(super) struct JobPoller<Backend: EventBackend + PersistenceBackend> {
+pub(super) struct JobPoller<Backend: PersistenceBackend> {
     pub(super) runtime: JobRuntime<Backend>,
     pub(super) worker_id: WorkerId,
     pub(super) accepts: fn(Option<&Route>) -> bool,
@@ -27,7 +25,7 @@ pub(super) struct JobPoller<Backend: EventBackend + PersistenceBackend> {
     pub(super) clock: Clock,
 }
 
-impl<Backend: EventBackend + PersistenceBackend> JobPoller<Backend> {
+impl<Backend: PersistenceBackend> JobPoller<Backend> {
     /// Claims one candidate through the shared facade claim, reusing this
     /// worker's stable identity rather than minting one per attempt.
     async fn claim_one(
@@ -143,7 +141,7 @@ impl PollPage {
     }
 }
 
-pub(super) fn poll_jobs<J: Job, Backend: EventBackend + PersistenceBackend>(
+pub(super) fn poll_jobs<J: Job, Backend: PersistenceBackend>(
     poller: JobPoller<Backend>,
 ) -> BoxStream<'static, Task<J>> {
     use PollPage::Oldest;

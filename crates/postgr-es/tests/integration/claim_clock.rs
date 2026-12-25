@@ -10,8 +10,8 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 
 use event_sorcery::{
-    Clock, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime, JobStatus, Never,
-    PersistenceBackend, WorkerConfig, worker,
+    Clock, EventBackend, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime,
+    JobStatus, Never, WorkerConfig, worker,
 };
 use postgr_es::PostgresBackend;
 

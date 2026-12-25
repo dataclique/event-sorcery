@@ -5,8 +5,8 @@ use sqlx::PgPool;
 
 use event_sorcery::DispatchResult::{Created, Existing};
 use event_sorcery::{
-    DispatchError, DispatchStatus, Job, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
-    JobStatus, Never, PersistenceBackend,
+    DispatchError, DispatchStatus, EventBackend, Job, JobContext, JobFailure, JobId, JobOutcome,
+    JobRuntime, JobStatus, Never,
 };
 use postgr_es::PostgresBackend;
 

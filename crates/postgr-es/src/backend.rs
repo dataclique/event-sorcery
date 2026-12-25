@@ -41,47 +41,11 @@ pub struct PostgresStoreRepository {
     compaction_policy: CompactionPolicy,
 }
 
-impl EventBackend for PostgresBackend {
-    type EventRepo = PostgresStoreRepository;
+impl PersistenceBackend for PostgresBackend {
     type Error = PostgresBackendError;
 
     fn settlement_outcome_unknown(source: &(dyn std::error::Error + 'static)) -> bool {
         source.is::<crate::UnknownCommitOutcome>()
-    }
-
-    fn event_repo(&self, policy: CompactionPolicy) -> Self::EventRepo {
-        PostgresStoreRepository {
-            repository: PostgresEventRepository {
-                pool: self.pool.clone(),
-            },
-            compaction_policy: policy,
-        }
-    }
-
-    async fn migrate(&self) -> Result<(), Self::Error> {
-        let mut connection = match self.pool.acquire().await {
-            Ok(connection) => connection,
-            Err(error) => return Err(MigrateError::from(error).into()),
-        };
-        connection.close_on_drop();
-        let schema = storage_schema(&mut connection)
-            .await
-            .map_err(MigrateError::from)?;
-        let path = quote_identifier(&schema);
-        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
-            .bind(path)
-            .execute(&mut *connection)
-            .await
-            .map_err(MigrateError::from)?;
-        // Only public stores install projection registry migrations. Keep the original
-        // bootstrap migration for ordinary tenant schemas.
-        let target = if schema == "public" {
-            None
-        } else {
-            Some(LEGACY_BOOTSTRAP_VERSION)
-        };
-        MIGRATOR.run_direct(target, &mut *connection, false).await?;
-        Ok(())
     }
 
     async fn poll_due_jobs(
@@ -136,7 +100,7 @@ impl EventBackend for PostgresBackend {
     }
 }
 
-impl PersistenceBackend for PostgresBackend {
+impl EventBackend for PostgresBackend {
     type PersistenceRepo = PostgresStoreRepository;
 
     type ViewRepo<ViewState, AggregateType>
@@ -150,7 +114,12 @@ impl PersistenceBackend for PostgresBackend {
     type BootstrapError = PostgresBackendError;
 
     fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
-        self.event_repo(policy)
+        PostgresStoreRepository {
+            repository: PostgresEventRepository {
+                pool: self.pool.clone(),
+            },
+            compaction_policy: policy,
+        }
     }
 
     fn view_repo<ViewState, AggregateType>(
@@ -210,7 +179,29 @@ impl PersistenceBackend for PostgresBackend {
     }
 
     async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
-        self.migrate().await
+        let mut connection = match self.pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => return Err(MigrateError::from(error).into()),
+        };
+        connection.close_on_drop();
+        let schema = storage_schema(&mut connection)
+            .await
+            .map_err(MigrateError::from)?;
+        let path = quote_identifier(&schema);
+        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
+            .bind(path)
+            .execute(&mut *connection)
+            .await
+            .map_err(MigrateError::from)?;
+        // Only public stores install projection registry migrations. Keep the original
+        // bootstrap migration for ordinary tenant schemas.
+        let target = if schema == "public" {
+            None
+        } else {
+            Some(LEGACY_BOOTSTRAP_VERSION)
+        };
+        MIGRATOR.run_direct(target, &mut *connection, false).await?;
+        Ok(())
     }
 
     async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
@@ -362,8 +353,8 @@ pub(crate) mod tests {
     use tokio::time::timeout;
 
     use event_sorcery::{
-        Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventSourced,
-        MaterializedView, MaterializedViewError, Never, Nil, OneOf, PersistenceBackend, Reactor,
+        Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventBackend,
+        EventSourced, MaterializedView, MaterializedViewError, Never, Nil, OneOf, Reactor,
         ReactorContext, Reconcile, ReconcileError, Store, StoreBuilder, Table, WorkerName,
     };
 

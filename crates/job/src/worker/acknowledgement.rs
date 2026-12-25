@@ -17,18 +17,18 @@ use tower_layer::Layer;
 use tower_service::Service;
 use tracing::{error, warn};
 
-use event_sorcery_core::{LifecycleError, PersistenceBackend, SendError, Store};
+use event_sorcery_core::{LifecycleError, SendError, Store};
 
 use super::{Clock, Job, JobScheduleError, WorkerConfig};
 use crate::job::{
     DeadReason, FailureDetail, JobCommand, JobContext, JobError, JobFailure, JobId, JobOutcome,
     JobState, Route, VerdictCodecError,
 };
-use crate::{EventBackend, LeaseRenewal, WorkerSettlementError};
+use crate::{LeaseRenewal, PersistenceBackend, WorkerSettlementError};
 
 /// Holds a job's lease during execution and durably records its outcome.
 /// Before Tower supplies the handler, the middleware has `()` in its place.
-pub(super) struct AckService<Inner, Backend: EventBackend + PersistenceBackend> {
+pub(super) struct AckService<Inner, Backend: PersistenceBackend> {
     inner: Inner,
     jobs: Arc<Store<JobState, Backend>>,
     backend: Backend,
@@ -36,7 +36,7 @@ pub(super) struct AckService<Inner, Backend: EventBackend + PersistenceBackend> 
     clock: Clock,
 }
 
-impl<Backend: EventBackend + PersistenceBackend> AckService<(), Backend> {
+impl<Backend: PersistenceBackend> AckService<(), Backend> {
     pub(super) fn for_worker<J: Job>(worker: &super::Queue<J, Backend>) -> Self {
         Self {
             inner: (),
@@ -48,7 +48,7 @@ impl<Backend: EventBackend + PersistenceBackend> AckService<(), Backend> {
     }
 }
 
-impl<Inner, Backend: EventBackend + PersistenceBackend> Layer<Inner> for AckService<(), Backend> {
+impl<Inner, Backend: PersistenceBackend> Layer<Inner> for AckService<(), Backend> {
     type Service = AckService<Inner, Backend>;
 
     fn layer(&self, inner: Inner) -> Self::Service {
@@ -72,7 +72,7 @@ struct LeaseExpiredBeforeExecution;
 impl<S, J, Backend> Service<Task<J>> for AckService<S, Backend>
 where
     J: Job,
-    Backend: EventBackend + PersistenceBackend,
+    Backend: PersistenceBackend,
     S: Service<Task<J>, Response = JobOutcome<()>>,
     S::Error: Into<BoxDynError> + Send + Sync + 'static,
     S::Future: Send + 'static,
@@ -220,7 +220,7 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 
 /// Records lease extensions for the same claim until it is cancelled, replaced,
 /// or settled. Renewal advances the stream but not the claim sequence.
-async fn renew_loop<Backend: EventBackend>(
+async fn renew_loop<Backend: PersistenceBackend>(
     backend: Backend,
     config: WorkerConfig,
     clock: Clock,
@@ -302,7 +302,7 @@ struct VerdictEncodingError {
 /// budget. The command's claim ID rejects a replacement claim. A concurrent
 /// renewal can advance the stream without changing ownership, so a version
 /// conflict re-evaluates the command.
-async fn ack<Backend: EventBackend + PersistenceBackend>(
+async fn ack<Backend: PersistenceBackend>(
     jobs: &Store<JobState, Backend>,
     config: &WorkerConfig,
     clock: &Clock,
@@ -422,7 +422,7 @@ pub(crate) enum SettledOutcome {
     Delivery,
 }
 
-pub(crate) async fn settlement_attempt<Backend: EventBackend + PersistenceBackend>(
+pub(crate) async fn settlement_attempt<Backend: PersistenceBackend>(
     jobs: &Store<JobState, Backend>,
     job_id: &JobId,
     command: JobCommand,
