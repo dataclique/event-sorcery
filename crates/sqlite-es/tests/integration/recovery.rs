@@ -100,11 +100,11 @@ async fn run_claim<J: Job>(runtime: JobRuntime<SqliteBackend>, input: J::Input, 
 
 #[tokio::test]
 async fn independent_workers_leave_unrouted_jobs_for_ordinary_claims() {
-    let runtime = JobRuntime::build(SqliteBackend {
-        pool: create_test_pool().await.unwrap(),
-    })
-    .await
-    .unwrap();
+    let backend = SqliteBackend::bootstrap(create_test_pool().await.unwrap(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
+    let runtime = JobRuntime::build(backend).await.unwrap();
 
     let ordinary = JobId::new();
     runtime
@@ -154,9 +154,13 @@ async fn malformed_retained_values_identify_job_sequence_and_codec() {
         ),
     ] {
         let pool = create_test_pool().await.unwrap();
-        let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-            .await
-            .unwrap();
+        let runtime = JobRuntime::build(
+            SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
 
         let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap()
         else {
@@ -193,9 +197,13 @@ async fn malformed_retained_values_identify_job_sequence_and_codec() {
 #[tokio::test]
 async fn dispatch_cannot_infer_a_conflict_when_retained_history_is_unavailable() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     runtime.dispatch(9, receipt()).await.unwrap();
     pool.close().await;
@@ -209,9 +217,13 @@ async fn dispatch_cannot_infer_a_conflict_when_retained_history_is_unavailable()
 #[tokio::test]
 async fn missing_claim_identifies_the_gap_in_retained_history() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let DispatchResult::Created(job) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap()
     else {
@@ -243,7 +255,9 @@ async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
         use DispatchResult::{Created, Existing};
 
         let pool = create_test_pool().await.unwrap();
-        let backend = SqliteBackend { pool: pool.clone() };
+        let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap();
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let Created(original) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
             panic!("expected a new job");
@@ -364,11 +378,11 @@ async fn check_settlement(
 ) {
     use Event::{Error, Success};
 
-    let runtime = JobRuntime::build(SqliteBackend {
-        pool: create_test_pool().await.unwrap(),
-    })
-    .await
-    .unwrap();
+    let backend = SqliteBackend::bootstrap(create_test_pool().await.unwrap(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
+    let runtime = JobRuntime::build(backend).await.unwrap();
 
     let DispatchResult::Created(job) = runtime.dispatch(9, Candidate::Valid).await.unwrap() else {
         panic!("expected a new dispatch");
@@ -428,9 +442,13 @@ async fn invalid_codecs_cannot_create_a_dispatch() {
     use DispatchError::{InvalidPayload, LossyPayload};
 
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     assert!(matches!(
         runtime.dispatch::<Candidate>(9, Candidate::WriteOnly).await,
@@ -463,7 +481,9 @@ async fn invalid_codecs_cannot_create_a_dispatch() {
 #[tokio::test]
 async fn version_three_upgrade_rebuilds_legacy_pending_work() {
     let pool = create_test_pool().await.unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let id = JobId::new();
     runtime
@@ -502,9 +522,13 @@ async fn version_three_upgrade_rebuilds_legacy_pending_work() {
 #[tokio::test]
 async fn failed_queue_seed_rolls_back_the_job_event() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     assert!(runtime.load::<Receipt>(&9).await.unwrap().is_none());
 
@@ -540,9 +564,9 @@ async fn failed_queue_seed_rolls_back_the_job_event() {
 
 #[tokio::test]
 async fn exhausted_claims_are_not_a_business_rejection() {
-    let backend = SqliteBackend {
-        pool: create_test_pool().await.unwrap(),
-    };
+    let backend = SqliteBackend::bootstrap(create_test_pool().await.unwrap(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
 
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
 
@@ -595,9 +619,9 @@ async fn exhausted_claims_are_not_a_business_rejection() {
 async fn different_kinds_recover_independently_under_the_same_id() {
     use DispatchResult::Created;
 
-    let backend = SqliteBackend {
-        pool: create_test_pool().await.unwrap(),
-    };
+    let backend = SqliteBackend::bootstrap(create_test_pool().await.unwrap(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
 
     let runtime = JobRuntime::build(backend).await.unwrap();
     let Created(first) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
@@ -627,11 +651,11 @@ async fn different_kinds_recover_independently_under_the_same_id() {
 async fn caller_chosen_identifier_is_part_of_the_immutable_job() {
     use DispatchResult::{Created, Existing};
 
-    let runtime = JobRuntime::build(SqliteBackend {
-        pool: create_test_pool().await.unwrap(),
-    })
-    .await
-    .unwrap();
+    let backend = SqliteBackend::bootstrap(create_test_pool().await.unwrap(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
+    let runtime = JobRuntime::build(backend).await.unwrap();
 
     let original = Receipt(JobId::new());
 
@@ -671,15 +695,15 @@ async fn caller_chosen_identifier_is_part_of_the_immutable_job() {
 async fn concurrent_retries_recover_the_committed_identifiers() {
     use DispatchResult::{Created, Existing};
 
-    let backend = SqliteBackend {
-        pool: create_test_pool().await.unwrap(),
-    };
+    let backend = SqliteBackend::bootstrap(create_test_pool().await.unwrap(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
 
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let peer = JobRuntime::build(backend.clone()).await.unwrap();
 
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
-        .fetch_one(&backend.pool)
+        .fetch_one(backend.pool())
         .await
         .unwrap();
 
@@ -701,7 +725,7 @@ async fn concurrent_retries_recover_the_committed_identifiers() {
                     (SELECT count(*) FROM events WHERE aggregate_type = 'job'), \
                     (SELECT count(*) FROM job_queue_projection)",
     )
-    .fetch_one(&backend.pool)
+    .fetch_one(backend.pool())
     .await
     .unwrap();
 

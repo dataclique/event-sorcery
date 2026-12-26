@@ -148,11 +148,15 @@ async fn single_entity_wiring() {
     let pool = SqlitePool::connect(":memory:").await.unwrap();
     sqlite_es::MIGRATOR.run(&pool).await.unwrap();
 
-    let _store = StoreBuilder::<AggregateA, _>::with_backend(SqliteBackend { pool: pool.clone() })
-        .with(Arc::new(SingleEntityReactor))
-        .build()
-        .await
-        .unwrap();
+    let _store = StoreBuilder::<AggregateA, _>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .with(Arc::new(SingleEntityReactor))
+    .build()
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -163,20 +167,26 @@ async fn multi_entity_wiring() {
     let multi = Arc::new(MultiEntityReactor);
     let single = Arc::new(SingleEntityReactor);
 
-    let _store_a =
-        StoreBuilder::<AggregateA, _>::with_backend(SqliteBackend { pool: pool.clone() })
-            .with(multi.clone())
-            .with(single)
-            .build()
+    let _store_a = StoreBuilder::<AggregateA, _>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
-            .unwrap();
+            .unwrap(),
+    )
+    .with(multi.clone())
+    .with(single)
+    .build()
+    .await
+    .unwrap();
 
-    let _store_b =
-        StoreBuilder::<AggregateB, _>::with_backend(SqliteBackend { pool: pool.clone() })
-            .with(multi)
-            .build()
+    let _store_b = StoreBuilder::<AggregateB, _>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
-            .unwrap();
+            .unwrap(),
+    )
+    .with(multi)
+    .build()
+    .await
+    .unwrap();
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -239,7 +249,9 @@ impl<const VERSION: u64> EventSourced for Tally<VERSION> {
 #[tokio::test]
 async fn startup_rebuild_failure_restores_views_and_leaves_registry_unchanged() {
     let pool = sqlite_es::testing::create_test_pool().await.unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     sqlx::query(
         "CREATE TABLE tally_view (
                 view_id TEXT PRIMARY KEY,
@@ -345,7 +357,9 @@ async fn schema_change_rebuilds_incompatible_current_view() {
     .await
     .unwrap();
 
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     let store = event_sorcery::test_store::<Tally, _>(&backend);
     let id = "tally-1".to_owned();
     for _ in 0..3 {
@@ -360,11 +374,14 @@ async fn schema_change_rebuilds_incompatible_current_view() {
         .await
         .unwrap();
 
-    let (_store, projection) =
-        StoreBuilder::<Tally, _>::with_backend(SqliteBackend { pool: pool.clone() })
-            .build()
+    let (_store, projection) = StoreBuilder::<Tally, _>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
-            .unwrap();
+            .unwrap(),
+    )
+    .build()
+    .await
+    .unwrap();
 
     let healed = projection
         .load(&"tally-1".to_owned())
@@ -397,7 +414,9 @@ async fn schema_version_bump_repairs_legacy_revision_before_live_delivery() {
     .await
     .unwrap();
 
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     let (old_store, _) = StoreBuilder::<Tally<0>, _>::with_backend(backend.clone())
         .build()
         .await
@@ -464,8 +483,11 @@ async fn schema_version_bump_repairs_legacy_revision_before_live_delivery() {
 #[tokio::test]
 async fn store_builder_reconcile_errors_include_aggregate_type_and_source() {
     let pool = SqlitePool::connect(":memory:").await.unwrap();
-    pool.close().await;
-    let backend = SqliteBackend { pool };
+    let backend = SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
+    backend.pool().close().await;
 
     let unmaterialized =
         StoreBuilder::<event_sorcery::SchemaRegistry, _>::with_backend(backend.clone())

@@ -174,7 +174,9 @@ async fn wait_for_version(pool: &sqlx::SqlitePool, expected: i64) -> std::io::Re
 #[tokio::test]
 async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
     let pool = create_test_pool().await.unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let origin = runtime.store::<Desk>().build().await.unwrap();
 
@@ -243,7 +245,9 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
 
     for amount in [0, 1] {
         let pool = create_test_pool().await.unwrap();
-        let backend = SqliteBackend { pool: pool.clone() };
+        let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap();
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let origin = runtime.store::<Desk>().build().await.unwrap();
         origin
@@ -330,7 +334,9 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
 #[tokio::test]
 async fn dispatched_job_settles_through_a_real_store() {
     let pool = create_test_pool().await.unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     let original = JobRuntime::build(backend.clone()).await.unwrap();
     let desk_store = original.store::<Desk>().build().await.unwrap();
 

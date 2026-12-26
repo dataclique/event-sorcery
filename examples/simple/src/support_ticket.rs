@@ -458,11 +458,11 @@ mod tests {
     #[tokio::test]
     async fn delivered_verdict_settles_the_ticket_through_the_store() {
         let pool = SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let (store, projection) =
-            StoreBuilder::<SupportTicket, _>::with_backend(sqlite_es::SqliteBackend {
-                pool: pool.clone(),
-            })
+        let backend = sqlite_es::SqliteBackend::bootstrap(pool, &sqlx::migrate!("./migrations"))
+            .await
+            .unwrap();
+
+        let (store, projection) = StoreBuilder::<SupportTicket, _>::with_backend(backend)
             .build()
             .await
             .unwrap();
@@ -517,11 +517,11 @@ mod tests {
     #[tokio::test]
     async fn projection_filter_returns_only_matching_status() {
         let pool = SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let (store, projection) =
-            StoreBuilder::<SupportTicket, _>::with_backend(sqlite_es::SqliteBackend {
-                pool: pool.clone(),
-            })
+        let backend = sqlite_es::SqliteBackend::bootstrap(pool, &sqlx::migrate!("./migrations"))
+            .await
+            .unwrap();
+
+        let (store, projection) = StoreBuilder::<SupportTicket, _>::with_backend(backend)
             .build()
             .await
             .unwrap();

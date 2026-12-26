@@ -281,11 +281,10 @@ pub unsafe extern "C" fn es_open(
             )
             .map_err(AbiError::Sql)?;
         let engine = Engine::new(pool.clone());
-        runtime
-            .block_on(engine.migrate())
-            .map_err(AbiError::Migration)?;
+        let backend = runtime.block_on(SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR))?;
+
         let jobs = runtime
-            .block_on(JobRuntime::build(SqliteBackend { pool }))
+            .block_on(JobRuntime::build(backend))
             .map_err(|error| AbiError::JobRuntime(Box::new(error)))?;
         let store = Arc::new(EsStore {
             state: Mutex::new(StoreState::Open { active_calls: 0 }),
@@ -1485,7 +1484,7 @@ enum AbiError {
     #[error("SQLite storage failure")]
     Sql(#[source] sqlx::Error),
     #[error("SQLite migration failure")]
-    Migration(#[source] SqliteJobError),
+    Migration(#[from] SqliteJobError),
     #[error("integer storage failure")]
     StorageInteger(#[source] TryFromIntError),
     #[error("response CBOR encoding failure")]

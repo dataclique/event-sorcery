@@ -243,7 +243,10 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn single_stream_rebuild_does_not_recreate_an_unrelated_missing_row(pool: PgPool) {
         let pool = projected_pool(pool).await;
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+            .await
+            .unwrap();
+
         let (store, view) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
             .build()
             .await
@@ -272,7 +275,10 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn rejected_replay_write_restores_the_checkpoint_deleted_by_reset(pool: PgPool) {
         let pool = projected_pool(pool).await;
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+            .await
+            .unwrap();
+
         let (store, view) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
             .build()
             .await

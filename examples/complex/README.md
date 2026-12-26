@@ -28,9 +28,9 @@ createdb --host "$PGHOST" --username event_sorcery_test event_sorcery_complex
 ```
 
 Placing an order dispatches `SendOrderConfirmation`. The example waits for the
-worker verdict to move `PendingConfirmation` to `Placed` before filling it.
-The same worker confirms an imported order independently. Reusing its key
-with a different quantity returns `DispatchError::Conflict`.
+worker verdict to move `PendingConfirmation` to `Placed` before filling it. The
+same worker confirms an imported order independently. Reusing its key with a
+different quantity returns `DispatchError::Conflict`.
 
 ## Run
 
@@ -54,9 +54,9 @@ nu scripts/check-examples.nu
 
 Two separate migration sets are applied on startup:
 
-1. **Library storage migrations** (`events`, `snapshots`, `job_queue_projection`)
-   are applied by `PostgresBackend::bootstrap_persistence()` using
-   `postgr_es::MIGRATOR` and recorded in `_sqlx_migrations`.
+1. **Library storage migrations** (`events`, `snapshots`,
+   `job_queue_projection`) are applied by `postgr_es::MIGRATOR.run(&pool)` and
+   recorded in `_sqlx_migrations`.
 2. **Application view migrations** (`migrations/*_inventory_view.sql`) create
    the PostgreSQL `inventory_view` table (`view_id TEXT PRIMARY KEY`,
    `version BIGINT NOT NULL CHECK (version > 0)`, `payload JSONB NOT NULL`) and
@@ -89,11 +89,11 @@ neither migrator rejects versions belonging to the other set.
 
 ## Why these choices
 
-**Separate library and application migrators.** `PostgresBackend::bootstrap_persistence()`
-owns the canonical `postgr-es` schema, while `examples/complex/migrations/` owns
-only the application's `inventory_view` table (`JSONB` payload). Using
-`_app_sqlx_migrations` avoids `VersionMissing` errors when both migrators run
-against the same database.
+**Separate library and application migrators.** `postgr_es::MIGRATOR` owns the
+canonical `postgr-es` schema, while `examples/complex/migrations/` owns only the
+example's `inventory_view` table (`JSONB` payload). Production applications can
+also copy the library migrations into a single `migrations/` directory and run
+`sqlx::migrate!` once.
 
 **Shared reactor via `Arc`.** A multi-entity reactor depends on multiple stores,
 so the same `Arc<StockAlert>` is wired into each entity's `StoreBuilder` via
@@ -107,15 +107,15 @@ fallthrough. Single-entity reactors get the dual `event.into_inner()` shorthand
 (see `AuditLog`).
 
 **Custom reactor + auto-projection.** `Materialized = Table` auto-wires a
-`MaterializedView<Inventory, PostgresBackend>` reactor; you can still
-register arbitrary additional reactors via `.with()`. Here `StockAlert` runs
-alongside the `Inventory` projection.
+`MaterializedView<Inventory, PostgresBackend>` reactor; you can still register
+arbitrary additional reactors via `.with()`. Here `StockAlert` runs alongside
+the `Inventory` projection.
 
 **Two named `Notifier` impls (`LogNotifier`, `RecordingNotifier`)** instead of
 one configurable mock with booleans -- distinct types make it obvious at the
 call site which behavior is in play.
 
-The example returns `Completed(())` on reconciliation without checking an external
-provider. This simulates success and can confirm work that never ran. For real
-delivery, look up the original request and return `Unknown` while its
+The example returns `Completed(())` on reconciliation without checking an
+external provider. This simulates success and can confirm work that never ran.
+For real delivery, look up the original request and return `Unknown` while its
 outcome is unknown.

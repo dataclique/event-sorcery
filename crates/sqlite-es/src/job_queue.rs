@@ -200,6 +200,9 @@ pub enum SqliteJobError {
     /// A direct SQL statement failed.
     #[error("job store SQL error")]
     Sql(#[from] sqlx::Error),
+    /// Applying SQLite migrations failed.
+    #[error("SQLite migration error")]
+    Migration(#[from] sqlx::migrate::MigrateError),
     /// A compare-and-swap event append failed (other than a conflict, which is
     /// reported as [`ClaimOutcome::Contended`]).
     #[error("job event append failed")]
@@ -410,9 +413,13 @@ mod tests {
         use event_sorcery::JobPollOrder::Oldest;
 
         let pool = create_test_pool().await.unwrap();
-        let runtime = JobRuntime::build(crate::SqliteBackend { pool: pool.clone() })
-            .await
-            .unwrap();
+        let runtime = JobRuntime::build(
+            crate::SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         let id = JobId::new();
         let kind = JobKind::new("mail");
         runtime
@@ -465,9 +472,13 @@ mod tests {
     async fn renewal_fence_work_does_not_grow_with_heartbeat_count() {
         let pool = create_test_pool().await.unwrap();
 
-        let runtime = JobRuntime::build(crate::SqliteBackend { pool: pool.clone() })
-            .await
-            .unwrap();
+        let runtime = JobRuntime::build(
+            crate::SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
 
         let job_id = JobId::new();
 

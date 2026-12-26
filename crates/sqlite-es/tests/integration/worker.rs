@@ -133,9 +133,13 @@ async fn queue_status(pool: &SqlitePool, job_id: &JobId) -> Option<String> {
 #[tokio::test]
 async fn invalid_backoff_is_rejected_before_claiming() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let config = WorkerConfig {
         backoff: Backoff {
@@ -162,9 +166,13 @@ async fn invalid_backoff_is_rejected_before_claiming() {
 #[tokio::test]
 async fn an_unrepresentable_lease_cannot_claim_with_a_fallback_duration() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let id = enqueue(&runtime, 1_000).await;
     let config = WorkerConfig {
@@ -187,9 +195,13 @@ async fn an_unrepresentable_lease_cannot_claim_with_a_fallback_duration() {
 #[tokio::test]
 async fn a_timed_out_settlement_cannot_authorize_an_automatic_retry() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let id = enqueue(&runtime, 1_000).await;
     let JobClaimResult::Claimed(claim) = runtime
@@ -217,9 +229,13 @@ async fn a_timed_out_settlement_cannot_authorize_an_automatic_retry() {
 #[tokio::test]
 async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
 
     let candidates = runtime
@@ -265,9 +281,13 @@ async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
     .await
     .unwrap();
 
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let restored = sqlx::query!(
         "SELECT version, lease_until FROM job_queue_projection WHERE view_id = ?1",
@@ -344,9 +364,13 @@ async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
 #[tokio::test]
 async fn runtime_facade_enqueues_an_erased_payload_through_the_job_stream() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = JobId::new();
 
     runtime
@@ -372,9 +396,13 @@ async fn runtime_facade_enqueues_an_erased_payload_through_the_job_stream() {
 #[tokio::test]
 async fn runtime_facade_rejects_an_out_of_range_enqueue_instant() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = JobId::new();
 
     let error = runtime
@@ -401,9 +429,13 @@ async fn runtime_facade_rejects_an_out_of_range_enqueue_instant() {
 #[tokio::test]
 async fn runtime_facade_rejects_a_lease_instant_outside_chronos_range() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
 
     // The sum stays inside i64 but far outside chrono's range, so only the
@@ -435,9 +467,13 @@ async fn runtime_facade_rejects_a_lease_instant_outside_chronos_range() {
 #[tokio::test]
 async fn runtime_facade_retries_defers_and_dead_letters_through_job_commands() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
 
     let JobClaimResult::Claimed(first) = runtime
@@ -519,9 +555,13 @@ async fn runtime_facade_retries_defers_and_dead_letters_through_job_commands() {
 #[tokio::test]
 async fn facade_fences_the_previous_owner_after_the_reclaimer_renews() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
 
     let outcome = runtime
@@ -576,9 +616,13 @@ async fn facade_fences_the_previous_owner_after_the_reclaimer_renews() {
 #[tokio::test]
 async fn the_native_worker_adapter_claims_through_the_shared_facade() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let mut worker = test_job_poller::<TestJob, _>(
         runtime,
@@ -604,9 +648,13 @@ async fn the_native_worker_adapter_claims_through_the_shared_facade() {
 #[tokio::test]
 async fn native_worker_runs_a_send_only_job_and_durably_acknowledges_success() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = JobId::new();
     runtime
         .enqueue_raw(
@@ -659,9 +707,13 @@ async fn native_worker_runs_a_send_only_job_and_durably_acknowledges_success() {
 #[tokio::test]
 async fn native_worker_remains_live_after_an_empty_scan() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = JobId::new();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(JobId, u32)>();
     let empty_scan = Arc::new(Notify::new());
@@ -722,9 +774,13 @@ async fn native_worker_remains_live_after_an_empty_scan() {
 #[tokio::test]
 async fn closing_the_native_backend_prevents_further_claims() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let mut worker = test_job_poller::<TestJob, _>(
         runtime,
@@ -747,9 +803,13 @@ async fn closing_the_native_backend_prevents_further_claims() {
 #[tokio::test]
 async fn worker_macro_routes_each_job_to_its_own_dependency() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let ordinary = runtime.enqueue(TestJob { n: 1 }).await.unwrap();
     let probe = runtime
@@ -795,9 +855,13 @@ async fn worker_macro_routes_each_job_to_its_own_dependency() {
 #[tokio::test]
 async fn claim_appends_claimed_and_marks_the_row() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1000).await;
 
     let outcome = runtime
@@ -822,9 +886,13 @@ async fn claim_appends_claimed_and_marks_the_row() {
 #[tokio::test]
 async fn runtime_facade_reports_a_refused_settlement_as_terminal() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
 
     let JobClaimResult::Claimed(claimed) = runtime
@@ -874,9 +942,13 @@ async fn runtime_facade_reports_a_refused_settlement_as_terminal() {
 #[tokio::test]
 async fn standalone_enqueue_seeds_a_claimable_pending_job() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let job_id = runtime.enqueue(TestJob { n: 7 }).await.unwrap();
 
@@ -903,7 +975,9 @@ async fn standalone_enqueue_seeds_a_claimable_pending_job() {
 #[tokio::test]
 async fn upgrade_rebuilds_a_current_version_legacy_queue_row() {
     let pool = create_test_pool().await.unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
 
     let job_id = enqueue(&runtime, 1_000).await;
@@ -955,9 +1029,13 @@ async fn upgrade_rebuilds_a_current_version_legacy_queue_row() {
 #[tokio::test]
 async fn job_queue_rebuilds_from_the_job_event_stream() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = runtime.enqueue(TestJob { n: 7 }).await.unwrap();
 
     sqlx::query(
@@ -972,9 +1050,13 @@ async fn job_queue_rebuilds_from_the_job_event_stream() {
     .unwrap();
     assert_eq!(queue_status(&pool, &job_id).await, None);
 
-    let _rebuilt = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let _rebuilt = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(event_types(&pool, &job_id).await, ["JobEnqueued"]);
     assert_eq!(
@@ -986,9 +1068,13 @@ async fn job_queue_rebuilds_from_the_job_event_stream() {
 #[tokio::test]
 async fn an_unrepresentable_enqueue_delay_cannot_create_a_job() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     // The first interval fits TimeDelta but exceeds the calendar when added to today.
     let beyond_calendar = Duration::from_secs(10_000_000_000_000);
@@ -1011,9 +1097,13 @@ async fn an_unrepresentable_enqueue_delay_cannot_create_a_job() {
 #[tokio::test]
 async fn standalone_enqueue_with_delay_is_not_runnable_until_run_at() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     let job_id = runtime
         .enqueue_with_delay(TestJob { n: 1 }, std::time::Duration::from_hours(1))
@@ -1041,7 +1131,9 @@ async fn standalone_enqueue_with_delay_is_not_runnable_until_run_at() {
 async fn enqueue_rejects_a_reused_job_id() {
     let pool = create_test_pool().await.unwrap();
 
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
     let id = JobId::new();
     let seed = pending_job(
         id.clone(),
@@ -1069,9 +1161,13 @@ async fn enqueue_rejects_a_reused_job_id() {
 #[tokio::test]
 async fn second_sequential_claim_is_not_runnable() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1000).await;
 
     let first = runtime
@@ -1096,7 +1192,13 @@ async fn second_sequential_claim_is_not_runnable() {
 #[tokio::test]
 async fn polling_includes_claims_only_after_the_lease_deadline() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool }).await.unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let kind = JobKind::new(TestJob::KIND);
     let claim = runtime
@@ -1122,9 +1224,13 @@ async fn polling_includes_claims_only_after_the_lease_deadline() {
 #[tokio::test]
 async fn reusing_a_worker_name_mints_a_fresh_identity_without_counting_an_attempt() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1000).await;
     runtime
         .claim_job(job_id.clone(), WorkerName::new("w1"), 1000, 30_000, 50)
@@ -1199,9 +1305,13 @@ async fn process_task(
 #[tokio::test]
 async fn a_task_reclaimed_after_polling_does_not_run_on_its_old_lease() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
     let reclaimed_at = 31_001;
@@ -1240,9 +1350,13 @@ async fn a_task_reclaimed_after_polling_does_not_run_on_its_old_lease() {
 #[tokio::test]
 async fn retry_timestamp_overflow_preserves_the_claim() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let clock_reads = AtomicU32::new(0);
     let clock = Clock::from_fn(move || {
@@ -1277,9 +1391,13 @@ async fn retry_timestamp_overflow_preserves_the_claim() {
 #[tokio::test]
 async fn unrepresentable_deferral_does_not_schedule_a_fallback() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
 
@@ -1310,9 +1428,13 @@ async fn unrepresentable_deferral_does_not_schedule_a_fallback() {
 #[tokio::test]
 async fn schedule_failure_returns_typed_error_and_stops_renewal() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
     let performed = Arc::new(AtomicU32::new(0));
@@ -1357,9 +1479,13 @@ async fn schedule_failure_returns_typed_error_and_stops_renewal() {
 #[tokio::test]
 async fn perform_receives_the_claimed_jobs_identity() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let first = poll_task(&runtime, 1_000).await;
 
@@ -1408,9 +1534,13 @@ async fn perform_receives_the_claimed_jobs_identity() {
 #[tokio::test]
 async fn terminal_failure_dead_letters_without_retries() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
 
@@ -1445,9 +1575,13 @@ async fn terminal_failure_dead_letters_without_retries() {
 #[tokio::test]
 async fn deferred_job_reschedules_to_pending_and_resets_the_claim_budget() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
 
@@ -1489,9 +1623,13 @@ async fn deferred_job_reschedules_to_pending_and_resets_the_claim_budget() {
 #[tokio::test]
 async fn ack_retry_then_kill_via_commands() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let JobClaimResult::Claimed(first) = runtime
         .claim_job(job_id.clone(), WorkerName::new("w1"), 1_000, 30_000, 50)
@@ -1550,9 +1688,13 @@ async fn ack_retry_then_kill_via_commands() {
 #[tokio::test]
 async fn ack_is_fenced_when_a_reclaimer_holds_the_job() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1_000).await;
     let stale_task = poll_task(&runtime, 1_000).await;
     let clock = Clock::from_fn(|| from_millis(1_000));
@@ -1598,7 +1740,13 @@ async fn ack_is_fenced_when_a_reclaimer_holds_the_job() {
 #[tokio::test]
 async fn a_task_without_claim_context_cannot_invoke_the_handler() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool }).await.unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let invoked = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&invoked);
     let error = process_task(
@@ -1623,9 +1771,13 @@ async fn a_task_without_claim_context_cannot_invoke_the_handler() {
 #[tokio::test]
 async fn claim_budget_dead_letters_a_crash_loop() {
     let pool = create_test_pool().await.unwrap();
-    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
-        .await
-        .unwrap();
+    let runtime = JobRuntime::build(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let job_id = enqueue(&runtime, 1000).await;
 
     // max_claims = 2: claim twice (advancing past each lease), the third

@@ -13,10 +13,7 @@ use event_sorcery::{
 };
 
 use crate::view_queries::ViewFilterError;
-use crate::{
-    MIGRATOR, NativeRepository, Reconciler, SqliteBackend, SqliteJobError, SqliteViewError,
-    SqliteViewRepository,
-};
+use crate::{NativeRepository, Reconciler, SqliteBackend, SqliteViewError, SqliteViewRepository};
 
 impl EventBackend for SqliteBackend {
     type PersistenceRepo = NativeRepository;
@@ -29,10 +26,8 @@ impl EventBackend for SqliteBackend {
 
     type Database = Sqlite;
 
-    type BootstrapError = SqliteJobError;
-
     fn persistence_repo(&self, policy: CompactionPolicy) -> NativeRepository {
-        NativeRepository::new(self.pool.clone(), policy)
+        NativeRepository::new(self.pool().clone(), policy)
     }
 
     fn view_repo<ViewState, AggregateType>(
@@ -43,11 +38,11 @@ impl EventBackend for SqliteBackend {
         ViewState: View<AggregateType> + Clone + 'static,
         AggregateType: Aggregate + 'static,
     {
-        SqliteViewRepository::new(self.pool.clone(), table.to_string())
+        SqliteViewRepository::new(self.pool().clone(), table.to_string())
     }
 
     async fn view_rows(&self, Table(table): Table) -> Result<Vec<(String, String)>, sqlx::Error> {
-        crate::view_rows(&self.pool, table).await
+        crate::view_rows(self.pool(), table).await
     }
 
     async fn filter_view<Entity, Value>(
@@ -62,7 +57,7 @@ impl EventBackend for SqliteBackend {
         Value: sqlx::Type<Sqlite> + Send + Sync,
     {
         let Column(column_name) = column;
-        crate::view_queries::filter_view(&self.pool, table, column_name, value)
+        crate::view_queries::filter_view(self.pool(), table, column_name, value)
             .await
             .map_err(|error| {
                 use ViewFilterError::{ColumnNotFound, Sql, StaleColumn};
@@ -90,7 +85,7 @@ impl EventBackend for SqliteBackend {
         Entity: EventSourced<Materialized = Table>,
     {
         crate::view_recovery::recover_materialized_view(
-            &self.pool,
+            self.pool(),
             mode.clone(),
             |mut storage, mode| Box::pin(async move { storage.recover::<Entity>(&mode).await }),
         )
@@ -141,14 +136,9 @@ impl EventBackend for SqliteBackend {
         crate::is_retryable_sqlite_busy(error)
     }
 
-    async fn bootstrap_persistence(&self) -> Result<(), SqliteJobError> {
-        MIGRATOR.run(&self.pool).await.map_err(sqlx::Error::from)?;
-        Ok(())
-    }
-
     async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
         let max_rowid: Option<i64> = sqlx::query_scalar("SELECT MAX(rowid) FROM events")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pool())
             .await?;
 
         Ok(max_rowid.and_then(|rowid| EventPosition::from_storage(0, rowid)))
@@ -183,7 +173,7 @@ impl EventBackend for SqliteBackend {
         .bind(start)
         .bind(end)
         .bind(bound)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pool())
         .await?;
 
         rows.into_iter()
@@ -224,7 +214,7 @@ impl EventBackend for SqliteBackend {
     where
         Entity: EventSourced<Materialized = Nil> + 'static,
     {
-        let reconciler = Reconciler::new(self.pool.clone());
+        let reconciler = Reconciler::new(self.pool().clone());
         let _ = reconciler.reconcile::<Entity>().await?;
         reconciler.record_version::<Entity>().await
     }
@@ -235,7 +225,7 @@ impl EventBackend for SqliteBackend {
     {
         use MaterializedViewError::{Persistence, Sqlx};
 
-        let reconciler = Reconciler::new(self.pool.clone());
+        let reconciler = Reconciler::new(self.pool().clone());
         let reconciliation = reconciler.reconcile::<Entity>().await?;
         let view = MaterializedView::with_backend(self.clone());
 
@@ -327,12 +317,15 @@ mod tests {
     #[tokio::test]
     async fn pages_resume_exclusively_and_stop_at_the_captured_head() {
         let pool = create_test_pool().await.unwrap();
-        let backend = SqliteBackend { pool };
+        let backend = SqliteBackend::bootstrap(pool, &crate::MIGRATOR)
+            .await
+            .unwrap();
+
         assert_eq!(backend.event_head().await.unwrap(), None);
-        record::<false>(&backend.pool, "first", 1).await;
-        record::<true>(&backend.pool, "second", 1).await;
+        record::<false>(backend.pool(), "first", 1).await;
+        record::<true>(backend.pool(), "second", 1).await;
         let head = backend.event_head().await.unwrap().unwrap();
-        record::<false>(&backend.pool, "later", 1).await;
+        record::<false>(backend.pool(), "later", 1).await;
 
         let first = backend
             .read_events(None, head, NonZeroUsize::MIN)
@@ -356,7 +349,9 @@ mod tests {
     async fn unrepresentable_cursor_cannot_restart_the_feed_at_genesis() {
         let pool = create_test_pool().await.unwrap();
         record::<false>(&pool, "first", 1).await;
-        let backend = SqliteBackend { pool };
+        let backend = SqliteBackend::bootstrap(pool, &crate::MIGRATOR)
+            .await
+            .unwrap();
         let head = backend.event_head().await.unwrap().unwrap();
         let cursor = EventPosition {
             tx: 0,

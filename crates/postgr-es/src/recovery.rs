@@ -329,12 +329,14 @@ mod tests {
     use crate::{MIGRATOR, PostgresBackend};
 
     async fn seed_snapshot(pool: &PgPool) {
-        let store = StoreBuilder::<Note<1>, PostgresBackend>::with_backend(PostgresBackend {
-            pool: pool.clone(),
-        })
-        .build()
-        .await
-        .unwrap();
+        let backend = PostgresBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+            .await
+            .unwrap();
+
+        let store = StoreBuilder::<Note<1>, PostgresBackend>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
         let id = "recovery-note".to_string();
         store.send(&id, "first".to_string()).await.unwrap();
         store.send(&id, "second".to_string()).await.unwrap();

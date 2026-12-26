@@ -920,11 +920,11 @@ mod tests {
             .await
             .unwrap();
 
-        let jobs = JobRuntime::build(SqliteBackend {
-            pool: engine.pool.clone(),
-        })
-        .await
-        .unwrap();
+        let backend = SqliteBackend::bootstrap(engine.pool.clone(), &crate::MIGRATOR)
+            .await
+            .unwrap();
+
+        let jobs = JobRuntime::build(backend).await.unwrap();
         let outcome = jobs
             .claim_job(
                 id.clone(),

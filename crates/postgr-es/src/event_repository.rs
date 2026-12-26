@@ -26,8 +26,6 @@ pub struct PostgresEventRepository {
     pub pool: sqlx::PgPool,
 }
 
-pub(crate) const LEGACY_BOOTSTRAP_VERSION: i64 = 20_261_112_032_541;
-
 /// Framework-owned PostgreSQL schema migrations.
 ///
 /// Applications apply these migrations to their PostgreSQL pool before using
@@ -1140,8 +1138,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let backend = PostgresBackend { pool: tenant };
-        backend.bootstrap_persistence().await.unwrap();
+        let backend = PostgresBackend::bootstrap(tenant, &MIGRATOR).await.unwrap();
         let store = StoreBuilder::<RecordedValues, _>::with_backend(backend)
             .build()
             .await
@@ -1164,11 +1161,14 @@ mod tests {
     async fn empty_search_path_schema_does_not_hide_an_existing_store(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let id = "existing".to_owned();
-        let store =
-            StoreBuilder::<RecordedValues, _>::with_backend(PostgresBackend { pool: pool.clone() })
-                .build()
-                .await
-                .unwrap();
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
+        let store = StoreBuilder::<RecordedValues, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
         store.send(&id, "first".to_owned()).await.unwrap();
         sqlx::query("CREATE SCHEMA empty_first")
             .execute(&pool)
@@ -1183,8 +1183,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let backend = PostgresBackend { pool: alternate };
-        backend.bootstrap_persistence().await.unwrap();
+        let backend = PostgresBackend::bootstrap(alternate, &MIGRATOR)
+            .await
+            .unwrap();
+
         let parallel: bool = sqlx::query_scalar("SELECT to_regclass('empty_first.events') IS NOT NULL OR to_regclass('empty_first._sqlx_migrations') IS NOT NULL")
             .fetch_one(&pool).await.unwrap();
         assert!(!parallel);
@@ -1204,97 +1206,12 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn non_feed_store_preserves_the_configured_schema(pool: PgPool) {
-        MIGRATOR.run(&pool).await.unwrap();
-        sqlx::raw_sql(
-            "CREATE SCHEMA tenant_fixture;
-             GRANT USAGE, CREATE ON SCHEMA tenant_fixture TO event_sorcery_feed_test;
-             REVOKE USAGE ON SCHEMA public FROM PUBLIC, event_sorcery_feed_test;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let options = pool
-            .connect_options()
-            .as_ref()
-            .clone()
-            .username("event_sorcery_feed_test")
-            .options([("search_path", "pg_catalog,tenant_fixture,public")]);
-        let tenant = sqlx::postgres::PgPoolOptions::new()
-            .connect_with(options)
-            .await
-            .unwrap();
-        let backend = PostgresBackend {
-            pool: tenant.clone(),
-        };
-        backend.bootstrap_persistence().await.unwrap();
-        sqlx::query("GRANT SELECT ON ALL TABLES IN SCHEMA tenant_fixture TO PUBLIC")
-            .execute(&tenant)
-            .await
-            .unwrap();
-        let tenant_versions: Vec<i64> = sqlx::query_scalar(
-            "SELECT version FROM tenant_fixture._sqlx_migrations ORDER BY version",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(tenant_versions, [super::LEGACY_BOOTSTRAP_VERSION]);
-        let public_versions: Vec<i64> =
-            sqlx::query_scalar("SELECT version FROM public._sqlx_migrations ORDER BY version")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(
-            public_versions,
-            MIGRATOR
-                .iter()
-                .map(|migration| migration.version)
-                .collect::<Vec<_>>()
-        );
-        let store = StoreBuilder::<RecordedValues, PostgresBackend>::with_backend(backend)
-            .build()
-            .await
-            .unwrap();
-        let id = "schema-bound".to_owned();
-        store
-            .send(&id, "stored in tenant".to_owned())
-            .await
-            .unwrap();
-        assert_eq!(
-            store.load(&id).await.unwrap().unwrap().values,
-            ["stored in tenant"]
-        );
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM tenant_fixture.events WHERE aggregate_id = $1",
-        )
-        .bind(&id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 1);
-        let repository = PostgresEventRepository {
-            pool: tenant.clone(),
-        };
-        let job = JobId::new();
-        repository
-            .enqueue(pending_job(job.clone(), "tenant-job", json!({}), 0))
-            .await
-            .unwrap();
-        let version: i64 = sqlx::query_scalar(
-            "SELECT version FROM tenant_fixture.job_queue_projection WHERE view_id = $1",
-        )
-        .bind(job.to_string())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(version, 1);
-        tenant.close().await;
-    }
-
-    #[sqlx::test(migrations = false)]
     async fn first_native_registration_preserves_a_preregistry_snapshot(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         let event_store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(
             backend.persistence_repo(CompactionPolicy::CompactAfterSnapshot),
             1,
@@ -1331,7 +1248,10 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn native_factory_guards_compactable_snapshots_without_mutation(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(
             backend.persistence_repo(CompactionPolicy::Retain),
             1,
@@ -2341,8 +2261,9 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn postgres_backend_enqueues_claims_and_renews(pool: PgPool) {
-        let backend = PostgresBackend { pool };
-        backend.bootstrap_persistence().await.unwrap();
+        let backend = PostgresBackend::bootstrap(pool, &MIGRATOR).await.unwrap();
+
+        MIGRATOR.run(backend.pool()).await.unwrap();
         let job_id = JobId::new();
         let job_key = job_id.to_string();
         let run_at = 1_700_000_000_000;
@@ -2377,7 +2298,7 @@ mod tests {
              ORDER BY e.sequence DESC LIMIT 1",
             job_key,
         )
-        .fetch_one(&backend.pool)
+        .fetch_one(backend.pool())
         .await
         .unwrap();
 
@@ -2389,7 +2310,7 @@ mod tests {
             "DELETE FROM job_queue_projection WHERE view_id = $1",
             job_key
         )
-        .execute(&backend.pool)
+        .execute(backend.pool())
         .await
         .unwrap();
 
@@ -2402,7 +2323,7 @@ mod tests {
             "SELECT version, lease_until FROM job_queue_projection WHERE view_id = $1",
             job_key,
         )
-        .fetch_one(&backend.pool)
+        .fetch_one(backend.pool())
         .await
         .unwrap();
 
@@ -2412,7 +2333,7 @@ mod tests {
         );
 
         sqlx::query!("ALTER TABLE job_queue_projection ADD CHECK (version < 4)")
-            .execute(&backend.pool)
+            .execute(backend.pool())
             .await
             .unwrap();
 
@@ -2433,7 +2354,7 @@ mod tests {
              FROM job_queue_projection WHERE view_id = $1",
             job_key,
         )
-        .fetch_one(&backend.pool)
+        .fetch_one(backend.pool())
         .await
         .unwrap();
 
@@ -2452,11 +2373,10 @@ mod tests {
             .await
             .unwrap();
 
-        let backend = PostgresBackend {
-            pool: writer_pool.clone(),
-        };
+        let backend = PostgresBackend::bootstrap(writer_pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
 
-        backend.bootstrap_persistence().await.unwrap();
         let runtime = JobRuntime::build(backend).await.unwrap();
         let job_id = JobId::new();
         let job_key = job_id.to_string();
@@ -2795,7 +2715,10 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         repository
             .enqueue(pending_job(
                 job_id.clone(),
@@ -2836,8 +2759,11 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn renewal_fence_reads_only_the_claim_and_stream_tail(pool: PgPool) {
-        let backend = PostgresBackend { pool: pool.clone() };
-        backend.bootstrap_persistence().await.unwrap();
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
+        MIGRATOR.run(backend.pool()).await.unwrap();
         let runtime = JobRuntime::build(backend).await.unwrap();
         let job_id = JobId::new();
 
@@ -3472,7 +3398,10 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn staged_queue_rebuild_restores_the_renewed_lease(pool: PgPool) {
         apply_migrations(&pool).await;
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let job = JobId::new();
         runtime
@@ -3509,8 +3438,11 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn upgrade_rebuilds_a_current_version_legacy_queue_row(pool: PgPool) {
-        let backend = PostgresBackend { pool: pool.clone() };
-        backend.bootstrap_persistence().await.unwrap();
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
+        MIGRATOR.run(backend.pool()).await.unwrap();
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let job_id = JobId::new();
 
@@ -3573,7 +3505,10 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         let run_at = 1_700_000_000_000_i64;
         let audit_deadline = run_at + 10_000;
         let renewed_deadline = run_at + 20_000;
@@ -3719,7 +3654,10 @@ mod tests {
     async fn queue_reconstructs_retried_deferred_and_terminal_jobs(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         let run_at = 1_700_000_000_000_i64;
         let retry_at = run_at + 30_000;
         let defer_at = retry_at + 60_000;
@@ -3832,7 +3770,10 @@ mod tests {
 
         MIGRATOR.run(&pool).await.unwrap();
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         let job_id = JobId::new();
         let job_key = job_id.to_string();
         let run_at = 1_700_000_000_000_i64;
@@ -3909,7 +3850,10 @@ mod tests {
     async fn queue_recovery_rolls_back_when_schema_registration_fails(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let backend = PostgresBackend { pool: pool.clone() };
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
         let job_id = JobId::new();
         let run_at = 1_700_000_000_000_i64;
         repository
@@ -4025,21 +3969,26 @@ mod tests {
             .connect_with((*pool.connect_options()).clone())
             .await
             .unwrap();
-        let recovery_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&singleton)
+
+        let backend = PostgresBackend::bootstrap(singleton, &MIGRATOR)
             .await
             .unwrap();
+
+        let recovery_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(backend.pool())
+            .await
+            .unwrap();
+
         let mut blocker = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(782341, 9)")
             .execute(&mut *blocker)
             .await
             .unwrap();
-        let backend = PostgresBackend { pool: singleton };
-        let recovering = backend.pool.clone();
+
+        let recovering = backend.clone();
         let recovering_id = job_id.clone();
-        let recovery = tokio::spawn(async move {
-            recover_job_queue_row(&PostgresBackend { pool: recovering }, &recovering_id).await
-        });
+        let recovery =
+            tokio::spawn(async move { recover_job_queue_row(&recovering, &recovering_id).await });
         timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
@@ -4071,7 +4020,7 @@ mod tests {
                         (SELECT COUNT(*) FROM events WHERE aggregate_type = 'job' AND aggregate_id = $1)",
             )
             .bind(job_id.to_string())
-            .fetch_one(&backend.pool),
+            .fetch_one(backend.pool()),
         )
         .await
         .expect("cancellation must release the recovery connection")

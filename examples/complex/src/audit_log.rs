@@ -49,7 +49,7 @@ mod tests {
 
     use sqlx::PgPool;
 
-    use event_sorcery::{EventBackend, SpyReactor, StoreBuilder};
+    use event_sorcery::{SpyReactor, StoreBuilder};
     use postgr_es::PostgresBackend;
 
     use super::*;
@@ -64,8 +64,10 @@ mod tests {
     async fn appends_one_entry_per_dispatched_event(pool: PgPool) {
         let log = Arc::new(AuditLog::new());
 
-        let backend = PostgresBackend { pool };
-        backend.bootstrap_persistence().await.unwrap();
+        let backend = PostgresBackend::bootstrap(pool, &postgr_es::MIGRATOR)
+            .await
+            .unwrap();
+
         let store = StoreBuilder::<Order, _>::with_backend(backend)
             .with(log.clone())
             .build()
@@ -102,8 +104,10 @@ mod tests {
     async fn spy_reactor_captures_dispatched_order_events(pool: PgPool) {
         let spy = SpyReactor::<Order>::new();
 
-        let backend = PostgresBackend { pool };
-        backend.bootstrap_persistence().await.unwrap();
+        let backend = PostgresBackend::bootstrap(pool, &postgr_es::MIGRATOR)
+            .await
+            .unwrap();
+
         let store = StoreBuilder::<Order, _>::with_backend(backend)
             .with(Arc::new(spy.clone()))
             .build()

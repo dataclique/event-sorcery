@@ -26,15 +26,16 @@ sqlite_es::MIGRATOR.run(&pool).await?;
 ```
 
 `MIGRATOR` embeds the [complete library schema](migrations/), including event
-history, snapshot checkpoints and the job queue projection; you can run it
-directly or via `SqliteBackend::bootstrap_persistence`. Create application view
-tables separately before building their stores. For isolated tests,
-`sqlite_es::testing::create_test_pool().await?` returns an in-memory pool with
-the library schema applied.
+history, snapshot checkpoints and the job queue projection. Applications can
+copy those migrations alongside their own view/projection tables and run
+`sqlx::migrate!`, or run `sqlite_es::MIGRATOR.run(&pool)` directly. For isolated
+tests, `sqlite_es::testing::create_test_pool().await?` returns an in-memory pool
+with the library schema applied.
 
 ## Choose the interface
 
-- For `EventSourced` entities, pass `sqlite_es::SqliteBackend { pool }` to
+- For `EventSourced` entities, pass
+  `sqlite_es::SqliteBackend::bootstrap(pool, &migrator).await?` to
   `StoreBuilder::with_backend`. See
   [building the store](../../docs/cqrs.md#build-the-store).
 - For a `cqrs_es::Aggregate` implementation, `sqlite_es::sqlite_cqrs` accepts
@@ -70,7 +71,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
 );
 ```
 
-SQLite serializes writers at the database level, uses `?` parameter placeholders,
-and defaults to `SERIALIZABLE` isolation. See
+SQLite serializes writers at the database level, uses `?` parameter
+placeholders, and defaults to `SERIALIZABLE` isolation. See
 [SQLite busy-retry notes](../../docs/sqlx.md#sqlite_busy-vs-sqlite_busy_snapshot)
 before wrapping an idempotent reactor in `sqlite_es::RetryOnBusy`.

@@ -196,7 +196,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let registry = test_store::<SchemaRegistry, _>(&SqliteBackend { pool: pool.clone() });
+        let registry = test_store::<SchemaRegistry, _>(
+            &SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+                .await
+                .unwrap(),
+        );
         registry
             .send(
                 &"not-the-registry".to_owned(),
@@ -205,7 +209,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let other = test_store::<CompactableWidget, _>(&SqliteBackend { pool: pool.clone() });
+        let other = test_store::<CompactableWidget, _>(
+            &SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+                .await
+                .unwrap(),
+        );
         other
             .send(&SCHEMA_REGISTRY_ID.to_owned(), ())
             .await
@@ -305,8 +313,11 @@ mod tests {
         expected_suffix: &[i64],
     ) {
         let pool = crate::testing::create_test_pool().await.unwrap();
-        let store =
-            test_store::<CompactableWidget<WINDOWED>, _>(&SqliteBackend { pool: pool.clone() });
+        let store = test_store::<CompactableWidget<WINDOWED>, _>(
+            &SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+                .await
+                .unwrap(),
+        );
         let id = "legacy-widget".to_string();
         for _ in 0..commands {
             store.send(&id, ()).await.unwrap();

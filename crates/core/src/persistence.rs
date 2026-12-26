@@ -21,8 +21,7 @@ use crate::{
 /// Storage required to execute, reconcile, and reload native aggregates.
 ///
 /// Repositories must atomically persist command events, snapshots and dispatched
-/// jobs. Bootstrap applies library-owned migrations; it does not reconcile an
-/// entity's schema or start workers. Callers invoke bootstrap explicitly.
+/// jobs. Applications apply SQL migrations directly with `sqlx::migrate!`.
 ///
 /// ```
 /// use event_sorcery_core::*;
@@ -31,12 +30,6 @@ use crate::{
 ///     let _builder = StoreBuilder::<SchemaRegistry, Backend>::with_backend(backend);
 ///
 ///     let _store: Option<Store<SchemaRegistry, Backend>> = None;
-/// }
-///
-/// async fn bootstrap<Backend: EventBackend>(
-///     backend: &Backend,
-/// ) -> Result<(), Backend::BootstrapError> {
-///     backend.bootstrap_persistence().await
 /// }
 /// ```
 pub trait EventBackend: Clone + Send + Sync + 'static {
@@ -54,9 +47,6 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
 
     /// Native SQLx encoding contract accepted by typed column filters.
     type Database: sqlx::Database;
-
-    /// Failure while applying library-owned storage migrations.
-    type BootstrapError: std::error::Error + Send + Sync + 'static;
 
     /// Constructs a repository honoring the entity's retention policy.
     fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo;
@@ -134,11 +124,6 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
     fn is_retryable_view_error(_error: &(dyn std::error::Error + 'static)) -> bool {
         false
     }
-
-    /// Applies library-owned migrations without changing existing data.
-    fn bootstrap_persistence(
-        &self,
-    ) -> impl Future<Output = Result<(), Self::BootstrapError>> + Send;
 
     /// Returns the highest globally visible event position, or `None` when empty.
     fn event_head(&self)

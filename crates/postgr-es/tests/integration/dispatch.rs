@@ -14,8 +14,8 @@ use tokio::{sync::Notify, time::timeout};
 
 use event_sorcery::{
     Clock, CompactionPolicy, DispatchEvent, DispatchOutcome, DispatchRefused, DispatchReplay,
-    DispatchedJob, Effect, EventBackend, EventSourced, Job, JobContext, JobFailure, JobId,
-    JobOutcome, JobRuntime, JobStatus, Nil, WorkerConfig, fx, jobs, worker,
+    DispatchedJob, Effect, EventSourced, Job, JobContext, JobFailure, JobId, JobOutcome,
+    JobRuntime, JobStatus, Nil, WorkerConfig, fx, jobs, worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -172,8 +172,9 @@ impl Job for SubmitRequest {
 
 #[sqlx::test(migrations = false)]
 async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict(pool: PgPool) {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
     let original = JobRuntime::build(backend.clone()).await.unwrap();
     let origin = original.store::<Request>().build().await.unwrap();
     let origin_id = 7;

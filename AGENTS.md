@@ -70,13 +70,21 @@ way without leaking private types or duplicating domain logic.
 - Use checked arithmetic in event handlers and projections. Return an error if a
   calculation or conversion exceeds its range or loses precision. Never clamp,
   saturate or substitute a fallback value.
+- The event store (`events`) is the sole source of truth. Never introduce
+  mutable, configuration, or metadata/registry SQL tables outside the event
+  store (such as `projection_registry` or `projection_configuration`). Only
+  `events`, `snapshots`, and rebuildable `_view` / `_projection` tables may
+  exist.
 - Name projection tables with `_projection`. Simple materialized views may use
   `_view`. Enforce consistent state with database constraints. Use views or
   generated columns rather than independently storing computable values.
 - Generate migrations with `sqlx migrate add <name>` from the owning crate.
   Never hand-create migration files or alter the `events` table after its
-  initial migration. Its schema is a public contract. Consumers must apply their
-  own view migrations alongside the backend migrations.
+  initial migration. Its schema is a public contract. Consumers apply migrations
+  through `PostgresBackend::bootstrap(pool, migrator)` /
+  `SqliteBackend::bootstrap(pool, migrator)` using a single `migrations/`
+  directory containing the backend schema alongside their view/projection
+  tables.
 - Keep the canonical SQLite migrations in
   [the adapter crate](crates/sqlite-es/migrations/), not the workspace root.
   Crane vendors crate directories, so `sqlx::migrate!` must resolve from there.

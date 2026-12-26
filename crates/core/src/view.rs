@@ -984,8 +984,6 @@ pub(crate) mod tests {
 
         type Database = sqlx::Any;
 
-        type BootstrapError = Never;
-
         fn persistence_repo(&self, _policy: CompactionPolicy) -> Self::PersistenceRepo {
             StubEventRepo(|_| Ok(()))
         }
@@ -1029,12 +1027,6 @@ pub(crate) mod tests {
         where
             Entity: EventSourced<Materialized = Table>,
         {
-            ready(Ok(()))
-        }
-
-        fn bootstrap_persistence(
-            &self,
-        ) -> impl Future<Output = Result<(), Self::BootstrapError>> + Send {
             ready(Ok(()))
         }
 
@@ -1162,8 +1154,6 @@ pub(crate) mod tests {
 
         type Database = sqlx::Any;
 
-        type BootstrapError = Never;
-
         fn persistence_repo(&self, _policy: CompactionPolicy) -> Self::PersistenceRepo {
             StubEventRepo(|_| Ok(()))
         }
@@ -1207,12 +1197,6 @@ pub(crate) mod tests {
         where
             Entity: EventSourced<Materialized = Table>,
         {
-            ready(Ok(()))
-        }
-
-        fn bootstrap_persistence(
-            &self,
-        ) -> impl Future<Output = Result<(), Self::BootstrapError>> + Send {
             ready(Ok(()))
         }
 
@@ -1415,8 +1399,6 @@ pub(crate) mod tests {
 
         type Database = sqlx::Any;
 
-        type BootstrapError = Never;
-
         fn persistence_repo(&self, _policy: CompactionPolicy) -> Self::PersistenceRepo {
             StubEventRepo(|_| Ok(()))
         }
@@ -1478,12 +1460,6 @@ pub(crate) mod tests {
 
         fn is_retryable_view_error(error: &(dyn std::error::Error + 'static)) -> bool {
             matches!(error.downcast_ref::<PersistenceError>(), Some(PersistenceError::ConnectionError(source)) if matches!(source.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(database)) if database.try_downcast_ref::<TestBusyDatabaseError>().is_some()))
-        }
-
-        fn bootstrap_persistence(
-            &self,
-        ) -> impl Future<Output = Result<(), Self::BootstrapError>> + Send {
-            ready(Ok(()))
         }
 
         fn event_head(
