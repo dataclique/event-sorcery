@@ -177,11 +177,9 @@ not execute the job's external effects.
 ### Queue recovery contract
 
 The `job` event stream is authoritative; `job_queue_projection` is derived
-state. The adapter's PostgreSQL conformance tests exercise the library-owned job
-fold through native projection recovery and indexed reads, without starting a
-worker. The tests use the same indexed `find` contract as other native
-projections: they locate a recovered claim by `status`, `run_at`, and the
-recorded `lease_until` deadline. Both time fields use Unix milliseconds.
+state. The PostgreSQL conformance tests recover missing queue rows from retained
+job events without starting a worker. They load the recovered state by job ID
+and verify that replay restores the recorded lease deadline.
 
 When catch-up or rebuild replays a claimed job, it restores `lease_until` from
 `JobClaimed` and any subsequent `JobLeaseRenewed` events for that claim. This
@@ -245,7 +243,7 @@ holding the migration advisory lock to the pool.
 
 Existing bootstrap error handlers should match `PostgresBackendError::Migration`
 instead of `sqlx::Error::Migrate`. The inner `sqlx::migrate::MigrateError` is
-unchanged. Import `PersistenceBackend` to call the method:
+unchanged. Import `EventBackend` to call the method:
 
 ```rust,ignore
 use event_sorcery::EventBackend;

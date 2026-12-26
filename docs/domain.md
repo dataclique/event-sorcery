@@ -31,8 +31,8 @@ storage and execution guarantees.
 - **Event store**: the authoritative history in the SQLite or PostgreSQL
   `events` table. The sequence orders events within one stream. Comparing
   sequence numbers from different streams does not establish commit order.
-- **Persistence backend**: `PersistenceBackend` supplies repository access and
-  explicit library storage setup. `EventBackend` also supports durable jobs. The
+- **Persistence backend**: `EventBackend` supplies repository access and
+  explicit library storage setup. `PersistenceBackend` extends it with durable jobs. The
   native adapters are `sqlite-es` and `postgr-es`.
 - **Store**: `Store<Entity, Backend>` sends commands to typed IDs.
   `StoreBuilder` connects the backend, materialized view and reactors at

@@ -66,7 +66,7 @@ const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
 Choose `sqlite_es::SqliteBackend` or `postgr_es::PostgresBackend` and supply its
 SQLx pool. For file-backed SQLite, use
 [WAL, full synchronous writes and a busy timeout of at least five seconds](../crates/sqlite-es/README.md#storage-setup).
-Prepare library storage with `PersistenceBackend::bootstrap_persistence` or the
+Prepare library storage with `EventBackend::bootstrap_persistence` or the
 adapter's complete migration set. Applications supply their own view tables.
 Build one store per entity type at startup and share it. Only the reactors
 attached to the store handling a command see that dispatch.

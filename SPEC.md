@@ -192,8 +192,10 @@ Ordinary effectful reactors MUST NOT be replayed during reconstruction.
 
 #### Feed read contract
 
-`PersistenceBackend` owns committed-feed reads alongside event and view
-persistence:
+The following signatures specify the required committed-feed contract, not
+methods available in the current release. `EventBackend` currently exposes
+`event_head` and `read_events` over `EventPosition`. Those methods do not
+provide generation-scoped references or detect missing history.
 
 ```rust,ignore
 pub trait PersistenceBackend: Clone + Send + Sync + 'static {
@@ -633,7 +635,7 @@ JSON round-trip validation, and row-fence progression. Each concrete backend
 projection adapter binds a registered instance, verifies registration and
 configuration inputs, and drives `ReplayDriver` against its feed and checkpoint
 storage without separate adapter or registry-reader traits.
-`postgr_es::PostgresProjectionAdapter` currently exposes `load`, `catch_up`, and
+`postgr_es::projection_checkpoint::PostgresProjectionAdapter` currently exposes `load`, `catch_up`, and
 `rebuild`; `rebuild_with` and store-scoped `inspect_instance` remain
 specification requirements awaiting concrete adapter implementation.
 
@@ -1088,7 +1090,7 @@ decision based on the native engine first.
 | Domain event and command types                     | MUST NOT           | MUST             |
 | Domain payload codecs                              | MUST NOT           | MUST             |
 | Pure aggregate folds and handlers                  | MUST NOT           | MUST             |
-| Job `perform` and `check` bodies    | MUST NOT           | MUST             |
+| Job `perform` and `check` bodies                   | MUST NOT           | MUST             |
 | Language-native iteration and supervision adapters | MUST NOT           | MAY              |
 
 Calling an engine operation and interpreting its typed result is binding work.
@@ -1435,4 +1437,3 @@ regressions. Benchmark results are release evidence, not git hooks.
 - ABI version and deterministic codec conformance pass in both languages;
 - Rust and Haskell behavioral, integration, Nix, and benchmark suites pass; and
 - all open pull-request feedback is addressed.
-
