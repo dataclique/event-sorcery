@@ -1105,8 +1105,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn unreadable_verdict_envelopes_cannot_settle_a_claim() {
+    #[test]
+    fn unreadable_verdict_envelopes_cannot_settle_a_claim() {
         use Route::{Entity, Independent};
 
         for stage in [Entity, Independent] {
@@ -1117,7 +1117,7 @@ mod tests {
             };
 
             assert!(matches!(
-                state.transition(record).await,
+                state.transition(record),
                 Err(JobError::InvalidVerdict(_))
             ));
         }
@@ -1348,15 +1348,13 @@ mod tests {
         assert_eq!(remaining.len(), 0);
     }
 
-    #[tokio::test]
-    async fn transition_fences_a_foreign_claim_and_succeeds_for_the_owner() {
+    #[test]
+    fn transition_fences_a_foreign_claim_and_succeeds_for_the_owner() {
         let state = claimed("claim-a", 1);
 
-        let fenced = state
-            .transition(JobCommand::Succeed {
-                claim_id: ClaimId("claim-b".to_string()),
-            })
-            .await;
+        let fenced = state.transition(JobCommand::Succeed {
+            claim_id: ClaimId("claim-b".to_string()),
+        });
 
         assert!(matches!(fenced, Err(JobError::Fenced)));
 
@@ -1364,7 +1362,6 @@ mod tests {
             .transition(JobCommand::Succeed {
                 claim_id: ClaimId("claim-a".to_string()),
             })
-            .await
             .unwrap();
 
         let event_sorcery_core::Effect::Events(events) = owned else {
@@ -1402,8 +1399,8 @@ mod tests {
         assert!(matches!(reclaim(Route::for_standalone), Claim { .. }));
     }
 
-    #[tokio::test]
-    async fn exhausted_entity_claims_only_deliver_the_same_abandonment() {
+    #[test]
+    fn exhausted_entity_claims_only_deliver_the_same_abandonment() {
         use Route::{Delivery, Entity};
 
         let state = routed_claim(Entity, 0);
@@ -1454,7 +1451,7 @@ mod tests {
             };
 
             assert!(matches!(
-                current.transition(contradictory).await,
+                current.transition(contradictory),
                 Err(JobError::UnsupportedSettlement)
             ));
             payload = checkpoint;

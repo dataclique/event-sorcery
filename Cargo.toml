@@ -90,7 +90,6 @@ event-sorcery-core.workspace = true
 event-sorcery-job = { workspace = true, optional = true }
 
 [dev-dependencies]
-async-trait.workspace = true
 cqrs-es.workspace = true
 serde.workspace = true
 serde_json.workspace = true

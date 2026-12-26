@@ -80,7 +80,6 @@ impl From<DispatchReplay> for RequestError {
     }
 }
 
-#[async_trait::async_trait]
 impl EventSourced for Request {
     type Id = u64;
     type Error = RequestError;
@@ -107,14 +106,14 @@ impl EventSourced for Request {
         Ok(Some(Self { submission }))
     }
 
-    async fn initialize(command: RequestCommand) -> Result<Effect<Self>, RequestError> {
+    fn initialize(command: RequestCommand) -> Result<Effect<Self>, RequestError> {
         match command {
             RequestCommand::Submit(job) => fx(job),
             RequestCommand::Settle(_) => Err(DispatchRefused::OutcomeMismatch.into()),
         }
     }
 
-    async fn transition(&self, command: RequestCommand) -> Result<Effect<Self>, RequestError> {
+    fn transition(&self, command: RequestCommand) -> Result<Effect<Self>, RequestError> {
         match command {
             RequestCommand::Submit(job) => fx(self.submission.dispatch(job)?),
             RequestCommand::Settle(outcome) => fx(self.submission.settle(outcome)?),

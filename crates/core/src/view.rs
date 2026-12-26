@@ -770,7 +770,6 @@ impl<Entity: EventSourced, Backend: EventBackend> MaterializedView<Entity, Backe
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use async_trait::async_trait;
     use cqrs_es::persist::{
         PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent,
         SerializedSnapshot, ViewContext, ViewRepository,
@@ -804,7 +803,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[async_trait]
     impl EventSourced for TestEntity {
         type Id = String;
         type Error = Never;
@@ -829,11 +827,11 @@ pub(crate) mod tests {
             Ok(Some(entity.clone()))
         }
 
-        async fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
+        fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
             uneventful()
         }
 
-        async fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
+        fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
             uneventful()
         }
     }
@@ -1900,7 +1898,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[async_trait]
     impl EventSourced for Counter {
         type Id = String;
         type Error = Never;
@@ -1931,11 +1928,11 @@ pub(crate) mod tests {
             }
         }
 
-        async fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
+        fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
             uneventful()
         }
 
-        async fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
+        fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
             uneventful()
         }
     }

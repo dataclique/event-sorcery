@@ -21,7 +21,6 @@
 //!
 //! [`SCHEMA_VERSION`]: crate::EventSourced::SCHEMA_VERSION
 
-use async_trait::async_trait;
 use cqrs_es::persist::{PersistedEventRepository, PersistedEventStore, PersistenceError};
 use cqrs_es::{AggregateError, CqrsFramework};
 use serde::{Deserialize, Serialize};
@@ -131,7 +130,6 @@ pub enum SchemaRegistryCommand {
     Register { name: String, version: u64 },
 }
 
-#[async_trait]
 impl EventSourced for SchemaRegistry {
     type Id = String;
     type Error = Never;
@@ -160,7 +158,7 @@ impl EventSourced for SchemaRegistry {
         Ok(Some(new_state))
     }
 
-    async fn initialize(command: Self::Command) -> Result<Effect<Self>, Self::Error> {
+    fn initialize(command: Self::Command) -> Result<Effect<Self>, Self::Error> {
         let SchemaRegistryCommand::Register { name, version } = command;
         Ok(Effect::Events(vec![SchemaRegistryEvent::VersionUpdated {
             name,
@@ -168,7 +166,7 @@ impl EventSourced for SchemaRegistry {
         }]))
     }
 
-    async fn transition(&self, command: Self::Command) -> Result<Effect<Self>, Self::Error> {
+    fn transition(&self, command: Self::Command) -> Result<Effect<Self>, Self::Error> {
         let SchemaRegistryCommand::Register { name, version } = command;
         if self.version_of(&name) == Some(version) {
             uneventful()

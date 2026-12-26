@@ -23,7 +23,6 @@ pub async fn create_test_pool() -> Result<Pool<Sqlite>, sqlx::Error> {
 }
 #[cfg(test)]
 pub(crate) mod snapshot_fixture {
-    use async_trait::async_trait;
     use cqrs_es::DomainEvent;
     use serde::{Deserialize, Serialize};
     use sqlx::SqlitePool;
@@ -50,7 +49,6 @@ pub(crate) mod snapshot_fixture {
         }
     }
 
-    #[async_trait]
     impl<const ORDER: bool> EventSourced for Invoice<ORDER> {
         type Id = String;
         type Error = Never;
@@ -73,12 +71,12 @@ pub(crate) mod snapshot_fixture {
             Ok(Some(Self))
         }
 
-        async fn initialize((): ()) -> Result<Effect<Self>, Never> {
+        fn initialize((): ()) -> Result<Effect<Self>, Never> {
             Ok(Effect::Events(vec![InvoiceEvent::Recorded]))
         }
 
-        async fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
-            Self::initialize(()).await
+        fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
+            Self::initialize(())
         }
     }
 

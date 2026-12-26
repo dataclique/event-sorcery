@@ -1308,6 +1308,12 @@ migration. This is a Rust source-compatibility change, not a change to persisted
 data, the C ABI, or runtime choices. Test-only const-generic defaults remain
 permitted.
 
+`EventSourced::initialize` and `EventSourced::transition` MUST return
+`Result<Effect<Self>, Self::Error>` synchronously. Handlers MUST use the command
+and entity state to decide the outcome. They MUST NOT perform external actions.
+Pass observations on the command and request durable work with `Effect::Dispatch`.
+`Store::send` remains asynchronous.
+
 The Apalis adapter and foreign bindings share the ordinary claim and
 settlement operations. The facade does not yet export the additional
 operations for [routed jobs](#routed-jobs).

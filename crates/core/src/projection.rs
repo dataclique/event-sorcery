@@ -569,7 +569,6 @@ mod tests {
     #[error("counter overflow")]
     struct Overflow;
 
-    #[async_trait::async_trait]
     impl EventSourced for Counter {
         type Id = String;
         type Error = Overflow;
@@ -597,14 +596,14 @@ mod tests {
             }))
         }
 
-        async fn initialize(_: ()) -> Result<Effect<Self>, Overflow> {
+        fn initialize((): ()) -> Result<Effect<Self>, Overflow> {
             Ok(Effect::Events(vec![
                 CounterEvent::Added(3),
                 CounterEvent::Added(4),
             ]))
         }
 
-        async fn transition(&self, _: ()) -> Result<Effect<Self>, Overflow> {
+        fn transition(&self, (): ()) -> Result<Effect<Self>, Overflow> {
             Ok(Effect::Events(vec![]))
         }
     }

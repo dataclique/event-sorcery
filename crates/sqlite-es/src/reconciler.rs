@@ -129,7 +129,6 @@ impl Reconciler {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
     use serde::{Deserialize, Serialize};
     use serde_json::json;
     use sqlx::SqlitePool;
@@ -246,7 +245,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl<const WINDOWED: bool> EventSourced for CompactableWidget<WINDOWED> {
         type Id = String;
         type Error = Never;
@@ -273,11 +271,11 @@ mod tests {
             Ok(Some(Self))
         }
 
-        async fn initialize(_command: Self::Command) -> Result<Effect<Self>, Never> {
+        fn initialize(_command: Self::Command) -> Result<Effect<Self>, Never> {
             Ok(Effect::Events(vec![CompactableEvent::Created]))
         }
 
-        async fn transition(&self, _command: Self::Command) -> Result<Effect<Self>, Never> {
+        fn transition(&self, _command: Self::Command) -> Result<Effect<Self>, Never> {
             Ok(Effect::Events(vec![CompactableEvent::Created]))
         }
     }

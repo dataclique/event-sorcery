@@ -116,7 +116,6 @@ impl cqrs_es::DomainEvent for BenchEvent {
     }
 }
 
-#[async_trait::async_trait]
 impl EventSourced for BenchEntity {
     type Id = u64;
     type Error = BenchError;
@@ -146,12 +145,12 @@ impl EventSourced for BenchEntity {
             .map(|work| Self { work }))
     }
 
-    async fn initialize(command: BenchCommand) -> Result<Effect<Self>, BenchError> {
+    fn initialize(command: BenchCommand) -> Result<Effect<Self>, BenchError> {
         let BenchCommand::Settle(_) = command;
         fx(BenchError::Refused(DispatchRefused::OutcomeMismatch))
     }
 
-    async fn transition(&self, command: BenchCommand) -> Result<Effect<Self>, BenchError> {
+    fn transition(&self, command: BenchCommand) -> Result<Effect<Self>, BenchError> {
         let BenchCommand::Settle(outcome) = command;
         fx(self.work.settle(outcome)?)
     }

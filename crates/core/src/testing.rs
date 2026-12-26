@@ -390,7 +390,6 @@ impl<Entity: EventSourced> TestStore<Entity> {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
     use cqrs_es::DomainEvent;
     use serde::{Deserialize, Serialize};
 
@@ -441,7 +440,6 @@ mod tests {
         Increment,
     }
 
-    #[async_trait]
     impl EventSourced for Counter {
         type Id = String;
         type Error = CounterError;
@@ -479,7 +477,7 @@ mod tests {
             }
         }
 
-        async fn initialize(command: CounterCommand) -> Result<Effect<Self>, CounterError> {
+        fn initialize(command: CounterCommand) -> Result<Effect<Self>, CounterError> {
             match command {
                 CounterCommand::Create { initial } => {
                     Ok(Effect::Events(vec![CounterEvent::Created { initial }]))
@@ -488,7 +486,7 @@ mod tests {
             }
         }
 
-        async fn transition(&self, command: CounterCommand) -> Result<Effect<Self>, CounterError> {
+        fn transition(&self, command: CounterCommand) -> Result<Effect<Self>, CounterError> {
             match command {
                 CounterCommand::Create { .. } => uneventful(),
                 CounterCommand::Increment => Ok(Effect::Events(vec![CounterEvent::Incremented])),

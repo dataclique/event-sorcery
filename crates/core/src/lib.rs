@@ -17,7 +17,6 @@ mod testing;
 mod view;
 mod wire;
 
-use async_trait::async_trait;
 pub use cqrs_es::AggregateError;
 use cqrs_es::CqrsFramework;
 pub use cqrs_es::DomainEvent;
@@ -77,7 +76,10 @@ pub use wire::test_store;
 pub use wire::{StoreBuilder, load_entity, send_command};
 
 /// The core abstraction for event-sourced domain entities.
-#[async_trait]
+///
+/// Command handlers decide synchronously from the command and entity state. Pass observations
+/// on the command and return [`Effect::Dispatch`] for external work. The store commits the
+/// dispatch event and job together before a worker runs it.
 pub trait EventSourced:
     Clone + Debug + Send + Sync + Sized + Serialize + DeserializeOwned + 'static
 {
@@ -117,10 +119,10 @@ pub trait EventSourced:
     fn evolve(entity: &Self, event: &Self::Event) -> Result<Option<Self>, Self::Error>;
 
     /// Handle a command when the entity doesn't exist yet.
-    async fn initialize(command: Self::Command) -> Result<Effect<Self>, Self::Error>;
+    fn initialize(command: Self::Command) -> Result<Effect<Self>, Self::Error>;
 
     /// Handle a command against existing state.
-    async fn transition(&self, command: Self::Command) -> Result<Effect<Self>, Self::Error>;
+    fn transition(&self, command: Self::Command) -> Result<Effect<Self>, Self::Error>;
 }
 
 /// Type-safe command dispatch for an event-sourced entity.

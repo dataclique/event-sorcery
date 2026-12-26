@@ -42,9 +42,16 @@ methods:
 | Command | `initialize(command)` | `transition(&self, command)` |
 | Event   | `originate(event)`    | `evolve(entity, event)`      |
 
-Command handlers decide what should happen. Event application reconstructs
-state, including during replay. Put observations such as the current time on the
-command and persist them in events if the fold needs them later.
+Command handlers return `Result<Effect<Self>, Self::Error>` synchronously.
+Pass observations such as the current time on the command. Persist them in
+events if the fold needs them during replay. Return a dispatch for external
+work: placing an order inside a handler could leave a live order behind if the
+commit fails.
+
+When migrating an existing entity, remove `#[async_trait]` from its
+`EventSourced` implementation and `async` from both handlers. For example,
+replace `Self::default().transition(command).await` with
+`Self::default().transition(command)`. Keep `.await` on `Store::send`.
 
 Choose a typed `Id`, a stable `AGGREGATE_TYPE`, a `SCHEMA_VERSION`, a
 `SNAPSHOT_SIZE` and a `COMPACTION_POLICY`. Declare allowed jobs with

@@ -1,6 +1,5 @@
 // Consumer fixtures isolate configuration requirements from unrelated trait boilerplate.
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 use std::num::ParseIntError;
@@ -49,7 +48,6 @@ impl DomainEvent for ConfigurationEvent {
 
 macro_rules! entity_configuration {
     ($($configuration:item)*) => {
-        #[async_trait]
         impl EventSourced for ConfigurationEntity {
             type Id = ConfigurationId;
             type Error = Never;
@@ -72,11 +70,11 @@ macro_rules! entity_configuration {
                 Ok(Some(Self))
             }
 
-            async fn initialize(_command: ()) -> Result<Effect<Self>, Self::Error> {
+            fn initialize(_command: ()) -> Result<Effect<Self>, Self::Error> {
                 Ok(Effect::Events(Vec::new()))
             }
 
-            async fn transition(&self, _command: ()) -> Result<Effect<Self>, Self::Error> {
+            fn transition(&self, _command: ()) -> Result<Effect<Self>, Self::Error> {
                 Ok(Effect::Events(Vec::new()))
             }
         }
