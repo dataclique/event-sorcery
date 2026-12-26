@@ -143,7 +143,7 @@ library migrations first. The repository commits the enqueue event and initial
 queue row in one transaction.
 
 The routing key identifies which job implementation should handle the payload.
-For a Rust `StandaloneJob`, it must match that implementation's `KIND` (for
+For a Rust `Job`, it must match that implementation's `KIND` (for
 example, `"send-email"`). It is persisted in job history and used by workers to
 select jobs. It is not the job instance's `JobId` or a worker name. This erased
 entry point cannot check that the payload matches the job implementation or that
@@ -153,18 +153,18 @@ a worker is registered for the key.
 use cqrs_es::persist::PersistenceError;
 use sqlx::PgPool;
 
-use event_sorcery::{JobId, StandaloneJob, job_seed};
+use event_sorcery::{Job, JobId, pending_job};
 use postgr_es::PostgresEventRepository;
 
-async fn enqueue_job<Job: StandaloneJob>(
+async fn enqueue_job<J: Job>(
     pool: PgPool,
     job_id: JobId,
-    job: Job,
+    job: J,
     run_at_ms: i64,
 ) -> Result<(), PersistenceError> {
     let payload = serde_json::to_value(job)?;
     PostgresEventRepository { pool }
-        .enqueue(job_seed(job_id, Job::KIND, payload, run_at_ms))
+        .enqueue(pending_job(job_id, J::KIND, payload, run_at_ms))
         .await
 }
 ```
@@ -206,7 +206,7 @@ recorded deadline; an expired claim can be reclaimed.
 ### Run a worker
 
 After applying the library and application migrations, build one job runtime and
-share it across workers. For example, if `SendEmail` implements `StandaloneJob`
+share it across workers. For example, if `SendEmail` implements `Job`
 and `email_client` is its input:
 
 ```rust,ignore

@@ -29,7 +29,7 @@ use event_sorcery::{
     JobLeaseResult, JobRuntime, JobRuntimeError, JobSettlementResult, JobStoreError,
     OpaqueCommitRequest, OpaqueProposedEvent, OpaqueStoredEvent, PendingJob, ReconcileError,
     SchemaReconciliation, SchemaTarget, StreamIdentity, WorkerName, decode_opaque_payload,
-    encode_opaque_payload, job_seed,
+    encode_opaque_payload, pending_job,
 };
 use sqlite_es::{Engine, SnapshotWrite, SqliteBackend, SqliteJobError};
 
@@ -467,7 +467,7 @@ pub unsafe extern "C" fn es_commit_with_job(
             &lease.inner,
             parts,
             expected,
-            Some(job_seed(job_id, kind, payload, run_at_ms)),
+            Some(pending_job(job_id, kind, payload, run_at_ms)),
         )
     })
 }

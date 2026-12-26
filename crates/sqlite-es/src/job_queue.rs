@@ -396,7 +396,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use event_sorcery::{
-        JobClaimResult, JobId, JobKind, JobLeaseResult, JobRuntime, WorkerName, job_seed,
+        JobClaimResult, JobId, JobKind, JobLeaseResult, JobRuntime, WorkerName, pending_job,
     };
 
     use super::{
@@ -492,7 +492,7 @@ mod tests {
         let pool = create_test_pool().await.unwrap();
         let job_id = JobId::new();
         let id = job_id.to_string();
-        let existing = job_seed(
+        let existing = pending_job(
             job_id.clone(),
             "fixture",
             serde_json::json!({"value": "existing"}),
@@ -509,7 +509,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let replacement = job_seed(job_id, "fixture", serde_json::json!({"value": "new"}), 0);
+        let replacement = pending_job(job_id, "fixture", serde_json::json!({"value": "new"}), 0);
 
         let error = enqueue_job(
             &pool,
@@ -543,7 +543,7 @@ mod tests {
         let pool = create_test_pool().await.unwrap();
         let target = JobId::new();
         let other = JobId::new();
-        let seed = job_seed(target.clone(), "fixture", serde_json::json!({}), 0);
+        let seed = pending_job(target.clone(), "fixture", serde_json::json!({}), 0);
         let initial_event = seed.event().unwrap();
         let initial_payload = seed.queue_payload().unwrap();
         enqueue_job(&pool, initial_event.clone(), initial_payload.clone())

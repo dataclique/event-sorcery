@@ -1,6 +1,6 @@
 //! Facade crate for event-sorcery.
 //!
-//! Re-exports [`event_sorcery_core`] by default and [`event_sorcery_jobs`] when
+//! Re-exports [`event_sorcery_core`] by default and [`event_sorcery_job`] when
 //! the `jobs` feature (enabled by default) is active. Entity-only consumers can
 //! disable default features to avoid pulling in Apalis and worker dependencies.
 
@@ -39,7 +39,7 @@ pub use event_sorcery_job::{
     JobRuntimeError, JobScheduleError, JobSettlement, JobSettlementFoldError, JobSettlementResult,
     JobStatus, JobStoreError, LeaseRenewal, LoadError, OriginDeliveryError, PersistenceBackend,
     PreparedJobRenewal, Settled, SettledFailure, WorkerConfig, WorkerName, WorkerSettlementError,
-    fx, fx_marker, job_seed, jobs, kickoff, plan_job_renewal, worker,
+    fx, fx_marker, jobs, kickoff, pending_job, plan_job_renewal, worker,
 };
 
 #[cfg(all(feature = "jobs", any(test, feature = "test-support")))]

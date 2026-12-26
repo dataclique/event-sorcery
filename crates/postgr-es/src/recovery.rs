@@ -17,7 +17,7 @@ use event_sorcery::{
 };
 
 use crate::event_repository::storage_table;
-use crate::projection_recovery::{PostgresMaterializedViewRecovery, snapshot_histories};
+use crate::view_recovery::{PostgresMaterializedViewRecovery, snapshot_histories};
 use crate::{PostgresEventRepository, UnknownCommitOutcome, storage_schema};
 
 pub(crate) struct PostgresRecovery<Entity: EventSourced> {

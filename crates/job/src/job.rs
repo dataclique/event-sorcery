@@ -893,7 +893,7 @@ pub(crate) fn enqueued_event(request: &EnqueueRequest) -> Result<SerializedEvent
 
 /// Builds the seed `job_queue_projection` projection payload (version 1) for an enqueue:
 /// `Lifecycle::Live(Pending)`.
-pub(crate) fn pending_seed_payload(request: &EnqueueRequest) -> Result<String, JobStoreError> {
+pub(crate) fn pending_job_payload(request: &EnqueueRequest) -> Result<String, JobStoreError> {
     let payload = encode_live_lifecycle(&JobState::Pending {
         route: request.route.clone(),
         kind: request.kind.clone(),
@@ -950,7 +950,7 @@ pub(crate) fn stage_intent(
         Ok(PendingJob::from_builder(stream, move || {
             Ok(PreparedJob::new(
                 enqueued_event(&request)?,
-                pending_seed_payload(&request)?,
+                pending_job_payload(&request)?,
             ))
         }))
     })
@@ -1099,7 +1099,7 @@ mod tests {
             };
 
             assert!(matches!(
-                pending_seed_payload(&seed),
+                pending_job_payload(&seed),
                 Err(JobStoreError::Encode(_))
             ));
         }

@@ -844,7 +844,7 @@ async fn runtime_facade_reports_a_refused_settlement_as_terminal() {
     // A stray `Enqueued` on an already-claimed stream is an event the job
     // entity cannot evolve, so replay lands the lifecycle in `Failed` and
     // the aggregate refuses every later command.
-    let mut stray = job_seed(
+    let mut stray = pending_job(
         job_id.clone(),
         TestJob::KIND,
         serde_json::json!({"n": 1}),
@@ -1043,7 +1043,7 @@ async fn enqueue_rejects_a_reused_job_id() {
 
     let backend = SqliteBackend { pool: pool.clone() };
     let id = JobId::new();
-    let seed = job_seed(
+    let seed = pending_job(
         id.clone(),
         TestJob::KIND,
         serde_json::json!({"n": 1}),

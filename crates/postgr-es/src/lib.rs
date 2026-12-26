@@ -4,8 +4,8 @@ mod backend;
 mod commit_outcome;
 mod event_repository;
 pub mod projection_checkpoint;
-mod projection_recovery;
 mod recovery;
+mod view_recovery;
 mod view_repository;
 
 use sqlx::PgConnection;

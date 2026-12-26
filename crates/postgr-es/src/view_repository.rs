@@ -186,7 +186,7 @@ where
 
     let quoted_table = if table == "job_queue_projection" {
         let schema = storage_schema(&mut transaction).await?;
-        crate::projection_recovery::view_table(&schema, table)
+        crate::view_recovery::view_table(&schema, table)
     } else {
         quote_identifier(table)
     };
@@ -252,7 +252,7 @@ where
     let mut transaction = source.begin().await?;
     let schema = storage_schema(&mut transaction).await?;
     {
-        let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
+        let mut storage = crate::view_recovery::PostgresMaterializedViewRecovery {
             connection: &mut transaction,
             schema: &schema,
         };
@@ -346,7 +346,7 @@ async fn resolved_view_table(pool: &PgPool, table: &str) -> Result<String, sqlx:
     }
     let mut connection = pool.acquire().await?;
     let schema = storage_schema(&mut connection).await?;
-    Ok(crate::projection_recovery::view_table(&schema, table))
+    Ok(crate::view_recovery::view_table(&schema, table))
 }
 
 fn validate_stored_version(version: i64) -> Result<(), PersistenceError> {

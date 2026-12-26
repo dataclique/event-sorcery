@@ -7,7 +7,7 @@ use event_sorcery_core::{EventSourced, load_serialized_events};
 
 use crate::job::{
     EnqueueRequest, Job, JobEvent, JobKind, JobState, Route, Verdict, enqueued_event,
-    pending_seed_payload, resolve_run_at_ms, survives_storage,
+    pending_job_payload, resolve_run_at_ms, survives_storage,
 };
 use crate::{DeadReason, JobId, JobRuntime, JobStoreError, PersistenceBackend};
 
@@ -164,7 +164,7 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
         };
 
         let event = enqueued_event(&request)?;
-        let seed = pending_seed_payload(&request)?;
+        let seed = pending_job_payload(&request)?;
         let result = self.backend.enqueue(event, seed).await;
 
         // Both a competing append and a lost acknowledgement can leave a committed job.

@@ -1856,7 +1856,7 @@ mod tests {
         let repository = crate::PostgresEventRepository { pool: pool.clone() };
         let jobs = std::array::from_fn::<_, 2, _>(|_| event_sorcery::JobId::new());
         repository
-            .enqueue(event_sorcery::job_seed(
+            .enqueue(event_sorcery::pending_job(
                 jobs[0].clone(),
                 "fixture",
                 json!({}),
@@ -1866,7 +1866,7 @@ mod tests {
             .unwrap();
         let first = repository.event_head().await.unwrap().unwrap();
         repository
-            .enqueue(event_sorcery::job_seed(
+            .enqueue(event_sorcery::pending_job(
                 jobs[1].clone(),
                 "fixture",
                 json!({}),
@@ -2646,7 +2646,7 @@ mod tests {
         provision(&pool).await;
         let reader = crate::PostgresEventRepository { pool: pool.clone() };
         reader
-            .enqueue(event_sorcery::job_seed(
+            .enqueue(event_sorcery::pending_job(
                 event_sorcery::JobId::new(),
                 "race",
                 json!({}),
@@ -2814,7 +2814,7 @@ mod tests {
         let jobs = std::array::from_fn::<_, 3, _>(|_| event_sorcery::JobId::new());
         for job in &jobs[..2] {
             repository
-                .enqueue(event_sorcery::job_seed(
+                .enqueue(event_sorcery::pending_job(
                     job.clone(),
                     "fixture",
                     json!({}),
@@ -2852,7 +2852,7 @@ mod tests {
         drop(adapter);
 
         repository
-            .enqueue(event_sorcery::job_seed(
+            .enqueue(event_sorcery::pending_job(
                 jobs[2].clone(),
                 "fixture",
                 json!({}),

@@ -20,7 +20,7 @@ use tokio::time::timeout;
 
 use event_sorcery::{
     CompactionPolicy, Effect, EngineError, EventBackend, EventSourced, JobId, Never, Nil,
-    PersistenceBackend, StreamIdentity, buffer_pending_job, job_seed, with_pending_jobs,
+    PersistenceBackend, StreamIdentity, buffer_pending_job, pending_job, with_pending_jobs,
 };
 use sqlite_es::testing::create_test_pool;
 use sqlite_es::{Engine, NativeRepository, SqliteBackend, StoredEventRow, compact_events};
@@ -537,7 +537,7 @@ async fn empty_snapshot_update_propagates_without_writing() {
 async fn job_identity_conflict_rolls_back_the_aggregate_event() {
     let pool = create_test_pool().await.unwrap();
     let job_id = JobId::new();
-    let seed = job_seed(
+    let seed = pending_job(
         job_id.clone(),
         "existing-job",
         serde_json::json!({"payload": "existing"}),

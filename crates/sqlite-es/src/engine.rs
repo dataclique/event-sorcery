@@ -328,7 +328,7 @@ mod tests {
     use super::*;
     use event_sorcery::{
         CompactionPolicy, JobClaimResult, JobId, JobRuntime, JobStoreError, ReconcileError,
-        SnapshotUpdate, WorkerName, job_seed,
+        SnapshotUpdate, WorkerName, pending_job,
     };
 
     use crate::SqliteBackend;
@@ -909,7 +909,7 @@ mod tests {
     async fn job_operations_preserve_the_existing_claim_protocol() {
         let engine = Engine::new(create_test_pool().await.unwrap());
         let id = JobId::new();
-        let seed = job_seed(
+        let seed = pending_job(
             id.clone(),
             "engine-test",
             serde_json::json!({"value": 42}),
@@ -974,7 +974,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn language_neutral_job_seed_commits_with_domain_events() {
+    async fn language_neutral_pending_job_commits_with_domain_events() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool);
         let stream = StreamIdentity::new("engine-test", "one");
@@ -989,7 +989,7 @@ mod tests {
         };
         let job_id = JobId::new();
         let request =
-            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(job_seed(
+            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(pending_job(
                 job_id.clone(),
                 "haskell-test",
                 serde_json::json!([0, 1, 255]),
@@ -1014,7 +1014,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_job_seed_instant_rolls_back_the_domain_event() {
+    async fn invalid_pending_job_instant_rolls_back_the_domain_event() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool);
         let stream = StreamIdentity::new("engine-test", "invalid-job-instant");
@@ -1029,7 +1029,7 @@ mod tests {
         };
         let job_id = JobId::new();
         let request =
-            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(job_seed(
+            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(pending_job(
                 job_id.clone(),
                 "haskell-test",
                 serde_json::json!([]),

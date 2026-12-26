@@ -102,7 +102,7 @@ pub trait PersistenceBackend: EventBackend {
 /// Builds a language-neutral [`event_sorcery_core::PendingJob`] for the canonical
 /// event-sourced job aggregate.
 #[must_use]
-pub fn job_seed(
+pub fn pending_job(
     job_id: JobId,
     kind: impl Into<String>,
     payload: serde_json::Value,
@@ -120,7 +120,7 @@ pub fn job_seed(
     event_sorcery_core::PendingJob::from_builder(stream, move || {
         Ok(PreparedJob::new(
             job::enqueued_event(&request)?,
-            job::pending_seed_payload(&request)?,
+            job::pending_job_payload(&request)?,
         ))
     })
 }

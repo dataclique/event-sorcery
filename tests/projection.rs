@@ -1,6 +1,6 @@
 //! Fold member registrations and badge awards without storage or side effects.
 
-#[path = "deterministic_projection/aggregates.rs"]
+#[path = "projection/aggregates.rs"]
 mod aggregates;
 
 use cqrs_es::persist::SerializedEvent;

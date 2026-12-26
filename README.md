@@ -71,10 +71,10 @@ Runnable end-to-end examples live in [`examples/simple`](examples/simple/) and
 manifest). Run both examples' formatting, linting, tests, and demos with
 `nix run .#check-examples`.
 
-The [deterministic projection example](tests/deterministic_projection.rs) folds
+The [deterministic projection example](tests/projection.rs) folds
 events from two aggregates in the order supplied by the test, without a
 database. Run the test with
-`cargo nextest run -p event-sorcery --test deterministic_projection`.
+`cargo nextest run -p event-sorcery --test projection`.
 
 ## Documentation
 

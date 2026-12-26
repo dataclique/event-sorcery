@@ -627,7 +627,7 @@ a higher schema version, a different configuration revision, or both.
 
 #### Caller and storage contracts
 
-The shared sans-I/O `ReplayDriver` in `event_sorcery::projection_processor`
+The shared sans-I/O `ReplayDriver` in `event_sorcery::projection`
 owns boundary validation, page monotonicity checks, envelope decoding, folding,
 JSON round-trip validation, and row-fence progression. Each concrete backend
 projection adapter binds a registered instance, verifies registration and
@@ -647,8 +647,8 @@ pub struct ProjectionDefinition<Model: Projection> {
     pub configuration: ProjectionConfigRevision,
     /// Deterministic fold for this definition.
     pub model: Model,
-    /// Framework dependency decoder configured for this model's declared events.
-    pub decoder: DependencyDecoder<Model::Dependencies>,
+    /// Ordered event upcasters configured for this model's declared events.
+    pub upcasters: Vec<Box<dyn EventUpcaster>>,
 }
 
 pub struct PublishedProjection {
@@ -915,7 +915,7 @@ compacted prefix.
 
 ### Durable jobs and Apalis
 
-The current `JobEvent`, `JobState`, `plan_claim`, `JobBackend`, `JobContext`,
+The current `JobEvent`, `JobState`, `plan_claim`, `PersistenceBackend`, `JobContext`,
 lease renewal, acknowledgement, retry, defer, and dead-letter paths define the
 job protocol.
 

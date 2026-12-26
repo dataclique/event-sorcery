@@ -13,7 +13,7 @@ use crate::delivery::Recipients;
 use crate::job::{
     ClaimId, DeadReason, EnqueueRequest, FailureDetail, Job, JobCommand, JobId, JobKind, JobState,
     JobStoreError, Route, WorkerId, WorkerName, enqueue_request, enqueued_event,
-    pending_seed_payload, plan_claim,
+    pending_job_payload, plan_claim,
 };
 use crate::worker::acknowledgement::{
     SETTLEMENT_TIMEOUT, SettlementDeadlineElapsed, SettlementTimeoutOutOfRange, SettlementVerdict,
@@ -253,7 +253,7 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
         };
 
         let event = enqueued_event(&request)?;
-        let projection = pending_seed_payload(&request)?;
+        let projection = pending_job_payload(&request)?;
 
         self.backend
             .enqueue(event, projection)
@@ -549,7 +549,7 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
     ) -> Result<JobId, JobEnqueueError<Backend::Error>> {
         let request = enqueue_request(&job, delay)?;
         let event = enqueued_event(&request)?;
-        let payload = pending_seed_payload(&request)?;
+        let payload = pending_job_payload(&request)?;
 
         self.backend
             .enqueue(event, payload)

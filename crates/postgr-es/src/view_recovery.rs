@@ -35,7 +35,7 @@ pub(crate) async fn snapshot_histories(
     let events = storage_table(schema, "events");
     let snapshots = storage_table(schema, "snapshots");
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-        include_str!("projection_recovery/snapshot_histories.sql"),
+        include_str!("view_recovery/snapshot_histories.sql"),
         events = events,
         snapshots = snapshots,
     )))
@@ -145,7 +145,7 @@ impl PostgresMaterializedViewRecovery<'_> {
         let events = storage_table(self.schema, "events");
         let snapshots = storage_table(self.schema, "snapshots");
         let sql = format!(
-            include_str!("projection_recovery/replay_candidates.sql"),
+            include_str!("view_recovery/replay_candidates.sql"),
             events = events,
             snapshots = snapshots,
             table = table,

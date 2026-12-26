@@ -1189,7 +1189,7 @@ pub(crate) mod tests {
         wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
 
         let repository = crate::PostgresEventRepository { pool };
-        let seed = event_sorcery::job_seed(event_sorcery::JobId::new(), "fixture", json!({}), 0);
+        let seed = event_sorcery::pending_job(event_sorcery::JobId::new(), "fixture", json!({}), 0);
         let published = timeout(Duration::from_secs(5), repository.enqueue(seed)).await;
         blocker.rollback().await.unwrap();
         timeout(Duration::from_secs(10), startup)
@@ -1280,7 +1280,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let job = event_sorcery::JobId::new();
-        let seed = event_sorcery::job_seed(job.clone(), "fixture", json!({}), 0);
+        let seed = event_sorcery::pending_job(job.clone(), "fixture", json!({}), 0);
         crate::PostgresEventRepository { pool: pool.clone() }
             .enqueue(seed)
             .await
@@ -1462,7 +1462,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let mut recovery = control.begin().await.unwrap();
-        let mut storage = crate::projection_recovery::PostgresMaterializedViewRecovery {
+        let mut storage = crate::view_recovery::PostgresMaterializedViewRecovery {
             connection: &mut recovery,
             schema: "public",
         };
