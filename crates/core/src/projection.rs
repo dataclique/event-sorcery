@@ -596,14 +596,14 @@ mod tests {
             }))
         }
 
-        fn initialize(_: ()) -> Result<Effect<Self>, Overflow> {
+        fn initialize((): ()) -> Result<Effect<Self>, Overflow> {
             Ok(Effect::Events(vec![
                 CounterEvent::Added(3),
                 CounterEvent::Added(4),
             ]))
         }
 
-        fn transition(&self, _: ()) -> Result<Effect<Self>, Overflow> {
+        fn transition(&self, (): ()) -> Result<Effect<Self>, Overflow> {
             Ok(Effect::Events(vec![]))
         }
     }
