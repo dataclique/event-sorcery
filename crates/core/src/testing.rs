@@ -345,6 +345,17 @@ impl<Entity: EventSourced> TestStore<Entity> {
 }
 
 impl<Entity: EventSourced> TestStore<Entity> {
+    #[cfg(test)]
+    pub(crate) async fn history(&self, id: &Entity::Id) -> Vec<cqrs_es::persist::SerializedEvent> {
+        self.mem_store
+            .load_events(&id.to_string())
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| cqrs_es::persist::SerializedEvent::try_from(event).unwrap())
+            .collect()
+    }
+
     /// Send a command to the entity identified by `id`.
     pub async fn send(
         &self,

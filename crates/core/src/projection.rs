@@ -101,7 +101,7 @@ pub struct ReplayDriver<'a, Model: Projection> {
     row: Option<PublishedRow>,
     fence: RowFence,
     checkpoint: Option<EventPosition>,
-    payload: Model::Payload,
+    payload: Option<Model::Payload>,
     finished_pages: bool,
     pending_publish: Option<Candidate>,
 }
@@ -143,7 +143,7 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
             row,
             fence,
             checkpoint,
-            payload,
+            payload: Some(payload),
             finished_pages,
             pending_publish: None,
         })
@@ -176,7 +176,7 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
             row: None,
             fence,
             checkpoint: None,
-            payload: Model::Payload::default(),
+            payload: Some(Model::Payload::default()),
             finished_pages,
             pending_publish: None,
         })
@@ -186,6 +186,10 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
     pub fn next_step<ReaderError, StorageError>(
         &mut self,
     ) -> Result<ReplayStep, CatchUpError<ReaderError, StorageError, Model::Error>> {
+        if self.payload.is_none() {
+            return Err(CatchUpError::RestartRequired);
+        }
+
         if let Some(candidate) = self.pending_publish.clone() {
             return Ok(ReplayStep::Publish {
                 fence: self.fence,
@@ -215,6 +219,8 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
     }
 
     /// Validates, decodes, and folds one page returned for `request`.
+    /// Ordering and decoding errors leave the page retryable. A failed fold consumes
+    /// the payload, so restart from durable storage rather than retrying that driver.
     pub fn apply_page<ReaderError, StorageError>(
         &mut self,
         request: PageRequest,
@@ -236,18 +242,23 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
                 Ok(Some(position))
             })?;
 
-        self.payload = events.into_iter().try_fold(
-            std::mem::take(&mut self.payload),
-            |payload, (position, stored)| {
-                let decoded =
-                    Model::Dependencies::decode(stored, self.upcasters).map_err(|source| {
-                        Decode {
-                            position,
-                            source: Box::new(source),
-                        }
-                    })?;
+        let decoded = events
+            .into_iter()
+            .map(|(position, stored)| {
+                Model::Dependencies::decode(stored, self.upcasters)
+                    .map(|event| (position, event))
+                    .map_err(|source| Decode {
+                        position,
+                        source: Box::new(source),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-                match decoded {
+        let initial = self.payload.take().ok_or(CatchUpError::RestartRequired)?;
+        self.payload = Some(decoded.into_iter().try_fold(
+            initial,
+            |payload, (position, event)| {
+                match event {
                     None => Ok(payload),
                     Some(event) => self
                         .model
@@ -255,7 +266,7 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
                         .map_err(|source| Fold { position, source }),
                 }
             },
-        )?;
+        )?);
 
         if page_len < request.limit.get() || cursor == Some(request.through) {
             self.checkpoint = Some(request.through);
@@ -282,7 +293,8 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
     fn stage_candidate<ReaderError, StorageError>(
         &mut self,
     ) -> Result<Candidate, CatchUpError<ReaderError, StorageError, Model::Error>> {
-        let encoded = serde_json::to_value(&self.payload).map_err(CatchUpError::EncodePayload)?;
+        let payload = self.payload.as_ref().ok_or(CatchUpError::RestartRequired)?;
+        let encoded = serde_json::to_value(payload).map_err(CatchUpError::EncodePayload)?;
         let reloaded: Model::Payload =
             serde_json::from_value(encoded.clone()).map_err(CatchUpError::EncodePayload)?;
         let reencoded = serde_json::to_value(&reloaded).map_err(CatchUpError::EncodePayload)?;
@@ -435,6 +447,9 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     /// Serializing and reloading the candidate payload produced an unequal value.
     #[error("projection payload changed after a JSON round trip")]
     LossyPayload,
+    /// A previous fold consumed the payload and failed. Reload the durable checkpoint.
+    #[error("restart replay after a failed fold")]
+    RestartRequired,
     /// Reading, decoding, or folding a page failed.
     #[error("projection page replay failed")]
     Replay(#[from] ReplayError<ReaderError, FoldError>),
@@ -529,10 +544,14 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug, Serialize, Deserialize, thiserror::Error)]
+    #[error("counter overflow")]
+    struct Overflow;
+
     #[async_trait::async_trait]
     impl EventSourced for Counter {
         type Id = String;
-        type Error = Never;
+        type Error = Overflow;
         type Command = ();
         type Event = CounterEvent;
         type Materialized = Nil;
@@ -544,19 +563,27 @@ mod tests {
         const AGGREGATE_TYPE: &'static str = "Counter";
         const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
 
-        fn originate(_: &Self::Event) -> Option<Self> {
-            None
+        fn originate(CounterEvent::Added(value): &Self::Event) -> Option<Self> {
+            Some(Self { value: *value })
         }
 
-        fn evolve(_: &Self, _: &Self::Event) -> Result<Option<Self>, Never> {
-            Ok(None)
+        fn evolve(
+            entity: &Self,
+            CounterEvent::Added(delta): &Self::Event,
+        ) -> Result<Option<Self>, Overflow> {
+            Ok(Some(Self {
+                value: entity.value.checked_add(*delta).ok_or(Overflow)?,
+            }))
         }
 
-        async fn initialize(_: ()) -> Result<Effect<Self>, Never> {
-            Ok(Effect::Events(vec![]))
+        async fn initialize(_: ()) -> Result<Effect<Self>, Overflow> {
+            Ok(Effect::Events(vec![
+                CounterEvent::Added(3),
+                CounterEvent::Added(4),
+            ]))
         }
 
-        async fn transition(&self, _: ()) -> Result<Effect<Self>, Never> {
+        async fn transition(&self, _: ()) -> Result<Effect<Self>, Overflow> {
             Ok(Effect::Events(vec![]))
         }
     }
@@ -569,15 +596,15 @@ mod tests {
 
     impl Projection for SumProjection {
         type Payload = i64;
-        type Error = Never;
+        type Error = Overflow;
 
         fn apply(
             &self,
             current: i64,
             event: <Self::Dependencies as EntityList>::Event,
-        ) -> Result<i64, Never> {
+        ) -> Result<i64, Overflow> {
             let (_, CounterEvent::Added(delta)) = event.into_inner();
-            Ok(current + delta)
+            current.checked_add(delta).ok_or(Overflow)
         }
     }
 
@@ -666,8 +693,13 @@ mod tests {
         assert_eq!(row.state.payload, json!(22));
     }
 
-    #[test]
-    fn rebuild_publishes_once_at_head_and_rejects_ahead_checkpoint() {
+    #[tokio::test]
+    async fn rebuild_publishes_once_at_head_and_rejects_ahead_checkpoint() {
+        let store = crate::TestStore::<Counter>::new();
+        let id = "a".to_owned();
+        store.send(&id, ()).await.unwrap();
+        let events = store.history(&id).await;
+
         let upcasters: [Box<dyn EventUpcaster>; 0] = [];
         let limit = NonZeroUsize::new(1).unwrap();
         let err = ReplayDriver::catch_up::<Never, Never>(
@@ -702,15 +734,25 @@ mod tests {
             panic!("expected page 1");
         };
         driver
-            .apply_page::<Never, Never>(page1, vec![(pos(1), added_event("a", 1, 3))])
+            .apply_page::<Never, Never>(page1, vec![(pos(1), events[0].clone())])
             .unwrap();
 
         // Rebuild does not publish intermediate pages.
         let ReplayStep::ReadPage(page2) = driver.next_step::<Never, Never>().unwrap() else {
             panic!("expected page 2 without intermediate publish");
         };
+        let invalid = SerializedEvent {
+            event_version: "99".into(),
+            ..events[1].clone()
+        };
+
+        assert!(
+            matches!(driver.apply_page::<Never, Never>(page2, vec![(pos(2), invalid)]),
+            Err(CatchUpError::Replay(ReplayError::Decode { position, .. })) if position == pos(2))
+        );
+
         driver
-            .apply_page::<Never, Never>(page2, vec![(pos(2), added_event("a", 2, 4))])
+            .apply_page::<Never, Never>(page2, vec![(pos(2), events[1].clone())])
             .unwrap();
 
         let ReplayStep::Publish { fence, candidate } = driver.next_step::<Never, Never>().unwrap()
@@ -720,6 +762,50 @@ mod tests {
         assert_eq!(fence, RowFence::At(original.version));
         assert_eq!(candidate.checkpoint, Some(pos(2)));
         assert_eq!(candidate.payload, json!(7));
+    }
+
+    #[tokio::test]
+    async fn failed_fold_requires_restart_instead_of_publishing_from_default() {
+        use CatchUpError::{Replay, RestartRequired};
+
+        let store = crate::TestStore::<Counter>::new();
+        let id = "a".to_owned();
+        store.send(&id, ()).await.unwrap();
+        let events = store.history(&id).await;
+        let row = PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: Some(pos(1)),
+                payload: json!(i64::MAX),
+            },
+        };
+
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            Some(row),
+            Some(pos(2)),
+            &SumProjection,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected the page after the saved checkpoint");
+        };
+
+        let next = vec![(pos(2), events[1].clone())];
+        assert!(
+            matches!(driver.apply_page::<Never, Never>(page, next.clone()),
+            Err(Replay(ReplayError::Fold { position, source: Overflow })) if position == pos(2))
+        );
+        assert!(matches!(
+            driver.next_step::<Never, Never>(),
+            Err(RestartRequired)
+        ));
+        assert!(matches!(
+            driver.apply_page::<Never, Never>(page, next),
+            Err(RestartRequired)
+        ));
     }
 
     #[test]
