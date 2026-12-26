@@ -106,7 +106,10 @@ pub struct ReplayDriver<'a, Model: Projection> {
     pending_publish: Option<Candidate>,
 }
 
-impl<'a, Model: Projection> ReplayDriver<'a, Model> {
+impl<'a, Model: Projection> ReplayDriver<'a, Model>
+where
+    Model::Payload: PartialEq,
+{
     /// Starts a bounded catch-up from the loaded row through `head`.
     pub fn catch_up<ReaderError, StorageError>(
         row: Option<PublishedRow>,
@@ -313,7 +316,7 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
         let reloaded: Model::Payload =
             serde_json::from_value(encoded.clone()).map_err(CatchUpError::EncodePayload)?;
         let reencoded = serde_json::to_value(&reloaded).map_err(CatchUpError::EncodePayload)?;
-        if reencoded != encoded {
+        if &reloaded != payload || reencoded != encoded {
             return Err(CatchUpError::LossyPayload);
         }
 
@@ -897,6 +900,68 @@ mod tests {
         };
 
         assert_eq!(next.after, Some(pos(1)));
+    }
+
+    #[tokio::test]
+    async fn skipped_fold_state_cannot_advance_a_checkpoint() {
+        use CatchUpError::{LossyPayload, RestartRequired};
+
+        #[derive(Default, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Payload {
+            #[serde(skip)]
+            seen: bool,
+        }
+
+        struct Remember;
+
+        impl Dependent for Remember {
+            type Dependencies = deps![Counter];
+        }
+
+        impl Projection for Remember {
+            type Payload = Payload;
+            type Error = Overflow;
+
+            fn apply(
+                &self,
+                _: Payload,
+                _: <Self::Dependencies as EntityList>::Event,
+            ) -> Result<Payload, Overflow> {
+                Ok(Payload { seen: true })
+            }
+        }
+
+        let store = crate::TestStore::<Counter>::new();
+        let id = "a".to_owned();
+        store.send(&id, ()).await.unwrap();
+        let events = store.history(&id).await;
+        let row = PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: Some(pos(1)),
+                payload: json!({}),
+            },
+        };
+
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            Some(row),
+            Some(pos(2)),
+            &Remember,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected final read");
+        };
+
+        let result = driver.apply_page::<Never, Never>(page, vec![(pos(2), events[1].clone())]);
+        assert!(matches!(result, Err(LossyPayload)));
+        assert!(matches!(
+            driver.next_step::<Never, Never>(),
+            Err(RestartRequired)
+        ));
     }
 
     #[tokio::test]
