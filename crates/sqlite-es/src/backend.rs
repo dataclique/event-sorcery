@@ -8,7 +8,8 @@ use event_sorcery::{
     PersistenceBackend,
 };
 
-use crate::{SqliteJobError, claim_job, enqueue_job, poll_due_jobs, renew_job};
+use crate::job_queue::poll_due_jobs;
+use crate::{SqliteJobError, claim_job, enqueue_job, renew_job};
 
 /// SQLite backend for atomic native commands and durable job operations.
 ///
@@ -55,5 +56,51 @@ impl PersistenceBackend for SqliteBackend {
 
     async fn enqueue(&self, event: SerializedEvent, payload: String) -> Result<(), SqliteJobError> {
         enqueue_job(&self.pool, event, payload).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use event_sorcery::JobRuntime;
+
+    use super::*;
+    use crate::testing::create_test_pool;
+
+    #[tokio::test]
+    async fn by_id_polls_resume_after_the_last_job_even_when_due_times_tie() {
+        use JobPollOrder::ById;
+
+        let backend = SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        };
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let kind = JobKind::new("index");
+        let mut ids = [JobId::new(), JobId::new()];
+        ids.sort_by_key(ToString::to_string);
+        for id in ids.iter().rev() {
+            runtime
+                .enqueue_raw(id.clone(), kind.clone(), serde_json::json!({}), 5)
+                .await
+                .unwrap();
+        }
+
+        let first = backend
+            .poll_due_jobs(&kind, 5, ById { after: None }, 1)
+            .await
+            .unwrap();
+        assert_eq!(first, ids[..1]);
+
+        let rest = backend
+            .poll_due_jobs(
+                &kind,
+                5,
+                ById {
+                    after: first.first(),
+                },
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rest, ids[1..]);
     }
 }

@@ -220,41 +220,42 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
         request: PageRequest,
         events: Vec<(EventPosition, SerializedEvent)>,
     ) -> Result<(), CatchUpError<ReaderError, StorageError, Model::Error>> {
-        let mut cursor = request.after;
-        let mut payload = std::mem::take(&mut self.payload);
+        use ReplayError::{Decode, Fold, OutOfOrder};
+
         let page_len = events.len();
-
-        for (position, stored) in events {
-            let valid_order =
-                cursor.is_none_or(|previous| position > previous) && position <= request.through;
-            if !valid_order {
-                self.payload = payload;
-                return Err(ReplayError::OutOfOrder {
-                    observed: position,
-                    through: request.through,
+        let cursor = events
+            .iter()
+            .try_fold(request.after, |previous, &(position, _)| {
+                if previous.is_some_and(|last| position <= last) || position > request.through {
+                    return Err(OutOfOrder {
+                        observed: position,
+                        through: request.through,
+                    });
                 }
-                .into());
-            }
 
-            let decoded =
-                Model::Dependencies::decode(stored, self.upcasters).map_err(|source| {
-                    ReplayError::Decode {
-                        position,
-                        source: Box::new(source),
-                    }
-                })?;
+                Ok(Some(position))
+            })?;
 
-            if let Some(event) = decoded {
-                payload = self
-                    .model
-                    .apply(payload, event)
-                    .map_err(|source| ReplayError::Fold { position, source })?;
-            }
+        self.payload = events.into_iter().try_fold(
+            std::mem::take(&mut self.payload),
+            |payload, (position, stored)| {
+                let decoded =
+                    Model::Dependencies::decode(stored, self.upcasters).map_err(|source| {
+                        Decode {
+                            position,
+                            source: Box::new(source),
+                        }
+                    })?;
 
-            cursor = Some(position);
-        }
-
-        self.payload = payload;
+                match decoded {
+                    None => Ok(payload),
+                    Some(event) => self
+                        .model
+                        .apply(payload, event)
+                        .map_err(|source| Fold { position, source }),
+                }
+            },
+        )?;
 
         if page_len < request.limit.get() || cursor == Some(request.through) {
             self.checkpoint = Some(request.through);
@@ -718,6 +719,46 @@ mod tests {
         };
         assert_eq!(fence, RowFence::At(original.version));
         assert_eq!(candidate.checkpoint, Some(pos(2)));
+        assert_eq!(candidate.payload, json!(7));
+    }
+
+    #[test]
+    fn invalid_page_order_cannot_leak_a_partial_fold_into_the_next_attempt() {
+        use ReplayStep::{Publish, ReadPage};
+
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            None,
+            Some(pos(2)),
+            &SumProjection,
+            &[],
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected first page");
+        };
+
+        let event = added_event("a", 1, 7);
+        let rejected = driver.apply_page::<Never, Never>(
+            page,
+            vec![(pos(1), event.clone()), (pos(1), event.clone())],
+        );
+        assert!(
+            matches!(rejected, Err(CatchUpError::Replay(ReplayError::OutOfOrder { observed, through })) if observed == pos(1) && through == pos(2))
+        );
+
+        let ReadPage(retry) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("a rejected page must not publish");
+        };
+
+        assert_eq!(retry.after, None);
+        driver
+            .apply_page::<Never, Never>(retry, vec![(pos(1), event)])
+            .unwrap();
+        let Publish { candidate, .. } = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected publication after retry");
+        };
+
         assert_eq!(candidate.payload, json!(7));
     }
 

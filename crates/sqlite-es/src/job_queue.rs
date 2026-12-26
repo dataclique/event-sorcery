@@ -11,7 +11,7 @@ use event_sorcery::{
 use crate::{SqliteAggregateError, insert_serialized_events_batch};
 
 /// Returns up to `limit` due job IDs for `kind` at `now_ms`.
-pub async fn poll_due_jobs(
+pub(super) async fn poll_due_jobs(
     pool: &SqlitePool,
     kind: &JobKind,
     now_ms: i64,
@@ -404,6 +404,62 @@ mod tests {
         immediate_transaction,
     };
     use crate::testing::create_test_pool;
+
+    #[tokio::test]
+    async fn polling_includes_due_jobs_but_excludes_live_leases_and_other_kinds() {
+        use event_sorcery::JobPollOrder::Oldest;
+
+        let pool = create_test_pool().await.unwrap();
+        let runtime = JobRuntime::build(crate::SqliteBackend { pool: pool.clone() })
+            .await
+            .unwrap();
+        let id = JobId::new();
+        let kind = JobKind::new("mail");
+        runtime
+            .enqueue_raw(id.clone(), kind.clone(), serde_json::json!({}), 100)
+            .await
+            .unwrap();
+
+        let poll = |now| super::poll_due_jobs(&pool, &kind, now, Oldest, 1);
+        assert!(poll(99).await.unwrap().is_empty());
+        assert_eq!(poll(100).await.unwrap(), [id.clone()]);
+        assert!(
+            super::poll_due_jobs(&pool, &JobKind::new("other"), 100, Oldest, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let result = runtime
+            .claim_job(id.clone(), WorkerName::new("mail"), 100, 50, 3)
+            .await
+            .unwrap();
+        assert!(matches!(result, JobClaimResult::Claimed(_)));
+        assert!(poll(150).await.unwrap().is_empty());
+        assert_eq!(poll(151).await.unwrap(), [id]);
+    }
+
+    #[tokio::test]
+    async fn nonpositive_poll_limits_do_not_acquire_a_connection() {
+        use event_sorcery::JobPollOrder::Oldest;
+
+        let pool = create_test_pool().await.unwrap();
+        let kind = JobKind::new("mail");
+        pool.close().await;
+        for limit in [-1, 0] {
+            assert!(
+                super::poll_due_jobs(&pool, &kind, 0, Oldest, limit)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        assert!(matches!(
+            super::poll_due_jobs(&pool, &kind, 0, Oldest, 1).await,
+            Err(SqliteJobError::Sql(sqlx::Error::PoolClosed))
+        ));
+    }
 
     #[tokio::test]
     async fn renewal_fence_work_does_not_grow_with_heartbeat_count() {

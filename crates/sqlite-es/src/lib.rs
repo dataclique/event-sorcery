@@ -91,7 +91,7 @@ pub use event_repository::{
     SqliteAggregateError, SqliteEventRepository, StoredEventRow, insert_serialized_events_batch,
     load_event_rows, replay_events,
 };
-pub use job_queue::{SqliteJobError, claim_job, enqueue_job, poll_due_jobs, renew_job};
+pub use job_queue::{SqliteJobError, claim_job, enqueue_job, renew_job};
 pub use native_repository::NativeRepository;
 pub use reactor::RetryOnBusy;
 pub use reconciler::Reconciler;
@@ -102,8 +102,7 @@ pub use snapshot::{
 };
 pub use stream_version::committed_stream_version;
 pub use vacuum::{incremental_vacuum, vacuum};
-pub use view_queries::{SqliteProjectionFilterError, filter_projection, projection_rows};
-pub use view_recovery::{SqliteMaterializedViewRecovery, recover_materialized_view};
+pub use view_queries::{SqliteProjectionFilterError, projection_rows};
 pub use view_repository::{SqliteViewError, SqliteViewRepository};
 
 #[cfg(test)]

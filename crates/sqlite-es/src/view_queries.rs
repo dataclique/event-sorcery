@@ -24,7 +24,7 @@ pub async fn projection_rows(
 /// The table must be a trusted SQL identifier from application code. The
 /// column is the literal name as stored in the table schema.
 /// The filter value is bound as a query parameter.
-pub async fn filter_projection<Value>(
+pub(super) async fn filter_projection<Value>(
     pool: &SqlitePool,
     table: &'static str,
     column: &'static str,

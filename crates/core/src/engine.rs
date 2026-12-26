@@ -185,9 +185,9 @@ enum SnapshotCoverage {
 /// Snapshot payload written atomically with the events it covers.
 pub struct SnapshotUpdate {
     /// Serialized aggregate state proposed for the snapshot.
-    pub(crate) aggregate: Value,
+    aggregate: Value,
     /// Snapshot write counter, independent of covered event sequence.
-    pub(crate) snapshot_version: usize,
+    snapshot_version: usize,
     coverage: SnapshotCoverage,
 }
 
@@ -248,15 +248,15 @@ impl SnapshotUpdate {
 /// One atomic event-store commit, including optional snapshot and job intent.
 pub struct CommitRequest<'events> {
     /// Identity shared by all events in this atomic write.
-    pub(crate) stream: StreamIdentity,
+    stream: StreamIdentity,
     /// Optional caller-supplied stream version guard.
-    pub(crate) expected_version: Option<usize>,
+    expected_version: Option<usize>,
     /// Borrowed batch of proposed serialized events.
-    pub(crate) events: &'events [SerializedEvent],
+    events: &'events [SerializedEvent],
     /// Aggregate snapshot to commit alongside the events, when supplied.
-    pub(crate) snapshot: Option<SnapshotUpdate>,
+    snapshot: Option<SnapshotUpdate>,
     /// Durable job intents committed in the same transaction.
-    pub(crate) jobs: Vec<PendingJob>,
+    jobs: Vec<PendingJob>,
 }
 
 /// Validated batch whose snapshot and jobs are prepared at their write steps.
@@ -431,15 +431,10 @@ impl JobIntent {
 /// jobs commits. On failure, drop the receipt so the original entries remain
 /// eligible for preparation.
 pub struct CommitReceipt {
-    jobs: Vec<PendingJob>,
     acknowledgements: Vec<Arc<AtomicBool>>,
 }
 
 impl CommitReceipt {
-    pub(crate) fn take_jobs(&mut self) -> Vec<PendingJob> {
-        std::mem::take(&mut self.jobs)
-    }
-
     /// Marks the committed entries so the next preparation prunes them.
     pub fn mark_committed(self) {
         for acknowledgement in self.acknowledgements {
@@ -478,9 +473,7 @@ pub fn stage(intent: JobIntent) -> Result<(), DispatchNotBuffered> {
         .map_err(|_| DispatchNotBuffered)
 }
 
-fn prepare_scope(
-    origin: &StreamIdentity,
-) -> Result<CommitReceipt, Box<dyn std::error::Error + Send + Sync>> {
+fn prepare_scope(origin: &StreamIdentity) -> Result<(Vec<PendingJob>, CommitReceipt), EngineError> {
     let prepared = COMMIT_SCOPE.try_with(|scope| {
         let mut scope = scope.borrow_mut();
         scope.retain(|entry| !entry.committed.load(Ordering::Acquire));
@@ -495,17 +488,16 @@ fn prepare_scope(
             .map(|entry| Arc::clone(&entry.committed))
             .collect();
 
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(CommitReceipt {
-            jobs,
-            acknowledgements,
-        })
+        Ok((jobs, CommitReceipt { acknowledgements }))
     });
 
     prepared.unwrap_or_else(|_| {
-        Ok(CommitReceipt {
-            jobs: Vec::new(),
-            acknowledgements: Vec::new(),
-        })
+        Ok((
+            Vec::new(),
+            CommitReceipt {
+                acknowledgements: Vec::new(),
+            },
+        ))
     })
 }
 
@@ -587,7 +579,7 @@ impl<'events> CommitRequest<'events> {
 
     #[must_use]
     /// Attaches durable jobs that must commit atomically with the events.
-    pub(crate) fn with_jobs(mut self, jobs: Vec<PendingJob>) -> Self {
+    fn with_jobs(mut self, jobs: Vec<PendingJob>) -> Self {
         self.jobs = jobs;
         self
     }
@@ -619,8 +611,7 @@ impl<'events> CommitRequest<'events> {
             )
             .unwrap_or_default();
         let stream = StreamIdentity::new(aggregate_type, aggregate_id);
-        let mut receipt = prepare_scope(&stream)?;
-        let jobs = receipt.take_jobs();
+        let (jobs, receipt) = prepare_scope(&stream)?;
 
         let request = Self::new(stream, events).with_jobs(jobs);
         let request = match events.first() {
@@ -684,7 +675,7 @@ impl<'events> CommitRequest<'events> {
         })
     }
 
-    pub(crate) fn validate_metadata(&self) -> Result<(), EngineError> {
+    fn validate_metadata(&self) -> Result<(), EngineError> {
         if self
             .events
             .iter()
@@ -698,7 +689,7 @@ impl<'events> CommitRequest<'events> {
         Ok(())
     }
 
-    pub(crate) fn validate_stream(&self) -> Result<(), EngineError> {
+    fn validate_stream(&self) -> Result<(), EngineError> {
         validate_event_stream(&self.stream, self.events)?;
         if self
             .events

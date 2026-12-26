@@ -45,3 +45,44 @@ pub(crate) async fn storage_schema(connection: &mut PgConnection) -> Result<Stri
 #[derive(Debug, thiserror::Error)]
 #[error("PostgreSQL search path has no usable storage schema")]
 pub(crate) struct MissingStorageSchema;
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+
+    use super::*;
+
+    #[sqlx::test(migrations = false)]
+    async fn storage_prefers_the_events_schema_over_an_earlier_empty_schema(pool: PgPool) {
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("CREATE SCHEMA first_choice")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("SET search_path TO first_choice, public")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage_schema(&mut connection).await.unwrap(),
+            "first_choice"
+        );
+
+        MIGRATOR.run(&pool).await.unwrap();
+        assert_eq!(storage_schema(&mut connection).await.unwrap(), "public");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn catalog_alone_is_not_an_application_schema(pool: PgPool) {
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("SET search_path TO pg_catalog")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+
+        let result = storage_schema(&mut connection).await;
+        assert!(
+            matches!(result, Err(sqlx::Error::Configuration(source)) if source.is::<MissingStorageSchema>())
+        );
+    }
+}

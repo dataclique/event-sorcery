@@ -179,14 +179,16 @@ impl PostgresEventRepository {
         through: EventPosition,
         limit: NonZeroUsize,
     ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
-        let (after_tx, after_id) = after
-            .and_then(EventPosition::into_storage)
-            .unwrap_or((0, 0));
-
-        let Some((through_tx, through_id)) = through.into_storage() else {
-            return Ok(vec![]);
+        let storage = |position: EventPosition| {
+            position.into_storage().ok_or_else(|| {
+                sqlx::Error::Protocol(format!("invalid PostgreSQL event position {position:?}"))
+            })
         };
-        let bound = i64::try_from(limit.get()).unwrap_or(i64::MAX);
+
+        let (after_tx, after_id) = after.map(storage).transpose()?.unwrap_or_default();
+        let (through_tx, through_id) = storage(through)?;
+        let bound =
+            i64::try_from(limit.get()).map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
         let mut connection = self.pool.acquire().await?;
         let schema = storage_schema(&mut connection).await?;
         let events_table = storage_table(&schema, "events");
@@ -209,37 +211,36 @@ impl PostgresEventRepository {
         .fetch_all(&mut *connection)
         .await?;
 
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tx_text: String = row.try_get("txid_text")?;
-            let tx: i64 = tx_text
-                .parse()
-                .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
+        rows.into_iter()
+            .map(|row| {
+                let tx_text: String = row.try_get("txid_text")?;
+                let tx: i64 = tx_text
+                    .parse()
+                    .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
 
-            let id: i64 = row.try_get("id")?;
-            let position = EventPosition::from_storage(tx, id).ok_or_else(|| {
-                sqlx::Error::Protocol(format!("invalid event position ({tx}, {id})"))
-            })?;
+                let id: i64 = row.try_get("id")?;
+                let position = EventPosition::from_storage(tx, id).ok_or_else(|| {
+                    sqlx::Error::Protocol(format!("invalid event position ({tx}, {id})"))
+                })?;
 
-            let sequence: i64 = row.try_get("sequence")?;
-            let sequence = usize::try_from(sequence)
-                .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
+                let sequence: i64 = row.try_get("sequence")?;
+                let sequence = usize::try_from(sequence)
+                    .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
 
-            events.push((
-                position,
-                SerializedEvent::new(
-                    row.try_get("aggregate_id")?,
-                    sequence,
-                    row.try_get("aggregate_type")?,
-                    row.try_get("event_type")?,
-                    row.try_get("event_version")?,
-                    row.try_get("payload")?,
-                    row.try_get("metadata")?,
-                ),
-            ));
-        }
-
-        Ok(events)
+                Ok((
+                    position,
+                    SerializedEvent::new(
+                        row.try_get("aggregate_id")?,
+                        sequence,
+                        row.try_get("aggregate_type")?,
+                        row.try_get("event_type")?,
+                        row.try_get("event_version")?,
+                        row.try_get("payload")?,
+                        row.try_get("metadata")?,
+                    ),
+                ))
+            })
+            .collect()
     }
 
     pub(crate) async fn poll_due_jobs(
@@ -940,6 +941,7 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use std::collections::HashMap;
     use std::convert::Infallible;
+    use std::num::NonZeroUsize;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -952,6 +954,57 @@ mod tests {
 
     use super::{MIGRATOR, PostgresEventRepository};
     use crate::PostgresBackend;
+
+    #[sqlx::test(migrations = false)]
+    async fn event_pages_exclude_later_commits_and_the_resume_position(pool: PgPool) {
+        provision_feed_fixture(&pool).await;
+        let repository = PostgresEventRepository { pool };
+        assert_eq!(repository.event_head().await.unwrap(), None);
+        let first = JobId::new();
+        let second = JobId::new();
+        for id in [first.clone(), second.clone()] {
+            repository
+                .enqueue(pending_job(id, "note", json!({}), 0))
+                .await
+                .unwrap();
+        }
+
+        let head = repository.event_head().await.unwrap().unwrap();
+        repository
+            .enqueue(pending_job(JobId::new(), "later", json!({}), 0))
+            .await
+            .unwrap();
+        let page = repository
+            .read_events(None, head, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].1.aggregate_id, first.to_string());
+
+        let rest = repository
+            .read_events(Some(page[0].0), head, NonZeroUsize::new(4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].0, head);
+        assert_eq!(rest[0].1.aggregate_id, second.to_string());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn invalid_position_is_not_a_missing_checkpoint(pool: PgPool) {
+        provision_feed_fixture(&pool).await;
+        let repository = PostgresEventRepository { pool };
+        let head = event_sorcery::EventPosition::from_storage(1, 1).unwrap();
+        let cursor = event_sorcery::EventPosition {
+            tx: u64::MAX,
+            ..head
+        };
+
+        let result = repository
+            .read_events(Some(cursor), head, NonZeroUsize::MIN)
+            .await;
+        assert!(matches!(result, Err(sqlx::Error::Protocol(_))));
+    }
 
     #[derive(Default, Debug, Clone, Serialize, Deserialize)]
     struct RecordedValues {

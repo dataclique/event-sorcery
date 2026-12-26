@@ -118,18 +118,24 @@ impl<Head: EventSourced, Tail: EntityList> EntityList for Cons<Head, Tail> {
                     source: Box::new(source),
                 })?;
 
-        let mut stored = stored;
-        for upcaster in upcasters {
-            if upcaster.can_upcast(&stored.event_type, &stored.event_version) {
-                stored = upcaster.upcast(stored);
-                if stored.aggregate_type != stream.aggregate_type
-                    || stored.aggregate_id != stream.aggregate_id
-                    || stored.sequence != sequence
-                {
-                    return Err(DecodeError::UpcastIdentity { stream, sequence });
-                }
+        let stored = upcasters.iter().try_fold(stored, |current, upcaster| {
+            if !upcaster.can_upcast(&current.event_type, &current.event_version) {
+                return Ok(current);
             }
-        }
+
+            let updated = upcaster.upcast(current);
+            if updated.aggregate_type != stream.aggregate_type
+                || updated.aggregate_id != stream.aggregate_id
+                || updated.sequence != sequence
+            {
+                return Err(DecodeError::UpcastIdentity {
+                    stream: stream.clone(),
+                    sequence,
+                });
+            }
+
+            Ok(updated)
+        })?;
 
         let event: Head::Event =
             serde_json::from_value(stored.payload).map_err(|source| DecodeError::Payload {

@@ -13,13 +13,13 @@ use event_sorcery_core::{
 };
 
 /// SQLite projection recovery over a borrowed connection.
-pub struct SqliteMaterializedViewRecovery<'connection> {
+pub(super) struct SqliteMaterializedViewRecovery<'connection> {
     /// Connection borrowed from the caller-owned recovery transaction.
-    pub connection: &'connection mut SqliteConnection,
+    connection: &'connection mut SqliteConnection,
 }
 
 /// Runs a replay and publishes its writes in one SQLite transaction.
-pub async fn recover_materialized_view<Error>(
+pub(super) async fn recover_materialized_view<Error>(
     pool: &SqlitePool,
     mode: MaterializedViewRecoveryMode,
     replay: impl for<'connection> FnOnce(
@@ -49,7 +49,7 @@ impl SqliteMaterializedViewRecovery<'_> {
     /// Rejects compactable entities and rebuilds with unproven snapshot history
     /// before modifying the view. Preserves database, payload-decoding, and
     /// lifecycle failures.
-    pub async fn recover<Entity: EventSourced<Materialized = Table>>(
+    pub(super) async fn recover<Entity: EventSourced<Materialized = Table>>(
         &mut self,
         mode: &MaterializedViewRecoveryMode,
     ) -> Result<(), MaterializedViewError<Entity>> {
