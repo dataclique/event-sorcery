@@ -217,7 +217,7 @@ async fn missing_claim_identifies_the_gap_in_retained_history() {
 
 #[tokio::test]
 async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
-    use DispatchStatus::{Rejected, Succeeded};
+    use DispatchStatus::{Pending, Rejected, Succeeded};
 
     for (verdict, expected) in [
         (Ok(42), Succeeded(42)),
@@ -231,6 +231,13 @@ async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
         let Created(original) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
             panic!("expected a new job");
         };
+
+        let unclaimed = runtime
+            .load::<Receipt>(&original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unclaimed.status, Pending);
 
         let now = SystemTime::now();
         run_claim::<Receipt>(runtime, Submit, now).await;
@@ -250,6 +257,16 @@ async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
             .unwrap();
 
         assert_eq!(removed.rows_affected(), 1);
+
+        let loaded = restarted
+            .load::<Receipt>(&original.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(loaded.id, original.id);
+        assert_eq!(loaded.job, original.job);
+        assert_eq!(loaded.status, expected);
 
         let Existing(replay) = restarted.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
             panic!("queue cleanup must not release the dispatch ID");
