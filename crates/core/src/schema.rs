@@ -148,9 +148,9 @@ impl EventSourced for SchemaRegistry {
 
     fn originate(event: &Self::Event) -> Option<Self> {
         let SchemaRegistryEvent::VersionUpdated { name, version } = event;
-        let mut versions = BTreeMap::new();
-        versions.insert(name.clone(), *version);
-        Some(Self { versions })
+        Some(Self {
+            versions: BTreeMap::from([(name.clone(), *version)]),
+        })
     }
 
     fn evolve(entity: &Self, event: &Self::Event) -> Result<Option<Self>, Self::Error> {
