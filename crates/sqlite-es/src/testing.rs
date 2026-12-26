@@ -81,7 +81,11 @@ pub(crate) mod snapshot_fixture {
     }
 
     pub(crate) async fn record<const ORDER: bool>(pool: &SqlitePool, id: &str, count: usize) {
-        let store = test_store::<Invoice<ORDER>, _>(&SqliteBackend { pool: pool.clone() });
+        let backend = SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+            .await
+            .unwrap();
+
+        let store = test_store::<Invoice<ORDER>, _>(&backend);
         let id = id.to_owned();
         for _ in 0..count {
             store.send(&id, ()).await.unwrap();

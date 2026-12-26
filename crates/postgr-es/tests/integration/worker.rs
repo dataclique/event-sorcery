@@ -18,9 +18,9 @@ use tokio::{
 };
 
 use event_sorcery::{
-    Clock, DeadReason, EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind,
-    JobOutcome, JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, Never, WorkerConfig,
-    WorkerName, worker,
+    Clock, DeadReason, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
+    JobRuntime, JobRuntimeError, JobSettlementResult, JobStatus, Never, WorkerConfig, WorkerName,
+    worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -62,8 +62,10 @@ impl Job for WorkerProbe {
 
 #[sqlx::test(migrations = false)]
 async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let runtime = JobRuntime::build(backend).await.unwrap();
     let job_id = runtime
         .enqueue(WorkerProbe {
@@ -123,8 +125,10 @@ async fn native_worker_executes_and_durably_acknowledges_a_job(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlement(pool: PgPool) {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let original = JobRuntime::build(backend).await.unwrap();
     let run_at = 1_700_000_000_000_i64;
     let lease_ms = 1_000;
@@ -167,9 +171,9 @@ async fn restarted_runtime_respects_durable_schedules_and_fences_stale_settlemen
         .await
         .unwrap();
 
-    let restarted_backend = PostgresBackend {
-        pool: restarted_pool,
-    };
+    let restarted_backend = PostgresBackend::bootstrap(restarted_pool, &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
 
     let restarted = JobRuntime::build(restarted_backend.clone()).await.unwrap();
     assert_eq!(
@@ -300,11 +304,10 @@ async fn cancelled_acknowledgement_leaves_the_job_reclaimable(pool: PgPool) {
         .await
         .unwrap();
 
-    let backend = PostgresBackend {
-        pool: writer_pool.clone(),
-    };
+    let backend = PostgresBackend::bootstrap(writer_pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
 
-    backend.bootstrap_persistence().await.unwrap();
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let job_id = JobId::new();
     let run_at = 1_700_000_000_000_i64;
@@ -427,11 +430,10 @@ async fn dropped_worker_cancels_renewal_waiting_behind_acknowledgement(pool: PgP
         .await
         .unwrap();
 
-    let backend = PostgresBackend {
-        pool: writer_pool.clone(),
-    };
+    let backend = PostgresBackend::bootstrap(writer_pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
 
-    backend.bootstrap_persistence().await.unwrap();
     let runtime = JobRuntime::build(backend).await.unwrap();
     let run_at = 1_700_000_000_000_i64;
     let initial = UNIX_EPOCH + Duration::from_millis(u64::try_from(run_at).unwrap());
@@ -533,11 +535,10 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
         .await
         .unwrap();
 
-    let backend = PostgresBackend {
-        pool: writer_pool.clone(),
-    };
+    let backend = PostgresBackend::bootstrap(writer_pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
 
-    backend.bootstrap_persistence().await.unwrap();
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let observer = JobRuntime::build(backend).await.unwrap();
     let run_at = 1_700_000_000_000_i64;
@@ -654,8 +655,10 @@ async fn cancelling_the_queue_update_cannot_commit_only_the_settlement_event(poo
 
 #[sqlx::test(migrations = false)]
 async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(pool: PgPool) {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let runtime = JobRuntime::build(backend).await.unwrap();
     let run_at = 1_700_000_000_000_i64;
     let job_id = JobId::new();
@@ -727,8 +730,10 @@ async fn settlement_append_serialization_failure_does_not_fence_a_live_claim(poo
 
 #[sqlx::test(migrations = false)]
 async fn settlement_rejects_a_missing_checkpoint_before_appending(pool: PgPool) {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let runtime = JobRuntime::build(backend).await.unwrap();
     let job_id = JobId::new();
     runtime
@@ -801,8 +806,7 @@ async fn verify_settlement_failure_releases_slot(
     pool: PgPool,
     failure: SettlementFailure,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await?;
+    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR).await?;
     let runtime = JobRuntime::build(backend).await?;
     let rejected = JobId::new();
     let next = JobId::new();

@@ -6,7 +6,6 @@ use cqrs_es::persist::{
 };
 use cqrs_es::{Aggregate, View};
 use serde_json::Value;
-use sqlx::migrate::MigrateError;
 use sqlx::{PgPool, Postgres};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
@@ -18,21 +17,49 @@ use event_sorcery::{
     Table, ViewUpdateError, guard_snapshot,
 };
 
-use crate::event_repository::LEGACY_BOOTSTRAP_VERSION;
 use crate::recovery::PostgresRecovery;
 use crate::view_repository::{
     filter_view, is_retryable_view_error, recover_view, try_update_view, view_rows,
 };
 use crate::{
-    MIGRATOR, PostgresBackendError, PostgresEventRepository, PostgresViewRepository,
-    quote_identifier, storage_schema,
+    PostgresBackendError, PostgresEventRepository, PostgresViewRepository, quote_identifier,
+    storage_schema,
 };
 
-/// Native persistence capability over an application-provisioned pool.
+/// Native persistence capability over a migrated PostgreSQL pool.
 #[derive(Clone)]
 pub struct PostgresBackend {
-    /// Application-provisioned PostgreSQL connection pool.
-    pub pool: PgPool,
+    pool: PgPool,
+}
+
+impl PostgresBackend {
+    /// Applies `migrator` to `pool` and returns a ready PostgreSQL backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresBackendError`] if acquiring a connection, resolving
+    /// the storage schema, or applying migrations fails.
+    pub async fn bootstrap(
+        pool: PgPool,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> Result<Self, PostgresBackendError> {
+        let mut connection = pool.acquire().await?;
+        connection.close_on_drop();
+        let schema = storage_schema(&mut connection).await?;
+        let path = quote_identifier(&schema);
+        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
+            .bind(path)
+            .execute(&mut *connection)
+            .await?;
+        migrator.run_direct(None, &mut *connection, false).await?;
+        Ok(Self { pool })
+    }
+
+    /// Returns the underlying PostgreSQL connection pool.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
 }
 
 /// Policy-aware repository constructed by [`PostgresBackend`].
@@ -111,8 +138,6 @@ impl EventBackend for PostgresBackend {
 
     type Database = Postgres;
 
-    type BootstrapError = PostgresBackendError;
-
     fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
         PostgresStoreRepository {
             repository: PostgresEventRepository {
@@ -176,32 +201,6 @@ impl EventBackend for PostgresBackend {
 
     fn is_retryable_view_error(error: &(dyn std::error::Error + 'static)) -> bool {
         is_retryable_view_error(error)
-    }
-
-    async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
-        let mut connection = match self.pool.acquire().await {
-            Ok(connection) => connection,
-            Err(error) => return Err(MigrateError::from(error).into()),
-        };
-        connection.close_on_drop();
-        let schema = storage_schema(&mut connection)
-            .await
-            .map_err(MigrateError::from)?;
-        let path = quote_identifier(&schema);
-        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
-            .bind(path)
-            .execute(&mut *connection)
-            .await
-            .map_err(MigrateError::from)?;
-        // Only public stores install projection registry migrations. Keep the original
-        // bootstrap migration for ordinary tenant schemas.
-        let target = if schema == "public" {
-            None
-        } else {
-            Some(LEGACY_BOOTSTRAP_VERSION)
-        };
-        MIGRATOR.run_direct(target, &mut *connection, false).await?;
-        Ok(())
     }
 
     async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
@@ -334,7 +333,6 @@ pub(crate) mod tests {
     use serde_json::json;
     use sqlx::encode::IsNull;
     use sqlx::error::BoxDynError;
-    use sqlx::migrate::MigrateError;
     use sqlx::postgres::{PgArgumentBuffer, PgConnectOptions, PgPoolOptions, PgTypeInfo};
     use sqlx::{ConnectOptions, Encode, PgPool, Postgres, Type};
     use std::collections::BTreeMap;
@@ -351,7 +349,7 @@ pub(crate) mod tests {
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
-    use crate::{MIGRATOR, PostgresBackend, PostgresBackendError};
+    use crate::{MIGRATOR, PostgresBackend};
 
     async fn command_events(aggregate_id: &str, versions: &[u64]) -> Vec<SerializedEvent> {
         let memory = MemStore::<RegisteredSchemaView>::default();
@@ -568,7 +566,7 @@ pub(crate) mod tests {
         let backend = PostgresBackend {
             pool: tenant.clone(),
         };
-        backend.bootstrap_persistence().await.unwrap();
+        crate::MIGRATOR.run(&tenant).await.unwrap();
         sqlx::query(
             "CREATE TABLE note_projection (
                 view_id TEXT PRIMARY KEY, version BIGINT NOT NULL, payload JSONB NOT NULL
@@ -1984,128 +1982,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[sqlx::test(migrations = false)]
-    async fn bootstrap_initializes_framework_storage(pool: PgPool) {
-        let backend = PostgresBackend { pool: pool.clone() };
-        backend.bootstrap_persistence().await.unwrap();
-        backend.bootstrap_persistence().await.unwrap();
-
-        let tables: Vec<String> = sqlx::query_scalar(
-            r"
-            SELECT tablename
-            FROM pg_tables
-            WHERE schemaname = 'public'
-              AND tablename IN ('events', 'snapshots', 'job_queue_projection')
-            ORDER BY tablename
-            ",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-
-        assert_eq!(tables, ["events", "job_queue_projection", "snapshots"]);
-    }
-
-    #[tokio::test]
-    async fn backend_bootstrap_preserves_an_unavailable_pool_error() {
-        // A closed lazy pool never opens a database connection.
-        let pool = PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
-        let backend = PostgresBackend { pool: pool.clone() };
-        pool.close().await;
-
-        let error = backend.bootstrap_persistence().await.unwrap_err();
-        let PostgresBackendError::Migration(source) = error else {
-            panic!("expected a migration error from the closed pool");
-        };
-        assert!(matches!(
-            source,
-            MigrateError::Execute(sqlx::Error::PoolClosed)
-        ));
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn bootstrap_failure_rolls_back_and_can_be_retried(pool: PgPool) {
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(pool.connect_options().as_ref().clone())
-            .await
-            .unwrap();
-        sqlx::query("CREATE TABLE snapshots (marker TEXT NOT NULL)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO snapshots (marker) VALUES ('keep')")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let backend = PostgresBackend { pool: pool.clone() };
-        let error = backend.bootstrap_persistence().await.unwrap_err();
-        let PostgresBackendError::Migration(error) = error else {
-            panic!("expected bootstrap to preserve its migration error");
-        };
-        let MigrateError::ExecuteMigration(source, version) = error else {
-            panic!("expected the bootstrap migration to fail");
-        };
-        assert_eq!(version, MIGRATOR.iter().next().unwrap().version);
-        let sqlx::Error::Database(source) = source else {
-            panic!("expected a database error for the conflicting table");
-        };
-        assert_eq!(source.code().as_deref(), Some("42P07"));
-
-        let tables: Vec<String> = sqlx::query_scalar(
-            r"
-            SELECT tablename
-            FROM pg_tables
-            WHERE schemaname = 'public'
-              AND tablename IN ('events', 'snapshots', 'job_queue_projection')
-            ORDER BY tablename
-            ",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(tables, ["snapshots"]);
-
-        let marker: String = sqlx::query_scalar("SELECT marker FROM snapshots")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(marker, "keep");
-
-        sqlx::query("DROP TABLE snapshots")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let independent = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(pool.connect_options().as_ref().clone())
-            .await
-            .unwrap();
-        timeout(
-            Duration::from_secs(10),
-            PostgresBackend { pool: independent }.bootstrap_persistence(),
-        )
-        .await
-        .expect("retry must not wait for a migration lock leaked by the still-open original pool")
-        .unwrap();
-
-        let tables: i64 = sqlx::query_scalar(
-            r"
-            SELECT COUNT(*)
-            FROM pg_tables
-            WHERE schemaname = 'public'
-              AND tablename IN ('events', 'snapshots', 'job_queue_projection')
-            ",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(tables, 3);
-    }
-
     #[tokio::test]
     async fn native_snapshot_reads_preserve_closed_pool_errors() {
         let pool = PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
@@ -2129,7 +2005,7 @@ pub(crate) mod tests {
     #[sqlx::test(migrations = false)]
     async fn native_repository_round_trips_legacy_snapshots_and_every_read_path(pool: PgPool) {
         let backend = PostgresBackend { pool };
-        backend.bootstrap_persistence().await.unwrap();
+        crate::MIGRATOR.run(&backend.pool).await.unwrap();
         let repository = backend.persistence_repo(CompactionPolicy::Retain);
         let alpha = command_events("alpha", &[1, 2]).await;
         let beta = command_events("beta", &[1]).await;
@@ -2240,7 +2116,7 @@ pub(crate) mod tests {
     #[sqlx::test(migrations = false)]
     async fn native_covered_snapshot_keeps_its_prefix_and_replays_the_tail(pool: PgPool) {
         let backend = PostgresBackend { pool };
-        backend.bootstrap_persistence().await.unwrap();
+        crate::MIGRATOR.run(&backend.pool).await.unwrap();
         let repository = backend.persistence_repo(CompactionPolicy::Retain);
         let events = command_events("covered", &[1, 2, 3]).await;
 

@@ -20,8 +20,7 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 
 use event_sorcery::{
-    DispatchError, DispatchResult, DispatchStatus, EventBackend, JobRuntime, StoreBuilder,
-    load_entity, worker,
+    DispatchError, DispatchResult, DispatchStatus, JobRuntime, StoreBuilder, load_entity, worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -43,15 +42,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         |_| "DATABASE_URL must point to a PostgreSQL database (see examples/complex/README.md)",
     )?;
     let pool = PgPool::connect(&database_url).await?;
-    let backend = PostgresBackend { pool: pool.clone() };
-
-    // Apply canonical library migrations (`_sqlx_migrations`), then apply this
-    // application's view-table migrations in a separate history table so the
-    // two migrators never reject each other's version records.
-    backend.bootstrap_persistence().await?;
-    let mut app_migrator = sqlx::migrate!("./migrations");
-    app_migrator.dangerous_set_table_name("_app_sqlx_migrations");
-    app_migrator.run(&pool).await?;
+    let backend = PostgresBackend::bootstrap(pool, &sqlx::migrate!("./migrations")).await?;
 
     // One reactor instance, shared across both stores. cqrs-es dispatches
     // every event to every registered reactor for that aggregate type;

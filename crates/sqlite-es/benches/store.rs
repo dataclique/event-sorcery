@@ -225,14 +225,14 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     let pool = ok(SqlitePool::connect(":memory:").await);
-    ok(sqlite_es::MIGRATOR.run(&pool).await);
-    let store =
-        ok(
-            StoreBuilder::<BenchEntity, _>::with_backend(SqliteBackend { pool: pool.clone() })
-                .build()
-                .await,
-        );
-    let jobs = ok(JobRuntime::build(SqliteBackend { pool }).await);
+    let backend = ok(SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR).await);
+    let store = ok(
+        StoreBuilder::<BenchEntity, _>::with_backend(backend.clone())
+            .build()
+            .await,
+    );
+
+    let jobs = ok(JobRuntime::build(backend).await);
     Fixture {
         store,
         jobs,

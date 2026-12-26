@@ -71,23 +71,27 @@ async fn catch_up_rejects_history_that_enters_a_failed_lifecycle() {
     .execute(&pool)
     .await
     .unwrap();
-    let (store, _) =
-        StoreBuilder::<RecoveryEntity<true>, SqliteBackend>::with_backend(SqliteBackend {
-            pool: pool.clone(),
-        })
-        .build()
-        .await
-        .unwrap();
+    let (store, _) = StoreBuilder::<RecoveryEntity<true>, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .build()
+    .await
+    .unwrap();
+
     store.send(&"legacy".to_string(), ()).await.unwrap();
     drop(store);
     sqlx::query("DELETE FROM recovery_projection")
         .execute(&pool)
         .await
         .unwrap();
-    let projection =
-        MaterializedView::<RecoveryEntity<false>, SqliteBackend>::with_backend(SqliteBackend {
-            pool: pool.clone(),
-        });
+    let projection = MaterializedView::<RecoveryEntity<false>, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     let error = projection.catch_up().await.unwrap_err();
     assert!(matches!(error, MaterializedViewError::Lifecycle(source)
             if matches!(*source, LifecycleError::EventCantOriginate { event: RecoveryEvent::Created })));
@@ -100,11 +104,14 @@ async fn catch_up_rejects_history_that_enters_a_failed_lifecycle() {
     let registry_before = sqlite_es::load_schema_registry_payloads(&pool)
         .await
         .unwrap();
-    let restarted = StoreBuilder::<RecoveryEntity<false>, _>::with_backend(SqliteBackend {
-        pool: pool.clone(),
-    })
+    let restarted = StoreBuilder::<RecoveryEntity<false>, _>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
     .build()
     .await;
+
     let Err(ReconcileError::Persistence {
         source: cqrs_es::persist::PersistenceError::UnknownError(source),
         ..
@@ -201,11 +208,15 @@ async fn native_dispatch_recovers_its_stream_even_if_an_unrelated_stream_cannot_
     .execute(&pool)
     .await
     .unwrap();
-    let (store, projection) =
-        StoreBuilder::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool: pool.clone() })
-            .build()
+    let (store, projection) = StoreBuilder::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
-            .unwrap();
+            .unwrap(),
+    )
+    .build()
+    .await
+    .unwrap();
+
     let current_id = "z-current".to_owned();
     let unrelated_id = "a-unrelated".to_owned();
     store.send(&current_id, 0).await.unwrap();
@@ -294,8 +305,11 @@ async fn load_all_orders_views_by_id_not_insertion_order() {
     let pool = setup_catch_up_db().await;
     insert_stale_view(&pool, "z", 1, &Counter { value: 2 }).await;
     insert_stale_view(&pool, "a", 1, &Counter { value: 1 }).await;
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     assert_eq!(
         projection.load_all().await.unwrap(),
@@ -310,7 +324,12 @@ async fn load_all_orders_views_by_id_not_insertion_order() {
 async fn catch_up_replays_missed_events() {
     let pool = setup_catch_up_db().await;
 
-    let store = event_sorcery::test_store::<Counter, _>(&SqliteBackend { pool: pool.clone() });
+    let store = event_sorcery::test_store::<Counter, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     let id = "counter-1".to_owned();
     store.send(&id, 0).await.unwrap();
     store.send(&id, 2).await.unwrap();
@@ -318,8 +337,11 @@ async fn catch_up_replays_missed_events() {
     // View is stale at version 1 (only saw Created)
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 4 }).await;
 
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.catch_up().await.unwrap();
 
@@ -336,8 +358,11 @@ async fn catch_up_skips_up_to_date_views() {
     // A different value makes replay from scratch observable.
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 99 }).await;
 
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.catch_up().await.unwrap();
 
@@ -349,8 +374,11 @@ async fn catch_up_skips_up_to_date_views() {
 async fn catch_up_with_no_events_is_noop() {
     let pool = setup_catch_up_db().await;
 
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.catch_up().await.unwrap();
 }
@@ -359,16 +387,23 @@ async fn catch_up_with_no_events_is_noop() {
 async fn catch_up_is_idempotent() {
     let pool = setup_catch_up_db().await;
 
-    let store = event_sorcery::test_store::<Counter, _>(&SqliteBackend { pool: pool.clone() });
+    let store = event_sorcery::test_store::<Counter, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     let id = "counter-1".to_owned();
     store.send(&id, 0).await.unwrap();
     store.send(&id, 2).await.unwrap();
 
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 4 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
-        pool: pool.clone(),
-    });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.catch_up().await.unwrap();
     projection.catch_up().await.unwrap();
@@ -400,8 +435,11 @@ async fn catch_up_rebuilds_missing_view_row() {
     .await;
     insert_event(&pool, "counter-1", 2, &CounterEvent::Incremented).await;
 
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.catch_up().await.unwrap();
 
@@ -422,9 +460,11 @@ async fn catch_up_tolerates_sequence_gap() {
 
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 0 }).await;
 
-    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
-        pool: pool.clone(),
-    });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.catch_up().await.unwrap();
 
@@ -462,9 +502,11 @@ async fn catch_up_and_rebuild_accept_sparse_unsnapshotted_history() {
     insert_event(&pool, "counter-1", 4560, &CounterEvent::Incremented).await;
     insert_event(&pool, "counter-1", 4561, &CounterEvent::Incremented).await;
 
-    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
-        pool: pool.clone(),
-    });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.catch_up().await.unwrap();
 
@@ -517,9 +559,12 @@ async fn catch_up_recovers_from_incompatible_view_payload() {
         .await
         .unwrap();
 
-    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend {
-        pool: pool.clone(),
-    });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     projection.catch_up().await.unwrap();
 
     let payload: String =
@@ -567,8 +612,11 @@ async fn catch_up_fails_on_malformed_payload() {
 
     insert_stale_view(&pool, "counter-1", 1, &Counter { value: 0 }).await;
 
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     let error = projection.catch_up().await.unwrap_err();
     assert!(
@@ -591,11 +639,15 @@ async fn rebuild_refuses_snapshot_only_history_after_switching_to_retain() {
     .await
     .unwrap();
     let engine = sqlite_es::Engine::new(pool.clone());
-    let (store, projection) =
-        StoreBuilder::<Counter, _>::with_backend(SqliteBackend { pool: pool.clone() })
-            .build()
+    let (store, projection) = StoreBuilder::<Counter, _>::with_backend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
-            .unwrap();
+            .unwrap(),
+    )
+    .build()
+    .await
+    .unwrap();
+
     let id = "compacted".to_owned();
     store.send(&id, 0).await.unwrap();
     let stream = StreamIdentity::new(Counter::AGGREGATE_TYPE, id.clone());
@@ -673,8 +725,11 @@ async fn rebuild_replays_all_events_from_scratch() {
 
     insert_stale_view(&pool, "counter-1", 3, &Counter { value: 99 }).await;
 
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     // catch_up would not fix this because version matches max_seq
     projection.rebuild(&"counter-1".to_string()).await.unwrap();
@@ -701,8 +756,11 @@ async fn rebuild_all_replays_all_aggregates() {
     insert_stale_view(&pool, "counter-1", 2, &Counter { value: 99 }).await;
     insert_stale_view(&pool, "counter-2", 1, &Counter { value: 99 }).await;
 
-    let projection =
-        MaterializedView::<Counter, SqliteBackend>::with_backend(SqliteBackend { pool });
+    let projection = MaterializedView::<Counter, SqliteBackend>::with_backend(
+        SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     projection.rebuild_all().await.unwrap();
 

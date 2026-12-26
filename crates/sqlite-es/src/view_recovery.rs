@@ -238,7 +238,10 @@ mod tests {
     #[tokio::test]
     async fn reopening_retries_a_rejected_queue_replay_from_retained_events() {
         let pool = crate::testing::create_test_pool().await.unwrap();
-        let backend = SqliteBackend { pool: pool.clone() };
+        let backend = SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
+            .await
+            .unwrap();
+
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let id = JobId::new();
         let kind = JobKind::new("report");

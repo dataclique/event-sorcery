@@ -42,11 +42,10 @@ methods:
 | Command | `initialize(command)` | `transition(&self, command)` |
 | Event   | `originate(event)`    | `evolve(entity, event)`      |
 
-Command handlers return `Result<Effect<Self>, Self::Error>` synchronously.
-Pass observations such as the current time on the command. Persist them in
-events if the fold needs them during replay. Return a dispatch for external
-work: placing an order inside a handler could leave a live order behind if the
-commit fails.
+Command handlers return `Result<Effect<Self>, Self::Error>` synchronously. Pass
+observations such as the current time on the command. Persist them in events if
+the fold needs them during replay. Return a dispatch for external work: placing
+an order inside a handler could leave a live order behind if the commit fails.
 
 When migrating an existing entity, remove `#[async_trait]` from its
 `EventSourced` implementation and `async` from both handlers. For example,
@@ -73,10 +72,12 @@ const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
 Choose `sqlite_es::SqliteBackend` or `postgr_es::PostgresBackend` and supply its
 SQLx pool. For file-backed SQLite, use
 [WAL, full synchronous writes and a busy timeout of at least five seconds](../crates/sqlite-es/README.md#storage-setup).
-Prepare library storage with `EventBackend::bootstrap_persistence` or the
-adapter's complete migration set. Applications supply their own view tables.
-Build one store per entity type at startup and share it. Only the reactors
-attached to the store handling a command see that dispatch.
+Prepare library storage by copying the adapter's migrations into your
+application's `migrations/` directory alongside your view and projection tables,
+and pass the combined `&sqlx::migrate!()` to `bootstrap`. Reserve `MIGRATOR` for
+library-only ledgers that do not share `_sqlx_migrations` with application
+migrations. Build one store per entity type at startup and share it. Only the
+reactors attached to the store handling a command see that dispatch.
 
 - `type Materialized = Nil` and `MATERIALIZED_VIEW = Nil` give you a store.
 - `type Materialized = Table` and `MATERIALIZED_VIEW = Table("ticket_view")`
@@ -86,11 +87,10 @@ attached to the store handling a command see that dispatch.
 Given a prepared SQLite pool and the ID of an open ticket:
 
 ```rust
-let (store, tickets) = StoreBuilder::<SupportTicket, _>::with_backend(
-    sqlite_es::SqliteBackend { pool: pool.clone() },
-)
-.build()
-.await?;
+let backend = sqlite_es::SqliteBackend::bootstrap(pool, &sqlx::migrate!()).await?;
+let (store, tickets) = StoreBuilder::<SupportTicket, _>::with_backend(backend)
+    .build()
+    .await?;
 
 store.send(&id, SupportTicketCommand::Close { at: now }).await?;
 let closing = tickets.filter(STATUS, &Status::Closing).await?;
@@ -117,45 +117,45 @@ returns a successful verdict to the origin store.
 
 - In `transition`, use the embedded `DispatchedJob` guard to dispatch the job.
   In `initialize`, use `Effect::kickoff` for an initial dispatch.
-- Build the store with `runtime.store::<SupportTicket>().build().await?` on
-  each startup. The runtime delivers verdicts through that store, including its
+- Build the store with `runtime.store::<SupportTicket>().build().await?` on each
+  startup. The runtime delivers verdicts through that store, including its
   reactors. The job need not declare a destination.
 - Implement `Job::perform` and `Job::check`. Register only the dependencies:
   `worker! { NotifyClosed => Notifier, SweepStaleTickets }`.
 
-For independent work, save the caller ID and complete job before
-calling `runtime.dispatch(id, job)`. Include any external operation ID in
-that job. The same implementation can also run on behalf of an entity.
+For independent work, save the caller ID and complete job before calling
+`runtime.dispatch(id, job)`. Include any external operation ID in that job. The
+same implementation can also run on behalf of an entity.
 `DispatchResult::Created` and `DispatchResult::Existing` both carry the
-committed `Dispatch`. `runtime.load::<Receipt>(&id)` returns `Ok(None)` only
-for an unknown ID. `DispatchStatus` distinguishes pending work, success,
-rejection and exhaustion.
+committed `Dispatch`. `runtime.load::<Receipt>(&id)` returns `Ok(None)` only for
+an unknown ID. `DispatchStatus` distinguishes pending work, success, rejection
+and exhaustion.
 
 Changing the job for an existing ID returns `DispatchError::Conflict`.
 `DispatchError::Commit` does not prove rollback, and `DispatchError::Load` can
 occur when reading back a committed job. A failed read does not prove absence.
-Keep the original ID and job. Retry the same dispatch or load that ID
-rather than risk starting a second operation under a new ID.
+Keep the original ID and job. Retry the same dispatch or load that ID rather
+than risk starting a second operation under a new ID.
 
-`DispatchStatus::Exhausted` means the worker stopped trying. It does not establish
-rejection or prove that the operation never ran. Reusing the ID recovers the
-same job without restarting it. Reconcile the external effect using the saved
-job ID before authorizing replacement work.
+`DispatchStatus::Exhausted` means the worker stopped trying. It does not
+establish rejection or prove that the operation never ran. Reusing the ID
+recovers the same job without restarting it. Reconcile the external effect using
+the saved job ID before authorizing replacement work.
 
 For entity jobs, `DispatchFailure::Rejected` records a business rejection.
 `DispatchFailure::DeadLettered` can mean that a worker submitted the operation
 and crashed before recording its result. Dispatching again from `Failed` gives
-the replacement a new job ID and starts with `perform`, not `check`.
-Reconcile the previous job ID first or reuse a business operation key that the
-external service deduplicates across dispatches.
+the replacement a new job ID and starts with `perform`, not `check`. Reconcile
+the previous job ID first or reuse a business operation key that the external
+service deduplicates across dispatches.
 
 Match `DispatchFailure::DeadLettered` on `reason` and `detail`, not on the
 rendered message. `FailureDetail::ExecutionTimeout { limit }` retains the
-configured duration. `ClaimBudgetExhausted` means no execution claims remain;
-it does not identify why a worker failed to settle.
-`OperationRejected` marks the queue's dead letter after a rejection reaches the
-origin. Application errors and historical text remain `External(String)` even
-when their wording matches a framework error.
+configured duration. `ClaimBudgetExhausted` means no execution claims remain; it
+does not identify why a worker failed to settle. `OperationRejected` marks the
+queue's dead letter after a rejection reaches the origin. Application errors and
+historical text remain `External(String)` even when their wording matches a
+framework error.
 
 Run a native worker for each routed entity or independent job kind. Ordinary
 callers can see these jobs in `poll_jobs`, but `claim_job` skips them because
@@ -164,23 +164,23 @@ ordinary acknowledgement cannot settle a typed result. Pass a `JobKind` to
 when claiming. Reusing a worker name does not reuse the claim identity.
 
 Before upgrading an installation with unrouted entity jobs, stop legacy
-submissions and let the old workers finish delivery. The new entity worker
-skips those jobs even after a queue rebuild, leaving their origins in flight.
+submissions and let the old workers finish delivery. The new entity worker skips
+those jobs even after a queue rebuild, leaving their origins in flight.
 
 Use a stable, injective `Display` for keys. Keep the kind unique across all
-workers. While dispatch history is retained, keep the job, success and rejection codecs compatible. Recovery decodes the payload
-even for completed jobs.
+workers. While dispatch history is retained, keep the job, success and rejection
+codecs compatible. Recovery decodes the payload even for completed jobs.
 
 A verdict must survive a JSON round trip and fit PostgreSQL JSONB. Neither
-strings nor object keys may contain U+0000. If encoding fails before settlement, repair the codec before claims run out
-or reconcile the operation by job ID after exhaustion. If a worker cannot decode
-an already sealed verdict, delivery defers until a compatible reader is restored.
-The operation must not run again.
+strings nor object keys may contain U+0000. If encoding fails before settlement,
+repair the codec before claims run out or reconcile the operation by job ID
+after exhaustion. If a worker cannot decode an already sealed verdict, delivery
+defers until a compatible reader is restored. The operation must not run again.
 
 `Job::check` returns `Completed` only for an established outcome. `NotStarted`
-permits submission; `Unknown` defers it. Duplicate tolerance alone is not
-proof of success. The examples use a simulated notification result, not a
-delivery check.
+permits submission; `Unknown` defers it. Duplicate tolerance alone is not proof
+of success. The examples use a simulated notification result, not a delivery
+check.
 
 The [ticket example](../examples/simple/src/main.rs) recovers a sweep after
 restarting the runtime. The [order example](../examples/complex/src/main.rs)
@@ -272,7 +272,8 @@ CREATE INDEX IF NOT EXISTS support_ticket_view_status
     ON support_ticket_view (status);
 ```
 
-See the [PostgreSQL table layout](../crates/postgr-es/README.md#materialized-view-storage)
+See the
+[PostgreSQL table layout](../crates/postgr-es/README.md#materialized-view-storage)
 for the `JSONB` equivalent (`payload #>> '{Live,status}'`).
 
 For **enum-typed** entities, the JSON path changes per active variant
@@ -321,9 +322,10 @@ field so materialized views rebuild with the new shape.
 When an event structure changes incompatibly and a default would be misleading,
 use `cqrs_es::persist::EventUpcaster` (such as `SemanticVersionEventUpcaster`)
 to transform old payloads at load time and bump `DomainEvent::event_version()`
-for newly emitted events. `StoreBuilder` does not register `EventUpcaster`s directly: pass ordered
-`Box<dyn EventUpcaster>` values to deterministic multi-aggregate projections, or
-register them on `cqrs_es::persist::PersistedEventStore::with_upcasters`.
+for newly emitted events. `StoreBuilder` does not register `EventUpcaster`s
+directly: pass ordered `Box<dyn EventUpcaster>` values to deterministic
+multi-aggregate projections, or register them on
+`cqrs_es::persist::PersistedEventStore::with_upcasters`.
 
 ## Testing
 

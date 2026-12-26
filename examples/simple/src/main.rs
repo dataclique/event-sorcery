@@ -26,9 +26,9 @@ use support_ticket::{
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let pool = SqlitePool::connect(":memory:").await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    let backend =
+        sqlite_es::SqliteBackend::bootstrap(pool, &sqlx::migrate!("./migrations")).await?;
 
-    let backend = sqlite_es::SqliteBackend { pool: pool.clone() };
     let runtime = JobRuntime::build(backend.clone()).await?;
     let (store, projection) = runtime.store::<SupportTicket>().build().await?;
 

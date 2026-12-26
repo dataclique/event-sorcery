@@ -30,7 +30,10 @@ use sqlx::SqlitePool;
 fn creating_native_replay_futures_does_not_start_background_io() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let pool = runtime.block_on(create_test_pool()).unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = runtime
+        .block_on(SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR))
+        .unwrap();
+
     let repository = backend.persistence_repo(CompactionPolicy::Retain);
 
     drop(repository.stream_events::<TestAggregate>("unpolled"));
@@ -542,10 +545,12 @@ async fn job_identity_conflict_rolls_back_the_aggregate_event() {
         serde_json::json!({"payload": "existing"}),
         0,
     );
-    (SqliteBackend { pool: pool.clone() })
-        .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
+    (SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
-        .unwrap();
+        .unwrap())
+    .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
+    .await
+    .unwrap();
     let job_id_string = job_id.to_string();
     let queue_row_before_conflict = queue_row(&pool, &job_id_string).await;
 

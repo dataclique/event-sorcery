@@ -21,8 +21,8 @@ native Rust worker API is shared with SQLite.
 
 ## Global event order
 
-The `events` table carries a monotonic `id` identity column and `txid`
-(`xid8`, defaulting to `pg_current_xact_id()`), indexed on `(txid, id)`.
+The `events` table carries a monotonic `id` identity column and `txid` (`xid8`,
+defaulting to `pg_current_xact_id()`), indexed on `(txid, id)`.
 `PostgresEventRepository::event_head` and `read_events` scan rows with
 `txid < pg_snapshot_xmin(pg_current_snapshot())` ordered by `(txid, id)`,
 providing a lock-free, immutable global event order for multi-aggregate
@@ -30,19 +30,20 @@ projections without separate feed tables.
 
 ## Native stores
 
-Bootstrap library storage before building stores. The application owns the
-connection pool and shares it with the backend:
+Apply the library migrations by copying `migrations/` into your application's
+`migrations/` directory alongside your materialized view and projection tables,
+and pass the combined application migrator (`&sqlx::migrate!()`) to
+`PostgresBackend::bootstrap`. Reserve `&postgr_es::MIGRATOR` for library-only
+ledgers that do not share `_sqlx_migrations` with application migrations. The
+application owns the connection pool and shares it with the backend:
 
 ```rust
 use sqlx::PgPool;
 
-use event_sorcery::EventBackend;
-use postgr_es::{PostgresBackend, PostgresBackendError};
+use postgr_es::PostgresBackend;
 
-async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, PostgresBackendError> {
-    let backend = PostgresBackend { pool };
-    backend.bootstrap_persistence().await?;
-    Ok(backend)
+async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, postgr_es::PostgresBackendError> {
+    PostgresBackend::bootstrap(pool, &sqlx::migrate!()).await
 }
 ```
 
@@ -143,11 +144,11 @@ library migrations first. The repository commits the enqueue event and initial
 queue row in one transaction.
 
 The routing key identifies which job implementation should handle the payload.
-For a Rust `Job`, it must match that implementation's `KIND` (for
-example, `"send-email"`). It is persisted in job history and used by workers to
-select jobs. It is not the job instance's `JobId` or a worker name. This erased
-entry point cannot check that the payload matches the job implementation or that
-a worker is registered for the key.
+For a Rust `Job`, it must match that implementation's `KIND` (for example,
+`"send-email"`). It is persisted in job history and used by workers to select
+jobs. It is not the job instance's `JobId` or a worker name. This erased entry
+point cannot check that the payload matches the job implementation or that a
+worker is registered for the key.
 
 ```rust
 use cqrs_es::persist::PersistenceError;
@@ -189,11 +190,12 @@ a partial queue or advance the schema registry.
 
 ### Job ownership
 
-`PostgresBackend` implements `PersistenceBackend` (which extends `EventBackend`). A claim locks the job's queue row,
-reads its current lease, and lets the library decide whether to claim, skip, or
-abandon the job. The claim event, queue version, and lease commit in one
-transaction. An abandoned job records a terminal event and clears the lease. The
-claim budget is separate from the job's failure-attempt counter.
+`PostgresBackend` implements `PersistenceBackend` (which extends
+`EventBackend`). A claim locks the job's queue row, reads its current lease, and
+lets the library decide whether to claim, skip, or abandon the job. The claim
+event, queue version, and lease commit in one transaction. An abandoned job
+records a terminal event and clears the lease. The claim budget is separate from
+the job's failure-attempt counter.
 
 An extension appends `JobLeaseRenewed` and updates the queue in one transaction.
 The deadline is stored in Unix milliseconds. The original claim sequence stays
@@ -204,14 +206,15 @@ recorded deadline; an expired claim can be reclaimed.
 ### Run a worker
 
 After applying the library and application migrations, build one job runtime and
-share it across workers. For example, if `SendEmail` implements `Job`
-and `email_client` is its input:
+share it across workers. For example, if `SendEmail` implements `Job` and
+`email_client` is its input:
 
 ```rust,ignore
 use event_sorcery::{Clock, JobRuntime, WorkerConfig, worker};
 use postgr_es::PostgresBackend;
 
-let runtime = JobRuntime::build(PostgresBackend { pool }).await?;
+let backend = PostgresBackend::bootstrap(pool, &sqlx::migrate!()).await?;
+let runtime = JobRuntime::build(backend).await?;
 let monitor = worker!(runtime, WorkerConfig::default(), Clock::system(), {
     SendEmail => email_client,
 });
@@ -235,45 +238,14 @@ provider can deduplicate it.
 
 ## Migrations
 
-Use `PostgresBackend::bootstrap_persistence` to apply the library migrations
-from a pool. Bootstrap failures return `PostgresBackendError::Migration`, which
-retains the underlying SQLx migration error. Bootstrap closes its migration
-connection on drop, so failure or cancellation cannot return a connection
-holding the migration advisory lock to the pool.
+Copy the schema from this crate's `migrations/` directory into your
+application's `migrations/` directory alongside your materialized view and
+projection tables, and pass the combined migrator (`&sqlx::migrate!()`) to
+`PostgresBackend::bootstrap`. Reserve `&postgr_es::MIGRATOR` for library-only
+ledgers or tests without application migrations sharing `_sqlx_migrations`.
 
-Existing bootstrap error handlers should match `PostgresBackendError::Migration`
-instead of `sqlx::Error::Migrate`. The inner `sqlx::migrate::MigrateError` is
-unchanged. Import `EventBackend` to call the method:
-
-```rust,ignore
-use event_sorcery::EventBackend;
-use postgr_es::PostgresBackendError;
-
-match backend.bootstrap_persistence().await {
-    Err(PostgresBackendError::Migration(source)) => handle_migration_error(source),
-    result => result?,
-}
-```
-
-Use one storage schema consistently across all connections in a pool. Bootstrap
-and runtime use the first schema on the application search path containing
-`events`, or the first usable application schema for a new store. To initialize
-an independent tenant, omit existing stores from its initial search path.
-Ordinary nonpublic stores can use a dedicated schema: `bootstrap_persistence`
-installs the bootstrap migration there and keeps its migration ledger separate
-from `public`. Run tenant application migrations separately.
-
-Public storage requires PostgreSQL 15 or later. For ordinary `public` storage,
-an application migrator that includes the complete set from this crate's
-`migrations/` directory can replace library bootstrap.
-
-If the library and application run separate migrators in the same schema, give
-them distinct migration history tables from the first run. For example, leave
-the library on `_sqlx_migrations` and configure the application migrator with
-`dangerous_set_table_name("_app_sqlx_migrations")`. Sharing the default table
-makes either migrator reject versions present only in the other set
-(`VersionMissing`), regardless of execution order. Do not rename an existing
-history table without preserving its migration records.
+Public storage requires PostgreSQL 15 or later. Use one storage schema
+consistently across all connections in a pool.
 
 The backend crates watch their migration directories so SQL-only changes rebuild
 the embedded migrator.

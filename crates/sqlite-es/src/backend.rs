@@ -16,8 +16,28 @@ use crate::{SqliteJobError, claim_job, enqueue_job, renew_job};
 /// The application pool must use WAL, a busy timeout of at least 5 seconds, and full synchronous writes.
 #[derive(Clone)]
 pub struct SqliteBackend {
-    /// Pool shared by the repository, registry, views and job queue.
-    pub pool: SqlitePool,
+    pool: SqlitePool,
+}
+
+impl SqliteBackend {
+    /// Applies `migrator` to `pool` and returns a ready SQLite backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteJobError`] if applying migrations fails.
+    pub async fn bootstrap(
+        pool: SqlitePool,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> Result<Self, SqliteJobError> {
+        migrator.run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Returns the underlying SQLite connection pool.
+    #[must_use]
+    pub const fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
 }
 
 impl PersistenceBackend for SqliteBackend {

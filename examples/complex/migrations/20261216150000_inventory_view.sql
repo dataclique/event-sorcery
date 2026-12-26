@@ -1,6 +1,6 @@
 -- PostgreSQL materialized view for the Inventory aggregate.
 -- Library storage tables (`events`, `snapshots`, `job_queue_projection`) are
--- provisioned separately by `PostgresBackend::bootstrap_persistence()`.
+-- provisioned separately by `postgr_es::MIGRATOR`.
 
 CREATE TABLE IF NOT EXISTS inventory_view (
     view_id TEXT PRIMARY KEY,

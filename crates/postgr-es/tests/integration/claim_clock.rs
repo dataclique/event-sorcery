@@ -10,8 +10,8 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 
 use event_sorcery::{
-    Clock, EventBackend, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime,
-    JobStatus, Never, WorkerConfig, worker,
+    Clock, Job, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime, JobStatus, Never,
+    WorkerConfig, worker,
 };
 use postgr_es::PostgresBackend;
 
@@ -80,11 +80,7 @@ async fn verify_claim_clock(
         .connect_with(pool.connect_options().as_ref().clone())
         .await?;
 
-    let backend = PostgresBackend {
-        pool: writer_pool.clone(),
-    };
-
-    backend.bootstrap_persistence().await?;
+    let backend = PostgresBackend::bootstrap(writer_pool.clone(), &postgr_es::MIGRATOR).await?;
     let runtime = JobRuntime::build(backend).await?;
     let job_id = JobId::new();
     let job_key = job_id.to_string();

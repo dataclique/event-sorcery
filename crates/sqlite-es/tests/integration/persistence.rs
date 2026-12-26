@@ -12,7 +12,7 @@ use event_sorcery::{
     Never, Nil, ReconcileError, SchemaRegistry, Store, StoreBuilder, StreamIdentity, Table,
     ViewUpdateError, buffer_pending_job, register_schema, with_pending_jobs,
 };
-use sqlite_es::{Engine, SqliteBackend, SqliteJobError, SqliteViewRepository};
+use sqlite_es::{Engine, MIGRATOR, SqliteBackend, SqliteViewRepository};
 
 #[tokio::test]
 async fn event_backend_bootstrap_initializes_the_existing_sqlite_schema() {
@@ -21,8 +21,7 @@ async fn event_backend_bootstrap_initializes_the_existing_sqlite_schema() {
         .connect(":memory:")
         .await
         .unwrap();
-    let backend = SqliteBackend { pool };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = SqliteBackend::bootstrap(pool, &MIGRATOR).await.unwrap();
 
     let stream = StreamIdentity::new("backend-migration-test", "one");
     let event = SerializedEvent {
@@ -34,7 +33,7 @@ async fn event_backend_bootstrap_initializes_the_existing_sqlite_schema() {
         payload: json!({}),
         metadata: json!({}),
     };
-    let engine = Engine::new(backend.pool);
+    let engine = Engine::new(backend.pool().clone());
     engine
         .commit(CommitRequest::new(
             stream.clone(),
@@ -115,8 +114,6 @@ impl EventBackend for NarrowBackend {
 
     type Database = Sqlite;
 
-    type BootstrapError = SqliteJobError;
-
     fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
         let Self(backend) = self;
         backend.persistence_repo(policy)
@@ -182,11 +179,6 @@ impl EventBackend for NarrowBackend {
         SqliteBackend::is_retryable_view_error(error)
     }
 
-    async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
-        let Self(backend) = self;
-        backend.bootstrap_persistence().await
-    }
-
     async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
         let Self(backend) = self;
         backend.event_head().await
@@ -223,9 +215,13 @@ impl EventBackend for NarrowBackend {
 #[tokio::test]
 async fn narrow_backend_types_do_not_require_worker_capabilities() {
     let pool = SqlitePool::connect(":memory:").await.unwrap();
-    let backend = NarrowBackend(SqliteBackend { pool: pool.clone() });
+    let backend = NarrowBackend(
+        SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
-    backend.bootstrap_persistence().await.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
     let _: <SqliteBackend as EventBackend>::PersistenceRepo =
         backend.persistence_repo(CompactionPolicy::Retain);
     let _: Option<Store<SchemaRegistry, NarrowBackend>> = None;
@@ -261,8 +257,11 @@ async fn schema_registration_is_idempotent_and_records_each_upgrade_once() {
         .connect(":memory:")
         .await
         .unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
+    MIGRATOR.run(&pool).await.unwrap();
 
     register_schema::<SchemaProbe<1, false>, _>(backend.persistence_repo(CompactionPolicy::Retain))
         .await
@@ -315,8 +314,11 @@ async fn schema_registration_does_not_commit_the_callers_pending_jobs() {
         .connect(":memory:")
         .await
         .unwrap();
-    let backend = SqliteBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
+    MIGRATOR.run(&pool).await.unwrap();
     let job_id = JobId::new();
 
     with_pending_jobs(async {
@@ -353,8 +355,11 @@ async fn schema_registration_does_not_commit_the_callers_pending_jobs() {
 #[tokio::test]
 async fn schema_registration_preserves_the_storage_error_chain() {
     let pool = SqlitePool::connect(":memory:").await.unwrap();
-    let repository =
-        (SqliteBackend { pool: pool.clone() }).persistence_repo(CompactionPolicy::Retain);
+    let repository = (SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap())
+    .persistence_repo(CompactionPolicy::Retain);
+
     pool.close().await;
 
     let error = register_schema::<SchemaProbe<1, false>, _>(repository)

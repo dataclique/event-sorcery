@@ -175,15 +175,19 @@ async fn test_pool() -> SqlitePool {
 }
 
 async fn create_widget(pool: &SqlitePool, id: u64) {
-    test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() })
-        .send(
-            &NumericId(id),
-            WidgetCommand::Create {
-                name: "test-widget".to_owned(),
-            },
-        )
-        .await
-        .unwrap();
+    test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .send(
+        &NumericId(id),
+        WidgetCommand::Create {
+            name: "test-widget".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -191,7 +195,10 @@ async fn load_entity_replays_events_without_a_snapshot() {
     type ReplayWidget = WindowedWidget<2, 3>;
 
     let pool = test_pool().await;
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let store = test_store::<ReplayWidget, _>(&backend);
 
     store
@@ -223,7 +230,10 @@ async fn load_entity_replays_events_without_a_snapshot() {
 #[tokio::test]
 async fn standalone_command_persists_the_new_entity() {
     let pool = test_pool().await;
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let id = NumericId(42);
 
     send_command::<Widget>(
@@ -236,7 +246,12 @@ async fn standalone_command_persists_the_new_entity() {
     .await
     .unwrap();
 
-    let store = test_store::<Widget, _>(&SqliteBackend { pool });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool, &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     let entity = store.load(&id).await.unwrap().unwrap();
     assert_eq!(entity.name, "standalone");
 }
@@ -246,7 +261,10 @@ async fn compact_after_snapshot_preserves_suffix_and_uncovered_streams() {
     type PartialSnapshot = WindowedWidget<2, 3>;
 
     let pool = test_pool().await;
-    let backend = SqliteBackend { pool: pool.clone() };
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let store = test_store::<PartialSnapshot, _>(&backend);
     let unrelated = test_store::<Widget, _>(&backend);
     let covered = NumericId(1);
@@ -344,7 +362,11 @@ async fn compact_after_snapshot_preserves_suffix_and_uncovered_streams() {
 #[tokio::test]
 async fn load_entity_uses_snapshot_after_events_are_compacted() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     store
         .send(
@@ -380,9 +402,14 @@ async fn load_entity_uses_snapshot_after_events_are_compacted() {
     .unwrap();
     assert_eq!(event_count, 0);
 
-    let entity = load_entity::<Widget>(&SqliteBackend { pool: pool.clone() }, &NumericId(42))
-        .await
-        .unwrap();
+    let entity = load_entity::<Widget>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+        &NumericId(42),
+    )
+    .await
+    .unwrap();
 
     let widget = entity.expect("entity should load from snapshot after compaction");
     assert_eq!(widget.name, "second");
@@ -391,7 +418,11 @@ async fn load_entity_uses_snapshot_after_events_are_compacted() {
 #[tokio::test]
 async fn commands_still_commit_after_events_are_compacted() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     store
         .send(
@@ -422,9 +453,15 @@ async fn commands_still_commit_after_events_are_compacted() {
         .await
         .unwrap();
 
-    let entity = load_entity::<Widget>(&SqliteBackend { pool: pool.clone() }, &NumericId(42))
-        .await
-        .unwrap();
+    let entity = load_entity::<Widget>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+        &NumericId(42),
+    )
+    .await
+    .unwrap();
+
     let widget = entity.expect("entity should exist after a post-compaction command");
     assert_eq!(widget.name, "second");
 }
@@ -448,7 +485,12 @@ async fn oversized_retention_window_is_rejected() {
 #[tokio::test]
 async fn windowed_compaction_preserves_the_unsnapshotted_tail() {
     let pool = test_pool().await;
-    let store = test_store::<WindowedWidget<1, 3>, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<WindowedWidget<1, 3>, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     store
         .send(
             &NumericId(7),
@@ -487,18 +529,27 @@ async fn windowed_compaction_preserves_the_unsnapshotted_tail() {
     .await
     .unwrap();
     assert_eq!(remaining, vec![4, 5]);
-    let entity =
-        load_entity::<WindowedWidget<1, 3>>(&SqliteBackend { pool: pool.clone() }, &NumericId(7))
+    let entity = load_entity::<WindowedWidget<1, 3>>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
-            .unwrap()
-            .unwrap();
+            .unwrap(),
+        &NumericId(7),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
     assert_eq!(entity.name, "fifth");
 }
 
 #[tokio::test]
 async fn retain_last_keeps_the_newest_window_and_the_entity_loads() {
     let pool = test_pool().await;
-    let store = test_store::<WindowedWidget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<WindowedWidget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     store
         .send(
@@ -540,19 +591,33 @@ async fn retain_last_keeps_the_newest_window_and_the_entity_loads() {
     .unwrap();
     assert_eq!(remaining, vec![4, 5], "the newest window survives");
 
-    let entity =
-        load_entity::<WindowedWidget>(&SqliteBackend { pool: pool.clone() }, &NumericId(7))
+    let entity = load_entity::<WindowedWidget>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
-            .unwrap()
-            .expect("the entity loads from snapshot plus the retained window");
+            .unwrap(),
+        &NumericId(7),
+    )
+    .await
+    .unwrap()
+    .expect("the entity loads from snapshot plus the retained window");
+
     assert_eq!(entity.name, "fifth");
 }
 
 #[tokio::test]
 async fn windowed_compaction_isolates_streams_and_preserves_unsnapshotted_events() {
     let pool = test_pool().await;
-    let windowed = test_store::<WindowedWidget<2, 5>, _>(&SqliteBackend { pool: pool.clone() });
-    let unrelated = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let windowed = test_store::<WindowedWidget<2, 5>, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
+    let unrelated = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     for (aggregate_id, event_count) in [(7, 6), (8, 11), (9, 4)] {
         windowed
@@ -644,7 +709,11 @@ async fn windowed_compaction_isolates_streams_and_preserves_unsnapshotted_events
 #[tokio::test]
 async fn snapshot_version_advances_across_loads() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     store
         .send(
@@ -750,7 +819,11 @@ async fn snapshot_rebuild_applies_events_exactly_once() {
     }
 
     let pool = test_pool().await;
-    let store = test_store::<Tally, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Tally, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     // SNAPSHOT_SIZE = 1 forces commit's snapshot rebuild
     // (`update_snapshot_with_events`) after every command, exercising the
@@ -770,9 +843,15 @@ async fn snapshot_rebuild_applies_events_exactly_once() {
         .await
         .unwrap();
 
-    let entity = load_entity::<Tally>(&SqliteBackend { pool: pool.clone() }, &NumericId(1))
-        .await
-        .unwrap();
+    let entity = load_entity::<Tally>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+        &NumericId(1),
+    )
+    .await
+    .unwrap();
+
     let tally = entity.expect("tally should exist after three commands");
     assert_eq!(tally.count, 2);
 
@@ -844,7 +923,12 @@ async fn retain_policy_does_not_compact_events() {
     }
 
     let pool = test_pool().await;
-    let store = test_store::<RetainedWidget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<RetainedWidget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     store
         .send(
             &NumericId(7),
@@ -886,9 +970,14 @@ async fn retain_policy_does_not_compact_events() {
 async fn load_entity_returns_none_when_no_events() {
     let pool = test_pool().await;
 
-    let entity = load_entity::<Widget>(&SqliteBackend { pool: pool.clone() }, &NumericId(999))
-        .await
-        .unwrap();
+    let entity = load_entity::<Widget>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+        &NumericId(999),
+    )
+    .await
+    .unwrap();
 
     assert!(entity.is_none(), "expected None for nonexistent aggregate");
 }
@@ -909,7 +998,11 @@ async fn load_all_ids_returns_parsed_ids() {
 #[tokio::test]
 async fn aggregate_ids_deduplicate_event_and_snapshot_rows_before_sorting_and_counting() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
 
     for id in [2, 10, 3] {
         store
@@ -944,7 +1037,12 @@ async fn aggregate_ids_deduplicate_event_and_snapshot_rows_before_sorting_and_co
 #[tokio::test]
 async fn load_ids_paginated_orders_by_maximum_rowid_after_an_append() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     for id in [1, 2] {
         store
             .send(
@@ -989,7 +1087,12 @@ async fn load_ids_paginated_orders_by_maximum_rowid_after_an_append() {
 #[tokio::test]
 async fn paginated_ids_break_event_and_snapshot_rowid_ties_by_id() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     for id in [10, 2] {
         store
             .send(
@@ -1037,7 +1140,12 @@ async fn paginated_ids_break_event_and_snapshot_rowid_ties_by_id() {
 #[tokio::test]
 async fn load_all_ids_includes_snapshot_only_aggregates() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     store
         .send(
             &NumericId(30),
@@ -1061,7 +1169,12 @@ async fn load_all_ids_includes_snapshot_only_aggregates() {
 #[tokio::test]
 async fn paginated_ids_use_descending_snapshot_rowids_for_snapshot_only_streams() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     for id in [3, 12, 2] {
         store
             .send(
@@ -1146,15 +1259,19 @@ async fn load_all_ids_errors_on_unparseable_id() {
 async fn load_all_ids_ignores_other_aggregate_types() {
     let pool = test_pool().await;
     create_widget(&pool, 1).await;
-    test_store::<WindowedWidget, _>(&SqliteBackend { pool: pool.clone() })
-        .send(
-            &NumericId(2),
-            WidgetCommand::Create {
-                name: "unrelated".to_owned(),
-            },
-        )
-        .await
-        .unwrap();
+    test_store::<WindowedWidget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    )
+    .send(
+        &NumericId(2),
+        WidgetCommand::Create {
+            name: "unrelated".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
 
     let ids = sqlite_es::load_all_ids::<NumericId>(&pool, Widget::AGGREGATE_TYPE)
         .await
@@ -1166,7 +1283,12 @@ async fn load_all_ids_ignores_other_aggregate_types() {
 #[tokio::test]
 async fn count_aggregates_includes_snapshot_only_aggregates() {
     let pool = test_pool().await;
-    let store = test_store::<Widget, _>(&SqliteBackend { pool: pool.clone() });
+    let store = test_store::<Widget, _>(
+        &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+            .await
+            .unwrap(),
+    );
+
     store
         .send(
             &NumericId(30),

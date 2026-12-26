@@ -5,8 +5,8 @@ use sqlx::PgPool;
 
 use event_sorcery::DispatchResult::{Created, Existing};
 use event_sorcery::{
-    DispatchError, DispatchStatus, EventBackend, Job, JobContext, JobFailure, JobId, JobOutcome,
-    JobRuntime, JobStatus, Never,
+    DispatchError, DispatchStatus, Job, JobContext, JobFailure, JobId, JobOutcome, JobRuntime,
+    JobStatus, Never,
 };
 use postgr_es::PostgresBackend;
 
@@ -65,8 +65,10 @@ impl Job for Measurement {
 }
 
 async fn runtime(pool: PgPool) -> JobRuntime<PostgresBackend> {
-    let backend = PostgresBackend { pool };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = PostgresBackend::bootstrap(pool, &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
+
     JobRuntime::build(backend).await.unwrap()
 }
 
@@ -145,8 +147,10 @@ async fn different_kinds_recover_independently_under_the_same_id(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn independent_runtimes_share_one_dispatch(pool: PgPool) {
-    let backend = PostgresBackend { pool: pool.clone() };
-    backend.bootstrap_persistence().await.unwrap();
+    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
+        .await
+        .unwrap();
+
     let left = JobRuntime::build(backend.clone()).await.unwrap();
     let right = JobRuntime::build(backend).await.unwrap();
     assert!(left.load::<Report>(&1).await.unwrap().is_none());
