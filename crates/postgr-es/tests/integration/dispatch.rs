@@ -175,6 +175,7 @@ async fn restarted_dispatch_reconciles_without_resubmitting_and_delivers_verdict
     let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
         .await
         .unwrap();
+
     let original = JobRuntime::build(backend.clone()).await.unwrap();
     let origin = original.store::<Request>().build().await.unwrap();
     let origin_id = 7;

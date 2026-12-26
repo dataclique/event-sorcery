@@ -52,19 +52,12 @@ nu scripts/check-examples.nu
 
 ## Migrations
 
-Two separate migration sets are applied on startup:
-
-1. **Library storage migrations** (`events`, `snapshots`,
-   `job_queue_projection`) are applied by `postgr_es::MIGRATOR.run(&pool)` and
-   recorded in `_sqlx_migrations`.
-2. **Application view migrations** (`migrations/*_inventory_view.sql`) create
-   the PostgreSQL `inventory_view` table (`view_id TEXT PRIMARY KEY`,
-   `version BIGINT NOT NULL CHECK (version > 0)`, `payload JSONB NOT NULL`) and
-   are recorded in a separate history table (`_app_sqlx_migrations`) via
-   `dangerous_set_table_name("_app_sqlx_migrations")`.
-
-Keeping library and application migration history in distinct tables ensures
-neither migrator rejects versions belonging to the other set.
+`examples/complex/migrations/` combines the `postgr-es` storage schema
+(`events`, `snapshots`, `job_queue_projection`) with the application's
+`inventory_view` table (`view_id TEXT PRIMARY KEY`,
+`version BIGINT NOT NULL CHECK (version > 0)`, `payload JSONB NOT NULL`).
+`PostgresBackend::bootstrap(pool, &sqlx::migrate!("./migrations"))` applies all
+migrations together in `_sqlx_migrations`.
 
 ## What it covers
 
@@ -89,11 +82,10 @@ neither migrator rejects versions belonging to the other set.
 
 ## Why these choices
 
-**Separate library and application migrators.** `postgr_es::MIGRATOR` owns the
-canonical `postgr-es` schema, while `examples/complex/migrations/` owns only the
-example's `inventory_view` table (`JSONB` payload). Production applications can
-also copy the library migrations into a single `migrations/` directory and run
-`sqlx::migrate!` once.
+**Combined application migrations.** Copying `crates/postgr-es/migrations/` into
+`examples/complex/migrations/` alongside `inventory_view` lets
+`PostgresBackend::bootstrap(pool, &sqlx::migrate!("./migrations"))` apply the
+entire schema through one `_sqlx_migrations` table.
 
 **Shared reactor via `Arc`.** A multi-entity reactor depends on multiple stores,
 so the same `Arc<StockAlert>` is wired into each entity's `StoreBuilder` via

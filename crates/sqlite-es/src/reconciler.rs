@@ -201,6 +201,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+
         registry
             .send(
                 &"not-the-registry".to_owned(),
@@ -214,6 +215,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+
         other
             .send(&SCHEMA_REGISTRY_ID.to_owned(), ())
             .await
@@ -318,6 +320,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+
         let id = "legacy-widget".to_string();
         for _ in 0..commands {
             store.send(&id, ()).await.unwrap();

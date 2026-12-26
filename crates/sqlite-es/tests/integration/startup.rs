@@ -252,6 +252,7 @@ async fn startup_rebuild_failure_restores_views_and_leaves_registry_unchanged() 
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     sqlx::query(
         "CREATE TABLE tally_view (
                 view_id TEXT PRIMARY KEY,
@@ -360,6 +361,7 @@ async fn schema_change_rebuilds_incompatible_current_view() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let store = event_sorcery::test_store::<Tally, _>(&backend);
     let id = "tally-1".to_owned();
     for _ in 0..3 {
@@ -417,6 +419,7 @@ async fn schema_version_bump_repairs_legacy_revision_before_live_delivery() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let (old_store, _) = StoreBuilder::<Tally<0>, _>::with_backend(backend.clone())
         .build()
         .await

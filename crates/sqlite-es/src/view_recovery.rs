@@ -241,6 +241,7 @@ mod tests {
         let backend = SqliteBackend::bootstrap(pool.clone(), &crate::MIGRATOR)
             .await
             .unwrap();
+
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let id = JobId::new();
         let kind = JobKind::new("report");

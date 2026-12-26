@@ -258,6 +258,7 @@ async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
         let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
             .unwrap();
+
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let Created(original) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
             panic!("expected a new job");
@@ -484,6 +485,7 @@ async fn version_three_upgrade_rebuilds_legacy_pending_work() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let id = JobId::new();
     runtime

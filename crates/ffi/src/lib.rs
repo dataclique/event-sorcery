@@ -286,6 +286,7 @@ pub unsafe extern "C" fn es_open(
         let jobs = runtime
             .block_on(JobRuntime::build(backend))
             .map_err(|error| AbiError::JobRuntime(Box::new(error)))?;
+
         let store = Arc::new(EsStore {
             state: Mutex::new(StoreState::Open { active_calls: 0 }),
             state_changed: Condvar::new(),

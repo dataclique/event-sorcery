@@ -352,6 +352,7 @@ mod tests {
         let backend = SqliteBackend::bootstrap(pool, &crate::MIGRATOR)
             .await
             .unwrap();
+
         let head = backend.event_head().await.unwrap().unwrap();
         let cursor = EventPosition {
             tx: 0,

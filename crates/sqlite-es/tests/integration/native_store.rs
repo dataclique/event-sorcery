@@ -198,6 +198,7 @@ async fn load_entity_replays_events_without_a_snapshot() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let store = test_store::<ReplayWidget, _>(&backend);
 
     store
@@ -232,6 +233,7 @@ async fn standalone_command_persists_the_new_entity() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let id = NumericId(42);
 
     send_command::<Widget>(
@@ -249,6 +251,7 @@ async fn standalone_command_persists_the_new_entity() {
             .await
             .unwrap(),
     );
+
     let entity = store.load(&id).await.unwrap().unwrap();
     assert_eq!(entity.name, "standalone");
 }
@@ -261,6 +264,7 @@ async fn compact_after_snapshot_preserves_suffix_and_uncovered_streams() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let store = test_store::<PartialSnapshot, _>(&backend);
     let unrelated = test_store::<Widget, _>(&backend);
     let covered = NumericId(1);
@@ -457,6 +461,7 @@ async fn commands_still_commit_after_events_are_compacted() {
     )
     .await
     .unwrap();
+
     let widget = entity.expect("entity should exist after a post-compaction command");
     assert_eq!(widget.name, "second");
 }
@@ -485,6 +490,7 @@ async fn windowed_compaction_preserves_the_unsnapshotted_tail() {
             .await
             .unwrap(),
     );
+
     store
         .send(
             &NumericId(7),
@@ -532,6 +538,7 @@ async fn windowed_compaction_preserves_the_unsnapshotted_tail() {
     .await
     .unwrap()
     .unwrap();
+
     assert_eq!(entity.name, "fifth");
 }
 
@@ -593,6 +600,7 @@ async fn retain_last_keeps_the_newest_window_and_the_entity_loads() {
     .await
     .unwrap()
     .expect("the entity loads from snapshot plus the retained window");
+
     assert_eq!(entity.name, "fifth");
 }
 
@@ -604,6 +612,7 @@ async fn windowed_compaction_isolates_streams_and_preserves_unsnapshotted_events
             .await
             .unwrap(),
     );
+
     let unrelated = test_store::<Widget, _>(
         &SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
@@ -842,6 +851,7 @@ async fn snapshot_rebuild_applies_events_exactly_once() {
     )
     .await
     .unwrap();
+
     let tally = entity.expect("tally should exist after three commands");
     assert_eq!(tally.count, 2);
 
@@ -918,6 +928,7 @@ async fn retain_policy_does_not_compact_events() {
             .await
             .unwrap(),
     );
+
     store
         .send(
             &NumericId(7),
@@ -1031,6 +1042,7 @@ async fn load_ids_paginated_orders_by_maximum_rowid_after_an_append() {
             .await
             .unwrap(),
     );
+
     for id in [1, 2] {
         store
             .send(
@@ -1080,6 +1092,7 @@ async fn paginated_ids_break_event_and_snapshot_rowid_ties_by_id() {
             .await
             .unwrap(),
     );
+
     for id in [10, 2] {
         store
             .send(
@@ -1132,6 +1145,7 @@ async fn load_all_ids_includes_snapshot_only_aggregates() {
             .await
             .unwrap(),
     );
+
     store
         .send(
             &NumericId(30),
@@ -1160,6 +1174,7 @@ async fn paginated_ids_use_descending_snapshot_rowids_for_snapshot_only_streams(
             .await
             .unwrap(),
     );
+
     for id in [3, 12, 2] {
         store
             .send(
@@ -1273,6 +1288,7 @@ async fn count_aggregates_includes_snapshot_only_aggregates() {
             .await
             .unwrap(),
     );
+
     store
         .send(
             &NumericId(30),

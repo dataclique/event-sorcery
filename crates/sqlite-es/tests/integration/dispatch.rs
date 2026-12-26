@@ -177,6 +177,7 @@ async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
     let origin = runtime.store::<Desk>().build().await.unwrap();
 
@@ -248,6 +249,7 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
         let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
             .await
             .unwrap();
+
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let origin = runtime.store::<Desk>().build().await.unwrap();
         origin
@@ -337,6 +339,7 @@ async fn dispatched_job_settles_through_a_real_store() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let original = JobRuntime::build(backend.clone()).await.unwrap();
     let desk_store = original.store::<Desk>().build().await.unwrap();
 

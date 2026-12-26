@@ -73,11 +73,11 @@ Choose `sqlite_es::SqliteBackend` or `postgr_es::PostgresBackend` and supply its
 SQLx pool. For file-backed SQLite, use
 [WAL, full synchronous writes and a busy timeout of at least five seconds](../crates/sqlite-es/README.md#storage-setup).
 Prepare library storage by copying the adapter's migrations into your
-application's `migrations/` directory (or running `MIGRATOR.run(&pool)`
-directly) and applying them with `sqlx::migrate!`. Applications include their
-own view and projection tables in their SQL migrations. Build one store per
-entity type at startup and share it. Only the reactors attached to the store
-handling a command see that dispatch.
+application's `migrations/` directory alongside your view and projection tables,
+and pass the combined `&sqlx::migrate!()` to `bootstrap`. Reserve `MIGRATOR` for
+library-only ledgers that do not share `_sqlx_migrations` with application
+migrations. Build one store per entity type at startup and share it. Only the
+reactors attached to the store handling a command see that dispatch.
 
 - `type Materialized = Nil` and `MATERIALIZED_VIEW = Nil` give you a store.
 - `type Materialized = Table` and `MATERIALIZED_VIEW = Table("ticket_view")`
@@ -89,9 +89,8 @@ Given a prepared SQLite pool and the ID of an open ticket:
 ```rust
 let backend = sqlite_es::SqliteBackend::bootstrap(pool, &sqlx::migrate!()).await?;
 let (store, tickets) = StoreBuilder::<SupportTicket, _>::with_backend(backend)
-)
-.build()
-.await?;
+    .build()
+    .await?;
 
 store.send(&id, SupportTicketCommand::Close { at: now }).await?;
 let closing = tickets.filter(STATUS, &Status::Closing).await?;

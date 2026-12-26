@@ -79,6 +79,7 @@ async fn catch_up_rejects_history_that_enters_a_failed_lifecycle() {
     .build()
     .await
     .unwrap();
+
     store.send(&"legacy".to_string(), ()).await.unwrap();
     drop(store);
     sqlx::query("DELETE FROM recovery_projection")
@@ -90,6 +91,7 @@ async fn catch_up_rejects_history_that_enters_a_failed_lifecycle() {
             .await
             .unwrap(),
     );
+
     let error = projection.catch_up().await.unwrap_err();
     assert!(matches!(error, MaterializedViewError::Lifecycle(source)
             if matches!(*source, LifecycleError::EventCantOriginate { event: RecoveryEvent::Created })));
@@ -109,6 +111,7 @@ async fn catch_up_rejects_history_that_enters_a_failed_lifecycle() {
     )
     .build()
     .await;
+
     let Err(ReconcileError::Persistence {
         source: cqrs_es::persist::PersistenceError::UnknownError(source),
         ..
@@ -213,6 +216,7 @@ async fn native_dispatch_recovers_its_stream_even_if_an_unrelated_stream_cannot_
     .build()
     .await
     .unwrap();
+
     let current_id = "z-current".to_owned();
     let unrelated_id = "a-unrelated".to_owned();
     store.send(&current_id, 0).await.unwrap();
@@ -325,6 +329,7 @@ async fn catch_up_replays_missed_events() {
             .await
             .unwrap(),
     );
+
     let id = "counter-1".to_owned();
     store.send(&id, 0).await.unwrap();
     store.send(&id, 2).await.unwrap();
@@ -387,6 +392,7 @@ async fn catch_up_is_idempotent() {
             .await
             .unwrap(),
     );
+
     let id = "counter-1".to_owned();
     store.send(&id, 0).await.unwrap();
     store.send(&id, 2).await.unwrap();
@@ -558,6 +564,7 @@ async fn catch_up_recovers_from_incompatible_view_payload() {
             .await
             .unwrap(),
     );
+
     projection.catch_up().await.unwrap();
 
     let payload: String =
@@ -640,6 +647,7 @@ async fn rebuild_refuses_snapshot_only_history_after_switching_to_retain() {
     .build()
     .await
     .unwrap();
+
     let id = "compacted".to_owned();
     store.send(&id, 0).await.unwrap();
     let stream = StreamIdentity::new(Counter::AGGREGATE_TYPE, id.clone());

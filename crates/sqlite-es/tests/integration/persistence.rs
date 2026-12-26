@@ -260,6 +260,7 @@ async fn schema_registration_is_idempotent_and_records_each_upgrade_once() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     MIGRATOR.run(&pool).await.unwrap();
 
     register_schema::<SchemaProbe<1, false>, _>(backend.persistence_repo(CompactionPolicy::Retain))
@@ -316,6 +317,7 @@ async fn schema_registration_does_not_commit_the_callers_pending_jobs() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     MIGRATOR.run(&pool).await.unwrap();
     let job_id = JobId::new();
 
@@ -357,6 +359,7 @@ async fn schema_registration_preserves_the_storage_error_chain() {
         .await
         .unwrap())
     .persistence_repo(CompactionPolicy::Retain);
+
     pool.close().await;
 
     let error = register_schema::<SchemaProbe<1, false>, _>(repository)

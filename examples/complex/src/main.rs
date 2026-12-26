@@ -42,10 +42,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         |_| "DATABASE_URL must point to a PostgreSQL database (see examples/complex/README.md)",
     )?;
     let pool = PgPool::connect(&database_url).await?;
-    let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR).await?;
-    let mut app_migrator = sqlx::migrate!("./migrations");
-    app_migrator.dangerous_set_table_name("_app_sqlx_migrations");
-    app_migrator.run(&pool).await?;
+    let backend = PostgresBackend::bootstrap(pool, &sqlx::migrate!("./migrations")).await?;
 
     // One reactor instance, shared across both stores. cqrs-es dispatches
     // every event to every registered reactor for that aggregate type;

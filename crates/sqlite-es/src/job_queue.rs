@@ -420,6 +420,7 @@ mod tests {
         )
         .await
         .unwrap();
+
         let id = JobId::new();
         let kind = JobKind::new("mail");
         runtime

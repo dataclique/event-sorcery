@@ -30,9 +30,11 @@ projections without separate feed tables.
 
 ## Native stores
 
-Apply the library migrations (either by copying `migrations/` into your
-application's `migrations/` directory and running `sqlx::migrate!`, or by
-running `postgr_es::MIGRATOR.run(&pool)`) before building stores. The
+Apply the library migrations by copying `migrations/` into your application's
+`migrations/` directory alongside your materialized view and projection tables,
+and pass the combined application migrator (`&sqlx::migrate!()`) to
+`PostgresBackend::bootstrap`. Reserve `&postgr_es::MIGRATOR` for library-only
+ledgers that do not share `_sqlx_migrations` with application migrations. The
 application owns the connection pool and shares it with the backend:
 
 ```rust
@@ -40,8 +42,8 @@ use sqlx::PgPool;
 
 use postgr_es::PostgresBackend;
 
-async fn setup(pool: PgPool) -> Result<PostgresBackend, postgr_es::PostgresBackendError> {
-    PostgresBackend::bootstrap(pool, &postgr_es::MIGRATOR).await
+async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, postgr_es::PostgresBackendError> {
+    PostgresBackend::bootstrap(pool, &sqlx::migrate!()).await
 }
 ```
 
@@ -211,7 +213,7 @@ share it across workers. For example, if `SendEmail` implements `Job` and
 use event_sorcery::{Clock, JobRuntime, WorkerConfig, worker};
 use postgr_es::PostgresBackend;
 
-let backend = PostgresBackend::bootstrap(pool, &postgr_es::MIGRATOR).await?;
+let backend = PostgresBackend::bootstrap(pool, &sqlx::migrate!()).await?;
 let runtime = JobRuntime::build(backend).await?;
 let monitor = worker!(runtime, WorkerConfig::default(), Clock::system(), {
     SendEmail => email_client,
@@ -238,9 +240,9 @@ provider can deduplicate it.
 
 Copy the schema from this crate's `migrations/` directory into your
 application's `migrations/` directory alongside your materialized view and
-projection tables, and apply them together with `sqlx::migrate!`. For simple
-setups or tests without application migrations, call
-`postgr_es::MIGRATOR.run(&pool)` directly.
+projection tables, and pass the combined migrator (`&sqlx::migrate!()`) to
+`PostgresBackend::bootstrap`. Reserve `&postgr_es::MIGRATOR` for library-only
+ledgers or tests without application migrations sharing `_sqlx_migrations`.
 
 Public storage requires PostgreSQL 15 or later. Use one storage schema
 consistently across all connections in a pool.

@@ -1169,6 +1169,7 @@ mod tests {
             .build()
             .await
             .unwrap();
+
         store.send(&id, "first".to_owned()).await.unwrap();
         sqlx::query("CREATE SCHEMA empty_first")
             .execute(&pool)
@@ -3989,6 +3990,7 @@ mod tests {
         let recovering_id = job_id.clone();
         let recovery =
             tokio::spawn(async move { recover_job_queue_row(&recovering, &recovering_id).await });
+
         timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
@@ -4025,6 +4027,7 @@ mod tests {
         .await
         .expect("cancellation must release the recovery connection")
         .unwrap();
+
         assert_eq!(counts, (0, 0, 1));
         assert_eq!(
             recover_job_queue_row(&backend, &job_id).await.unwrap(),

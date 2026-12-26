@@ -140,6 +140,7 @@ async fn invalid_backoff_is_rejected_before_claiming() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let config = WorkerConfig {
         backoff: Backoff {
@@ -236,6 +237,7 @@ async fn runtime_facade_polls_claims_renews_and_acknowledges_the_job_stream() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
 
     let candidates = runtime
@@ -371,6 +373,7 @@ async fn runtime_facade_enqueues_an_erased_payload_through_the_job_stream() {
     )
     .await
     .unwrap();
+
     let job_id = JobId::new();
 
     runtime
@@ -403,6 +406,7 @@ async fn runtime_facade_rejects_an_out_of_range_enqueue_instant() {
     )
     .await
     .unwrap();
+
     let job_id = JobId::new();
 
     let error = runtime
@@ -436,6 +440,7 @@ async fn runtime_facade_rejects_a_lease_instant_outside_chronos_range() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
 
     // The sum stays inside i64 but far outside chrono's range, so only the
@@ -474,6 +479,7 @@ async fn runtime_facade_retries_defers_and_dead_letters_through_job_commands() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
 
     let JobClaimResult::Claimed(first) = runtime
@@ -562,6 +568,7 @@ async fn facade_fences_the_previous_owner_after_the_reclaimer_renews() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
 
     let outcome = runtime
@@ -623,6 +630,7 @@ async fn the_native_worker_adapter_claims_through_the_shared_facade() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let mut worker = test_job_poller::<TestJob, _>(
         runtime,
@@ -655,6 +663,7 @@ async fn native_worker_runs_a_send_only_job_and_durably_acknowledges_success() {
     )
     .await
     .unwrap();
+
     let job_id = JobId::new();
     runtime
         .enqueue_raw(
@@ -714,6 +723,7 @@ async fn native_worker_remains_live_after_an_empty_scan() {
     )
     .await
     .unwrap();
+
     let job_id = JobId::new();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(JobId, u32)>();
     let empty_scan = Arc::new(Notify::new());
@@ -781,6 +791,7 @@ async fn closing_the_native_backend_prevents_further_claims() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let mut worker = test_job_poller::<TestJob, _>(
         runtime,
@@ -862,6 +873,7 @@ async fn claim_appends_claimed_and_marks_the_row() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1000).await;
 
     let outcome = runtime
@@ -893,6 +905,7 @@ async fn runtime_facade_reports_a_refused_settlement_as_terminal() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
 
     let JobClaimResult::Claimed(claimed) = runtime
@@ -978,6 +991,7 @@ async fn upgrade_rebuilds_a_current_version_legacy_queue_row() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let runtime = JobRuntime::build(backend.clone()).await.unwrap();
 
     let job_id = enqueue(&runtime, 1_000).await;
@@ -1036,6 +1050,7 @@ async fn job_queue_rebuilds_from_the_job_event_stream() {
     )
     .await
     .unwrap();
+
     let job_id = runtime.enqueue(TestJob { n: 7 }).await.unwrap();
 
     sqlx::query(
@@ -1134,6 +1149,7 @@ async fn enqueue_rejects_a_reused_job_id() {
     let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
         .await
         .unwrap();
+
     let id = JobId::new();
     let seed = pending_job(
         id.clone(),
@@ -1168,6 +1184,7 @@ async fn second_sequential_claim_is_not_runnable() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1000).await;
 
     let first = runtime
@@ -1199,6 +1216,7 @@ async fn polling_includes_claims_only_after_the_lease_deadline() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let kind = JobKind::new(TestJob::KIND);
     let claim = runtime
@@ -1231,6 +1249,7 @@ async fn reusing_a_worker_name_mints_a_fresh_identity_without_counting_an_attemp
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1000).await;
     runtime
         .claim_job(job_id.clone(), WorkerName::new("w1"), 1000, 30_000, 50)
@@ -1312,6 +1331,7 @@ async fn a_task_reclaimed_after_polling_does_not_run_on_its_old_lease() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
     let reclaimed_at = 31_001;
@@ -1357,6 +1377,7 @@ async fn retry_timestamp_overflow_preserves_the_claim() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let clock_reads = AtomicU32::new(0);
     let clock = Clock::from_fn(move || {
@@ -1398,6 +1419,7 @@ async fn unrepresentable_deferral_does_not_schedule_a_fallback() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
 
@@ -1435,6 +1457,7 @@ async fn schedule_failure_returns_typed_error_and_stops_renewal() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
     let performed = Arc::new(AtomicU32::new(0));
@@ -1486,6 +1509,7 @@ async fn perform_receives_the_claimed_jobs_identity() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let first = poll_task(&runtime, 1_000).await;
 
@@ -1541,6 +1565,7 @@ async fn terminal_failure_dead_letters_without_retries() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
 
@@ -1582,6 +1607,7 @@ async fn deferred_job_reschedules_to_pending_and_resets_the_claim_budget() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let task = poll_task(&runtime, 1_000).await;
 
@@ -1630,6 +1656,7 @@ async fn ack_retry_then_kill_via_commands() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let JobClaimResult::Claimed(first) = runtime
         .claim_job(job_id.clone(), WorkerName::new("w1"), 1_000, 30_000, 50)
@@ -1695,6 +1722,7 @@ async fn ack_is_fenced_when_a_reclaimer_holds_the_job() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1_000).await;
     let stale_task = poll_task(&runtime, 1_000).await;
     let clock = Clock::from_fn(|| from_millis(1_000));
@@ -1747,6 +1775,7 @@ async fn a_task_without_claim_context_cannot_invoke_the_handler() {
     )
     .await
     .unwrap();
+
     let invoked = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&invoked);
     let error = process_task(
@@ -1778,6 +1807,7 @@ async fn claim_budget_dead_letters_a_crash_loop() {
     )
     .await
     .unwrap();
+
     let job_id = enqueue(&runtime, 1000).await;
 
     // max_claims = 2: claim twice (advancing past each lease), the third

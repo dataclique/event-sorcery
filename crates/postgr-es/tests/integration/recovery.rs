@@ -68,6 +68,7 @@ async fn runtime(pool: PgPool) -> JobRuntime<PostgresBackend> {
     let backend = PostgresBackend::bootstrap(pool, &postgr_es::MIGRATOR)
         .await
         .unwrap();
+
     JobRuntime::build(backend).await.unwrap()
 }
 
@@ -149,6 +150,7 @@ async fn independent_runtimes_share_one_dispatch(pool: PgPool) {
     let backend = PostgresBackend::bootstrap(pool.clone(), &postgr_es::MIGRATOR)
         .await
         .unwrap();
+
     let left = JobRuntime::build(backend.clone()).await.unwrap();
     let right = JobRuntime::build(backend).await.unwrap();
     assert!(left.load::<Report>(&1).await.unwrap().is_none());

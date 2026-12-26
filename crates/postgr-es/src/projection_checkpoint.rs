@@ -28,29 +28,7 @@ use event_sorcery::projection::{
 };
 use event_sorcery::{Projection, Table};
 
-use crate::{PostgresBackend, PostgresEventRepository, quote_identifier};
-
-/// Storage failures while reading or publishing a projection checkpoint row.
-#[derive(Debug, Error)]
-pub enum PublishError {
-    /// Another writer updated the checkpoint row concurrently.
-    #[error("concurrent checkpoint write conflict")]
-    ConcurrentWrite,
-    /// Stored row has a different `schema_version` than the running projection.
-    #[error("checkpoint schema version {actual} does not match expected {expected}")]
-    SchemaVersionMismatch {
-        /// Schema version expected by the running projection definition.
-        expected: NonZeroU64,
-        /// Schema version found in the stored checkpoint row.
-        actual: i64,
-    },
-    /// Stored row violates checkpoint invariants (null half-position or nonpositive version).
-    #[error("corrupt checkpoint row in projection table")]
-    CorruptCheckpoint,
-    /// Underlying PostgreSQL failure.
-    #[error(transparent)]
-    Database(#[from] sqlx::Error),
-}
+use crate::{PostgresBackend, PostgresEventRepository, quote_identifier, storage_schema};
 
 /// Catch-up and rebuild adapter for one deterministic [`Projection`] backed by
 /// a rebuildable PostgreSQL checkpoint table.
@@ -103,15 +81,18 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
     /// Returns [`PublishError`] on schema mismatch, corrupt checkpoint fields,
     /// or database failure.
     pub async fn load(&self) -> Result<Option<PublishedRow>, PublishError> {
-        let table = quote_identifier(self.table.0);
+        let mut connection = self.pool.acquire().await?;
+        let schema = storage_schema(&mut connection).await?;
+        let table = qualified_table(&schema, self.table.0);
         let sql = format!(
             "SELECT schema_version, write_version, checkpoint_tx, checkpoint_id, payload
             FROM {table}
             WHERE projection_id = $1"
         );
+
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(self.projection_id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *connection)
             .await?;
 
         row.map(|row| decode_published_row(&row, self.schema_version))
@@ -134,6 +115,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
         };
+
         let row = self.load().await.map_err(CatchUpError::Load)?;
         let head = reader.event_head().await.map_err(CatchUpError::Head)?;
         let driver = ReplayDriver::catch_up(row, head, &self.model, &self.upcasters, self.limit)?;
@@ -158,6 +140,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
         };
+
         let original = self.load_checkpoint().await.map_err(CatchUpError::Load)?;
         let head = reader.event_head().await.map_err(CatchUpError::Head)?;
         let driver =
@@ -167,15 +150,18 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
     }
 
     async fn load_checkpoint(&self) -> Result<Option<PublishedCheckpoint>, PublishError> {
-        let table = quote_identifier(self.table.0);
+        let mut connection = self.pool.acquire().await?;
+        let schema = storage_schema(&mut connection).await?;
+        let table = qualified_table(&schema, self.table.0);
         let sql = format!(
             "SELECT write_version, checkpoint_tx, checkpoint_id
             FROM {table}
             WHERE projection_id = $1"
         );
+
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(self.projection_id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *connection)
             .await?;
 
         row.map(|row| decode_checkpoint(&row)).transpose()
@@ -189,9 +175,11 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
     where
         Model::Payload: PartialEq,
     {
+        use ReplayStep::{Complete, Publish, ReadPage};
+
         loop {
             match driver.next_step()? {
-                ReplayStep::ReadPage(request) => {
+                ReadPage(request) => {
                     let events = reader
                         .read_events(request.after, request.through, request.limit)
                         .await
@@ -199,16 +187,18 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
                             through: request.through,
                             source,
                         })?;
+
                     driver.apply_page(request, events)?;
                 }
-                ReplayStep::Publish { fence, candidate } => {
+                Publish { fence, candidate } => {
                     let version = self
                         .publish(fence, &candidate)
                         .await
                         .map_err(CatchUpError::Publish)?;
+
                     driver.confirm_published(version);
                 }
-                ReplayStep::Complete(published) => return Ok(published),
+                Complete(published) => return Ok(published),
             }
         }
     }
@@ -218,21 +208,28 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         fence: RowFence,
         candidate: &Candidate,
     ) -> Result<WriteVersion, PublishError> {
-        let table = quote_identifier(self.table.0);
+        use RowFence::{Absent, At};
+
         let schema_version = i64::try_from(self.schema_version.get())
             .map_err(|_| PublishError::CorruptCheckpoint)?;
+
         let (checkpoint_tx, checkpoint_id) = match candidate.checkpoint {
             Some(position) => {
                 let (tx, id) = position
                     .into_storage()
                     .ok_or(PublishError::CorruptCheckpoint)?;
+
                 (Some(tx), Some(id))
             }
             None => (None, None),
         };
 
-        match fence {
-            RowFence::Absent => {
+        let mut tx = self.pool.begin().await?;
+        let schema = storage_schema(&mut tx).await?;
+        let table = qualified_table(&schema, self.table.0);
+
+        let (next_version, stored_payload): (WriteVersion, Value) = match fence {
+            Absent => {
                 let sql = format!(
                     "INSERT INTO {table} (
                         projection_id,
@@ -243,30 +240,31 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
                         payload
                     )
                     VALUES ($1, $2, 1, $3, $4, $5)
-                    ON CONFLICT (projection_id) DO NOTHING"
+                    ON CONFLICT (projection_id) DO NOTHING
+                    RETURNING payload"
                 );
-                let result = sqlx::query(AssertSqlSafe(sql))
+
+                let stored: Option<Value> = sqlx::query_scalar(AssertSqlSafe(sql))
                     .bind(self.projection_id.to_string())
                     .bind(schema_version)
                     .bind(checkpoint_tx)
                     .bind(checkpoint_id)
                     .bind(&candidate.payload)
-                    .execute(&self.pool)
+                    .fetch_optional(&mut *tx)
                     .await?;
 
-                if result.rows_affected() != 1 {
-                    return Err(PublishError::ConcurrentWrite);
-                }
-
-                Ok(WriteVersion(NonZeroU64::MIN))
+                let stored = stored.ok_or(PublishError::ConcurrentWrite)?;
+                (WriteVersion(NonZeroU64::MIN), stored)
             }
-            RowFence::At(expected) => {
+            At(expected) => {
                 let next_raw = expected
                     .0
                     .checked_add(1)
                     .ok_or(PublishError::CorruptCheckpoint)?;
+
                 let expected_i64 =
                     i64::try_from(expected.0.get()).map_err(|_| PublishError::CorruptCheckpoint)?;
+
                 let next_i64 =
                     i64::try_from(next_raw.get()).map_err(|_| PublishError::CorruptCheckpoint)?;
 
@@ -278,9 +276,11 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
                         checkpoint_id = $5,
                         payload = $6
                     WHERE projection_id = $1
-                      AND write_version = $7"
+                      AND write_version = $7
+                    RETURNING payload"
                 );
-                let result = sqlx::query(AssertSqlSafe(sql))
+
+                let stored: Option<Value> = sqlx::query_scalar(AssertSqlSafe(sql))
                     .bind(self.projection_id.to_string())
                     .bind(schema_version)
                     .bind(next_i64)
@@ -288,17 +288,50 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
                     .bind(checkpoint_id)
                     .bind(&candidate.payload)
                     .bind(expected_i64)
-                    .execute(&self.pool)
+                    .fetch_optional(&mut *tx)
                     .await?;
 
-                if result.rows_affected() != 1 {
-                    return Err(PublishError::ConcurrentWrite);
-                }
-
-                Ok(WriteVersion(next_raw))
+                let stored = stored.ok_or(PublishError::ConcurrentWrite)?;
+                (WriteVersion(next_raw), stored)
             }
+        };
+
+        if stored_payload != candidate.payload {
+            return Err(PublishError::PayloadRoundTripMismatch);
         }
+
+        tx.commit().await?;
+        Ok(next_version)
     }
+}
+
+/// Storage failures while reading or publishing a projection checkpoint row.
+#[derive(Debug, Error)]
+pub enum PublishError {
+    /// Another writer updated the checkpoint row concurrently.
+    #[error("concurrent checkpoint write conflict")]
+    ConcurrentWrite,
+    /// Stored row has a different `schema_version` than the running projection.
+    #[error("checkpoint schema version {actual} does not match expected {expected}")]
+    SchemaVersionMismatch {
+        /// Schema version expected by the running projection definition.
+        expected: NonZeroU64,
+        /// Schema version found in the stored checkpoint row.
+        actual: i64,
+    },
+    /// Stored row violates checkpoint invariants (null half-position or nonpositive version).
+    #[error("corrupt checkpoint row in projection table")]
+    CorruptCheckpoint,
+    /// PostgreSQL JSONB storage normalized the payload differently from the candidate value.
+    #[error("stored JSONB payload does not match candidate payload")]
+    PayloadRoundTripMismatch,
+    /// Underlying PostgreSQL failure.
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+fn qualified_table(schema: &str, table: &str) -> String {
+    format!("{}.{}", quote_identifier(schema), quote_identifier(table))
 }
 
 fn decode_checkpoint(row: &sqlx::postgres::PgRow) -> Result<PublishedCheckpoint, PublishError> {
@@ -355,9 +388,11 @@ mod tests {
 
     use cqrs_es::DomainEvent;
     use serde::{Deserialize, Serialize};
+    use serde_json::json;
     use sqlx::PgPool;
+    use sqlx::postgres::PgPoolOptions;
 
-    use event_sorcery::projection::ProjectionId;
+    use event_sorcery::projection::{Candidate, ProjectionId, RowFence};
     use event_sorcery::{
         CompactionPolicy, Cons, Dependent, Effect, EntityList, EventSourced, Nil, Projection,
         StoreBuilder, Table,
@@ -468,12 +503,14 @@ mod tests {
         let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
             .await
             .unwrap();
+
         create_totals_table(&pool).await;
 
         let store = StoreBuilder::<Counter, _>::with_backend(backend.clone())
             .build()
             .await
             .unwrap();
+
         store.send(&"a".to_owned(), 10).await.unwrap();
         store.send(&"b".to_owned(), 5).await.unwrap();
 
@@ -522,9 +559,143 @@ mod tests {
             TotalProjection,
             NonZeroUsize::new(10).unwrap(),
         );
+
         assert!(matches!(
             v2.load().await,
             Err(PublishError::SchemaVersionMismatch { .. })
         ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn adapter_qualifies_checkpoint_table_with_storage_schema(pool: PgPool) {
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
+        create_totals_table(&pool).await;
+
+        sqlx::query("CREATE SCHEMA first_choice")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE first_choice.totals_projection (
+                projection_id TEXT PRIMARY KEY,
+                schema_version BIGINT NOT NULL CHECK (schema_version > 0),
+                write_version BIGINT NOT NULL CHECK (write_version > 0),
+                checkpoint_tx BIGINT,
+                checkpoint_id BIGINT,
+                payload JSONB NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let store = StoreBuilder::<Counter, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+
+        store.send(&"a".to_owned(), 11).await.unwrap();
+
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", "first_choice,public")]);
+
+        let shadowed_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        let shadowed_backend = PostgresBackend::bootstrap(shadowed_pool, &MIGRATOR)
+            .await
+            .unwrap();
+
+        let id = ProjectionId::generate();
+        let adapter = PostgresProjectionAdapter::new(
+            &shadowed_backend,
+            Table("totals_projection"),
+            id,
+            NonZeroU64::MIN,
+            TotalProjection,
+            NonZeroUsize::new(10).unwrap(),
+        );
+
+        let published = adapter.catch_up().await.unwrap();
+        let payload: TotalPayload = serde_json::from_value(published.state.payload).unwrap();
+        assert_eq!(payload.total, 11);
+
+        let shadow_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM first_choice.totals_projection")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let public_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.totals_projection")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(shadow_rows, 0);
+        assert_eq!(public_rows, 1);
+
+        let rebuilt = adapter.rebuild().await.unwrap();
+        let payload: TotalPayload = serde_json::from_value(rebuilt.state.payload).unwrap();
+        assert_eq!(payload.total, 11);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn publish_rejects_and_rolls_back_jsonb_round_trip_mismatch(pool: PgPool) {
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
+        create_totals_table(&pool).await;
+
+        let id = ProjectionId::generate();
+        let adapter = PostgresProjectionAdapter::new(
+            &backend,
+            Table("totals_projection"),
+            id,
+            NonZeroU64::MIN,
+            TotalProjection,
+            NonZeroUsize::new(10).unwrap(),
+        );
+
+        let float_candidate = Candidate {
+            checkpoint: None,
+            payload: json!({ "amount": 1e17_f64 }),
+        };
+
+        assert!(matches!(
+            adapter.publish(RowFence::Absent, &float_candidate).await,
+            Err(PublishError::PayloadRoundTripMismatch)
+        ));
+        assert!(adapter.load().await.unwrap().is_none());
+
+        let valid_candidate = Candidate {
+            checkpoint: None,
+            payload: json!({ "total": 5 }),
+        };
+
+        let version = adapter
+            .publish(RowFence::Absent, &valid_candidate)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            adapter
+                .publish(RowFence::At(version), &float_candidate)
+                .await,
+            Err(PublishError::PayloadRoundTripMismatch)
+        ));
+
+        let loaded = adapter.load().await.unwrap().unwrap();
+        assert_eq!(loaded.version, version);
+        assert_eq!(loaded.state.payload, valid_candidate.payload);
     }
 }

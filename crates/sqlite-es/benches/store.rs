@@ -231,6 +231,7 @@ async fn fixture() -> Fixture {
             .build()
             .await,
     );
+
     let jobs = ok(JobRuntime::build(backend).await);
     Fixture {
         store,
