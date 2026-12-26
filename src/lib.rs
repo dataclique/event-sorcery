@@ -4,38 +4,6 @@
 //! the `jobs` feature (enabled by default) is active. Entity-only consumers can
 //! disable default features to avoid pulling in Apalis and worker dependencies.
 
-/// Entity and job implementations must explicitly configure their storage and identity.
-///
-/// ```
-/// # fn main() {}
-/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
-/// entity_configuration! {
-///     const SNAPSHOT_SIZE: usize = 10;
-///     const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
-/// }
-/// job_configuration! { type Id = Never; }
-/// ```
-///
-/// ```compile_fail,E0046
-/// # fn main() {}
-/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
-/// entity_configuration! { const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain; }
-/// ```
-///
-/// ```compile_fail,E0046
-/// # fn main() {}
-/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
-/// entity_configuration! { const SNAPSHOT_SIZE: usize = 10; }
-/// ```
-///
-/// ```compile_fail,E0046
-/// # fn main() {}
-/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
-/// job_configuration! {}
-/// ```
-#[cfg(feature = "jobs")]
-mod configuration_contracts {}
-
 pub use event_sorcery_core::{
     AggregateError, CheckedCommit, Column, CommitReceipt, CommitRequest, CompactionPolicy, Cons,
     Contains, DecodeError, Dependent, DispatchNotBuffered, DomainError, DomainEvent, Effect,
@@ -79,3 +47,35 @@ pub use event_sorcery_job::{
     RecoveredJobQueryError, buffer_pending_job, plan_test_claim, process_test_task,
     recover_job_queue_row, test_job_poller, with_pending_jobs,
 };
+
+/// Entity and job implementations must explicitly configure their storage and identity.
+///
+/// ```
+/// # fn main() {}
+/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
+/// entity_configuration! {
+///     const SNAPSHOT_SIZE: usize = 10;
+///     const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
+/// }
+/// job_configuration! { type Id = Never; }
+/// ```
+///
+/// ```compile_fail,E0046
+/// # fn main() {}
+/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
+/// entity_configuration! { const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain; }
+/// ```
+///
+/// ```compile_fail,E0046
+/// # fn main() {}
+/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
+/// entity_configuration! { const SNAPSHOT_SIZE: usize = 10; }
+/// ```
+///
+/// ```compile_fail,E0046
+/// # fn main() {}
+/// include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/public_configuration.rs"));
+/// job_configuration! {}
+/// ```
+#[cfg(feature = "jobs")]
+mod configuration_contracts {}

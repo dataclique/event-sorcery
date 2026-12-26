@@ -47,7 +47,7 @@ impl EventBackend for SqliteBackend {
     }
 
     async fn view_rows(&self, Table(table): Table) -> Result<Vec<(String, String)>, sqlx::Error> {
-        crate::projection_rows(&self.pool, table).await
+        crate::view_rows(&self.pool, table).await
     }
 
     async fn filter_view<Entity, Value>(

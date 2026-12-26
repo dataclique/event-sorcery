@@ -102,7 +102,7 @@ pub use snapshot::{
 };
 pub use stream_version::committed_stream_version;
 pub use vacuum::{incremental_vacuum, vacuum};
-pub use view_queries::projection_rows;
+pub use view_queries::view_rows;
 pub use view_repository::{SqliteViewError, SqliteViewRepository};
 
 #[cfg(test)]

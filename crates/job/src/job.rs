@@ -510,21 +510,6 @@ pub(super) struct EntityEnvelope {
     pub(super) job: serde_json::Value,
 }
 
-impl EnqueueRequest {
-    fn for_stream(self, stream: &StreamIdentity) -> Result<Self, JobStoreError> {
-        if !matches!(self.route, Some(Route::Entity)) {
-            return Ok(self);
-        }
-
-        let payload = serde_json::to_value(EntityEnvelope {
-            stream: stream.clone(),
-            job: self.payload,
-        })?;
-
-        Ok(Self { payload, ..self })
-    }
-}
-
 /// A fully-resolved enqueue (id + run_at computed), drained from the per-command
 /// buffer and flushed by the event repository in the commit transaction.
 pub(crate) struct EnqueueRequest {
@@ -538,6 +523,21 @@ pub(crate) struct EnqueueRequest {
     pub(crate) payload: serde_json::Value,
     /// When the job becomes runnable (Unix epoch milliseconds).
     pub(crate) run_at_ms: i64,
+}
+
+impl EnqueueRequest {
+    fn for_stream(self, stream: &StreamIdentity) -> Result<Self, JobStoreError> {
+        if !matches!(self.route, Some(Route::Entity)) {
+            return Ok(self);
+        }
+
+        let payload = serde_json::to_value(EntityEnvelope {
+            stream: stream.clone(),
+            job: self.payload,
+        })?;
+
+        Ok(Self { payload, ..self })
+    }
 }
 
 /// Pure es-side errors building enqueue/claim payloads (no backend specifics).

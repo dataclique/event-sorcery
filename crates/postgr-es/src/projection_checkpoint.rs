@@ -23,7 +23,7 @@
 //! for an active registration. Deferred triggers must not change checkpoint rows
 //! after the adapter validates them before commit.
 //!
-//! In addition to database connection and committed-feed access, grant the runtime role:
+//! In addition to database connection and read access to `events`, grant the runtime role:
 //!
 //! ```sql
 //! GRANT USAGE ON SCHEMA public TO projection_runtime;
@@ -60,49 +60,6 @@ use event_sorcery::projection::{
 };
 
 use crate::quote_identifier;
-
-/// Durable configuration the caller expects to recover.
-pub struct ProjectionConfiguration {
-    /// Registered schema version of the payload and its interpretation.
-    pub schema_version: NonZeroU64,
-    /// Immutable revision key resolved by the caller.
-    pub revision: String,
-    /// Expected JSON inputs, checked against the registered durable record.
-    pub inputs: Value,
-}
-
-/// A recoverable executable definition and its durable identity.
-pub struct VersionedDefinition<Model: Projection> {
-    /// Schema version supported by this fold and decoder.
-    pub schema_version: NonZeroU64,
-    /// Durable configuration revision supported by this definition.
-    pub revision: &'static str,
-    /// Recovers the fold and ordered decoder from verified durable inputs alone.
-    /// Do not consult ambient settings, time, or external state.
-    pub recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
-}
-
-struct MatchedDefinition<Model: Projection> {
-    configuration: ProjectionConfiguration,
-    recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
-}
-
-impl<Model: Projection> VersionedDefinition<Model> {
-    fn match_configuration(
-        self,
-        configuration: ProjectionConfiguration,
-    ) -> Result<MatchedDefinition<Model>, PublishError> {
-        if configuration.schema_version != self.schema_version
-            || configuration.revision != self.revision
-        {
-            return Err(PublishError::IncompatibleConfiguration);
-        }
-        Ok(MatchedDefinition {
-            configuration,
-            recover: self.recover,
-        })
-    }
-}
 
 /// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
 pub struct PostgresProjectionAdapter<Model: Projection> {
@@ -209,7 +166,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
     /// and register the qualified application table in `projection_registry` before binding.
     /// Use a fresh token when replacing an instance or its persisted state. Do not
     /// reuse a token or write version after a reset. Grant runtime access to the registry,
-    /// configuration, and application checkpoint table separately from feed provisioning.
+    /// configuration, and application checkpoint table alongside read access to `events`.
     ///
     /// The noncapturing constructor must derive the model and ordered decoder
     /// from the verified durable inputs, not ambient settings. The reader must
@@ -324,6 +281,49 @@ pub async fn load_checkpoint_for_recovery(
     };
 
     store.load_checkpoint(token).await
+}
+
+/// Durable configuration the caller expects to recover.
+pub struct ProjectionConfiguration {
+    /// Registered schema version of the payload and its interpretation.
+    pub schema_version: NonZeroU64,
+    /// Immutable revision key resolved by the caller.
+    pub revision: String,
+    /// Expected JSON inputs, checked against the registered durable record.
+    pub inputs: Value,
+}
+
+/// A recoverable executable definition and its durable identity.
+pub struct VersionedDefinition<Model: Projection> {
+    /// Schema version supported by this fold and decoder.
+    pub schema_version: NonZeroU64,
+    /// Durable configuration revision supported by this definition.
+    pub revision: &'static str,
+    /// Recovers the fold and ordered decoder from verified durable inputs alone.
+    /// Do not consult ambient settings, time, or external state.
+    pub recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
+}
+
+struct MatchedDefinition<Model: Projection> {
+    configuration: ProjectionConfiguration,
+    recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
+}
+
+impl<Model: Projection> VersionedDefinition<Model> {
+    fn match_configuration(
+        self,
+        configuration: ProjectionConfiguration,
+    ) -> Result<MatchedDefinition<Model>, PublishError> {
+        if configuration.schema_version != self.schema_version
+            || configuration.revision != self.revision
+        {
+            return Err(PublishError::IncompatibleConfiguration);
+        }
+        Ok(MatchedDefinition {
+            configuration,
+            recover: self.recover,
+        })
+    }
 }
 
 /// Executable projection and upcasters built together from durable inputs.

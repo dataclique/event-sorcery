@@ -280,9 +280,9 @@ impl std::fmt::Display for AggregateLabel {
 #[derive(Debug, thiserror::Error)]
 pub enum ReconcileError {
     /// A materialized view cannot recover from a compactable event stream.
-    #[error("projection startup requires retained history for aggregate '{aggregate_type}'")]
-    ProjectionRequiresRetainedHistory {
-        /// Entity type whose projection needs complete history.
+    #[error("view startup requires retained history for aggregate '{aggregate_type}'")]
+    ViewRequiresRetainedHistory {
+        /// Entity type whose view needs complete history.
         aggregate_type: &'static str,
     },
     /// Snapshot clearing requires proof that its entire covered history is retained.
@@ -361,8 +361,8 @@ impl ReconcileError {
     #[must_use]
     pub fn with_aggregate(self, aggregate_type: &'static str) -> Self {
         use ReconcileError::{
-            Aggregate, CompactedSnapshotClear, Json, Persistence,
-            ProjectionRequiresRetainedHistory, Sqlx, UnprovenSnapshotHistory,
+            Aggregate, CompactedSnapshotClear, Json, Persistence, Sqlx, UnprovenSnapshotHistory,
+            ViewRequiresRetainedHistory,
         };
 
         match self {
@@ -394,7 +394,7 @@ impl ReconcileError {
                 aggregate_type: Some(aggregate_type),
                 source,
             },
-            other @ (ProjectionRequiresRetainedHistory { .. }
+            other @ (ViewRequiresRetainedHistory { .. }
             | UnprovenSnapshotHistory { .. }
             | CompactedSnapshotClear { .. }
             | Sqlx {

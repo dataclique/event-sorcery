@@ -142,15 +142,15 @@ where
 
 /// Invalid optimistic versions rejected before accessing storage.
 #[derive(Debug, thiserror::Error)]
-pub enum ProjectionVersionError {
+pub enum ViewVersionError {
     /// A caller supplied a negative expected version.
-    #[error("optimistic projection version cannot be negative: {0}")]
+    #[error("optimistic view version cannot be negative: {0}")]
     Negative(i64),
     /// Advancing the expected version exceeds PostgreSQL storage range.
-    #[error("optimistic projection version cannot advance beyond storage range: {0}")]
+    #[error("optimistic view version cannot advance beyond storage range: {0}")]
     Overflow(i64),
     /// A persisted row has an invalid optimistic checkpoint.
-    #[error("stored optimistic projection version must be positive: {0}")]
+    #[error("stored optimistic view version must be positive: {0}")]
     StoredNonPositive(i64),
 }
 
@@ -352,7 +352,7 @@ async fn resolved_view_table(pool: &PgPool, table: &str) -> Result<String, sqlx:
 fn validate_stored_version(version: i64) -> Result<(), PersistenceError> {
     if version <= 0 {
         return Err(PersistenceError::UnknownError(Box::new(
-            ProjectionVersionError::StoredNonPositive(version),
+            ViewVersionError::StoredNonPositive(version),
         )));
     }
     Ok(())
@@ -361,11 +361,11 @@ fn validate_stored_version(version: i64) -> Result<(), PersistenceError> {
 fn next_version(version: i64) -> Result<i64, PersistenceError> {
     if version < 0 {
         return Err(PersistenceError::UnknownError(Box::new(
-            ProjectionVersionError::Negative(version),
+            ViewVersionError::Negative(version),
         )));
     }
     version.checked_add(1).ok_or_else(|| {
-        PersistenceError::UnknownError(Box::new(ProjectionVersionError::Overflow(version)))
+        PersistenceError::UnknownError(Box::new(ViewVersionError::Overflow(version)))
     })
 }
 
@@ -451,10 +451,10 @@ pub(crate) mod tests {
             let PersistenceError::UnknownError(source) = error else {
                 panic!("expected a typed optimistic-version validation failure");
             };
-            let source = source.downcast::<ProjectionVersionError>().unwrap();
+            let source = source.downcast::<ViewVersionError>().unwrap();
             match (version, *source) {
-                (-1, ProjectionVersionError::Negative(-1))
-                | (i64::MAX, ProjectionVersionError::Overflow(i64::MAX)) => {}
+                (-1, ViewVersionError::Negative(-1))
+                | (i64::MAX, ViewVersionError::Overflow(i64::MAX)) => {}
                 other => panic!("unexpected version failure: {other:?}"),
             }
         }
@@ -763,7 +763,7 @@ pub(crate) mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn malformed_projection_rows_return_typed_errors(pool: PgPool) {
+    async fn malformed_view_rows_return_typed_errors(pool: PgPool) {
         sqlx::query(
             "CREATE TABLE schema_projection (view_id TEXT PRIMARY KEY, \
              version BIGINT NOT NULL, payload JSONB NOT NULL)",
@@ -794,8 +794,8 @@ pub(crate) mod tests {
             panic!("expected an invalid stored-version error");
         };
         assert!(matches!(
-            *source.downcast::<ProjectionVersionError>().unwrap(),
-            ProjectionVersionError::StoredNonPositive(0),
+            *source.downcast::<ViewVersionError>().unwrap(),
+            ViewVersionError::StoredNonPositive(0),
         ));
         let error = repository.load("invalid-payload").await.unwrap_err();
         assert!(matches!(error, PersistenceError::DeserializationError(_)));

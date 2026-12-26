@@ -620,9 +620,7 @@ async fn rebuild_refuses_snapshot_only_history_after_switching_to_retain() {
         1
     );
     let snapshot = engine.load_snapshot(&stream).await.unwrap().unwrap();
-    let rows = sqlite_es::projection_rows(&pool, "counter_view")
-        .await
-        .unwrap();
+    let rows = sqlite_es::view_rows(&pool, "counter_view").await.unwrap();
 
     for result in [
         projection.rebuild(&id).await,
@@ -635,9 +633,7 @@ async fn rebuild_refuses_snapshot_only_history_after_switching_to_retain() {
         ));
     }
     assert_eq!(
-        sqlite_es::projection_rows(&pool, "counter_view")
-            .await
-            .unwrap(),
+        sqlite_es::view_rows(&pool, "counter_view").await.unwrap(),
         rows
     );
     assert_eq!(
@@ -652,9 +648,7 @@ async fn rebuild_refuses_snapshot_only_history_after_switching_to_retain() {
     // Catch-up needs no history when the existing view covers the snapshot.
     projection.catch_up().await.unwrap();
     assert_eq!(
-        sqlite_es::projection_rows(&pool, "counter_view")
-            .await
-            .unwrap(),
+        sqlite_es::view_rows(&pool, "counter_view").await.unwrap(),
         rows
     );
 

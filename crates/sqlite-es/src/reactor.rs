@@ -308,13 +308,13 @@ mod tests {
     /// message, which makes thiserror return the wrapped field itself from
     /// `source()` so the existing walk can reach it.
     #[test]
-    fn is_retryable_sqlite_busy_true_for_projection_error_sqlx_variant() {
+    fn is_retryable_sqlite_busy_true_for_view_error_sqlx_variant() {
         let error = MaterializedViewError::<TestEntity>::Sqlx(sqlx_error_with_code("5"));
         assert!(is_retryable_sqlite_busy(&error));
     }
 
     #[test]
-    fn is_retryable_sqlite_busy_true_for_projection_error_persistence_variant() {
+    fn is_retryable_sqlite_busy_true_for_view_error_persistence_variant() {
         let boxed_sqlx_error: Box<dyn std::error::Error + Send + Sync + 'static> =
             Box::new(sqlx_error_with_code("517"));
         let error = MaterializedViewError::<TestEntity>::Persistence(
@@ -402,7 +402,7 @@ mod tests {
     /// Test reactor whose `react()` outcome is fully controlled: it can be
     /// configured to fail with a busy-classified error a fixed number of
     /// times before succeeding, or to always fail with a non-busy error.
-    /// Mirrors `ConflictingRepo`'s pattern in `projection.rs`.
+    /// Mirrors `ConflictingRepo`'s pattern in `view.rs`.
     struct FlakyReactor {
         remaining_busy_failures: AtomicU32,
         permanent_failure: bool,

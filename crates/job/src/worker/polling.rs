@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_without_a_stream_is_not_a_delivery_target() {
+    fn a_job_without_a_stream_is_not_a_delivery_target() {
         assert!(build_task::<u64>(delivery(json!(9)), &WorkerConfig::default()).is_none());
     }
 }

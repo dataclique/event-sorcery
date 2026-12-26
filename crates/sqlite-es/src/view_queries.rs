@@ -6,7 +6,7 @@ use tracing::warn;
 /// Reads projection IDs and serialized payloads in ascending ID order.
 ///
 /// The table must be a trusted SQL identifier from the projection declaration.
-pub async fn projection_rows(
+pub async fn view_rows(
     pool: &SqlitePool,
     table: &'static str,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
@@ -66,10 +66,10 @@ where
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ViewFilterError {
     /// The column does not exist in the declared table.
-    #[error("projection filter column does not exist")]
+    #[error("view filter column does not exist")]
     ColumnNotFound,
     /// Every row has a NULL value in the requested column.
-    #[error("projection filter column is NULL in all {row_count} rows")]
+    #[error("view filter column is NULL in all {row_count} rows")]
     StaleColumn {
         /// Number of rows in the table at validation time.
         row_count: i64,
@@ -81,7 +81,7 @@ pub(super) enum ViewFilterError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ViewFilterError, filter_view, projection_rows};
+    use super::{ViewFilterError, filter_view, view_rows};
     use crate::testing::create_test_pool;
 
     #[tokio::test]
@@ -172,12 +172,6 @@ mod tests {
                 ("b".to_string(), "{}".to_string())
             ]
         );
-        assert_eq!(
-            projection_rows(&pool, "note_projection")
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
+        assert_eq!(view_rows(&pool, "note_projection").await.unwrap().len(), 3);
     }
 }

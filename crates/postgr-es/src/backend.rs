@@ -240,7 +240,7 @@ impl EventBackend for PostgresBackend {
         match Entity::COMPACTION_POLICY {
             CompactionPolicy::Retain => {}
             CompactionPolicy::CompactAfterSnapshot | CompactionPolicy::RetainLast { .. } => {
-                return Err(ReconcileError::ProjectionRequiresRetainedHistory {
+                return Err(ReconcileError::ViewRequiresRetainedHistory {
                     aggregate_type: Entity::AGGREGATE_TYPE,
                 });
             }
@@ -615,7 +615,7 @@ pub(crate) mod tests {
 
         assert!(matches!(
             result,
-            Err(ReconcileError::ProjectionRequiresRetainedHistory { .. })
+            Err(ReconcileError::ViewRequiresRetainedHistory { .. })
         ));
         let registry: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM events WHERE aggregate_type = 'SchemaRegistry'",
@@ -1174,7 +1174,7 @@ pub(crate) mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn unchanged_projected_startup_does_not_block_unrelated_feed_writes(pool: PgPool) {
+    async fn unchanged_view_startup_does_not_block_unrelated_event_writes(pool: PgPool) {
         let control = projected_pool(pool.clone()).await;
         seed_projected(&control).await;
 
@@ -1198,12 +1198,12 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         published
-            .expect("an unrelated feed writer must finish while unchanged startup waits")
+            .expect("an unrelated event writer must finish while unchanged startup waits")
             .unwrap();
     }
 
     #[sqlx::test(migrations = false)]
-    async fn unmarked_projection_startup_needs_no_feed_table_grants(pool: PgPool) {
+    async fn view_startup_uses_only_event_snapshot_registry_and_view_grants(pool: PgPool) {
         let control = projected_pool(pool).await;
         sqlx::raw_sql(
             "GRANT USAGE ON SCHEMA public TO event_sorcery_feed_test;

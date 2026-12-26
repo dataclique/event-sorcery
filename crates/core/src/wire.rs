@@ -48,10 +48,6 @@ use crate::schema::ReconcileError;
 use crate::view::{MaterializedView, ProjectionQuery};
 use crate::{CompactionPolicy, EventBackend, EventSourced, SendError, Store, Table};
 
-type BindJobs<Entity, Backend> = Box<
-    dyn FnOnce(Arc<Store<Entity, Backend>>) -> futures_util::future::BoxFuture<'static, ()> + Send,
->;
-
 /// Builder for a single CQRS framework.
 ///
 /// Parameterized on an [`EventSourced`] entity type. The
@@ -128,16 +124,6 @@ impl<Entity: EventSourced, Backend: EventBackend> StoreBuilder<Entity, Backend> 
     }
 }
 
-pub(crate) fn es_cqrs<Entity: EventSourced, Repository: PersistedEventRepository>(
-    store: PersistedEventStore<Repository, Lifecycle<Entity>>,
-    queries: Vec<Box<dyn Query<Lifecycle<Entity>>>>,
-) -> CqrsFramework<Lifecycle<Entity>, PersistedEventStore<Repository, Lifecycle<Entity>>> {
-    // `Lifecycle`'s cqrs-es services are unit -- handlers return an `Effect`
-    // instead of calling out through injected services.
-    #[allow(clippy::disallowed_methods)]
-    CqrsFramework::new(store, queries, ())
-}
-
 /// Projected entities: auto-creates and wires a [`MaterializedView`],
 /// returning `(Arc<Store>, Arc<MaterializedView>)`.
 impl<Entity, Backend> StoreBuilder<Entity, Backend, Table>
@@ -199,6 +185,20 @@ where
 
         Ok(self.finish().await)
     }
+}
+
+type BindJobs<Entity, Backend> = Box<
+    dyn FnOnce(Arc<Store<Entity, Backend>>) -> futures_util::future::BoxFuture<'static, ()> + Send,
+>;
+
+pub(crate) fn es_cqrs<Entity: EventSourced, Repository: PersistedEventRepository>(
+    store: PersistedEventStore<Repository, Lifecycle<Entity>>,
+    queries: Vec<Box<dyn Query<Lifecycle<Entity>>>>,
+) -> CqrsFramework<Lifecycle<Entity>, PersistedEventStore<Repository, Lifecycle<Entity>>> {
+    // `Lifecycle`'s cqrs-es services are unit -- handlers return an `Effect`
+    // instead of calling out through injected services.
+    #[allow(clippy::disallowed_methods)]
+    CqrsFramework::new(store, queries, ())
 }
 
 /// Loads raw serialized events for one aggregate stream.

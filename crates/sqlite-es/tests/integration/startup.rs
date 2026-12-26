@@ -267,9 +267,7 @@ async fn startup_rebuild_failure_restores_views_and_leaves_registry_unchanged() 
         .execute(&pool)
         .await
         .unwrap();
-    let before = sqlite_es::projection_rows(&pool, "tally_view")
-        .await
-        .unwrap();
+    let before = sqlite_es::view_rows(&pool, "tally_view").await.unwrap();
     let registry = sqlite_es::load_schema_registry_payloads(&pool)
         .await
         .unwrap();
@@ -296,9 +294,7 @@ async fn startup_rebuild_failure_restores_views_and_leaves_registry_unchanged() 
     };
     assert_eq!(error.message(), "second stream rejected");
     assert_eq!(
-        sqlite_es::projection_rows(&pool, "tally_view")
-            .await
-            .unwrap(),
+        sqlite_es::view_rows(&pool, "tally_view").await.unwrap(),
         before
     );
     assert_eq!(

@@ -964,18 +964,18 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    enum ProbeSubmit {
+    enum ProbeExecution {
         NestedThenFail,
         Succeed,
         RejectTerminal,
         FailTransient,
     }
 
-    /// Records which methods ran (via its `Input`), submits and reconciles
+    /// Records which methods ran (via its `Input`), performs and checks
     /// with configured behavior, so routing and delivery are observable.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     struct ProbeJob {
-        submit: ProbeSubmit,
+        perform: ProbeExecution,
         verdict: ProbeVerdict,
     }
 
@@ -994,10 +994,10 @@ mod tests {
         ) -> Result<JobOutcome<String>, JobFailure<OrderRejected>> {
             use JobFailure::{Terminal, Transient};
             use OrderRejected::{NoFunds, OuterFailure, Timeout};
-            use ProbeSubmit::{FailTransient, NestedThenFail, RejectTerminal, Succeed};
+            use ProbeExecution::{FailTransient, NestedThenFail, RejectTerminal, Succeed};
 
-            input.lock().unwrap().push("submit");
-            match self.submit {
+            input.lock().unwrap().push("perform");
+            match self.perform {
                 NestedThenFail => {
                     let nested =
                         execute(place(), ctx.clone(), Arc::new(()), Arc::default()).await?;
@@ -1018,7 +1018,7 @@ mod tests {
         ) -> impl Future<Output = Result<JobStatus<String>, JobFailure<OrderRejected>>> + Send
         {
             poll_fn(move |_| {
-                input.lock().unwrap().push("reconcile");
+                input.lock().unwrap().push("check");
                 Poll::Ready(match self.verdict {
                     ProbeVerdict::Settled => Ok(JobStatus::Completed("reconciled".to_string())),
                     ProbeVerdict::NotStarted => Ok(JobStatus::NotStarted),
@@ -1085,8 +1085,8 @@ mod tests {
         .await
     }
 
-    fn probe(submit: ProbeSubmit, verdict: ProbeVerdict) -> ProbeJob {
-        ProbeJob { submit, verdict }
+    fn probe(perform: ProbeExecution, verdict: ProbeVerdict) -> ProbeJob {
+        ProbeJob { perform, verdict }
     }
 
     fn ctx_with_claim_seq(claim_seq: i64) -> JobContext {
@@ -1113,7 +1113,7 @@ mod tests {
     #[tokio::test]
     async fn nested_success_cannot_settle_a_failed_outer_execution() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::NestedThenFail, ProbeVerdict::NotStarted);
+        let job = probe(ProbeExecution::NestedThenFail, ProbeVerdict::NotStarted);
         let ctx = ctx_with_claim_seq(2);
         let result = execute_entity(&job, &ctx, &run).await;
 
@@ -1121,20 +1121,20 @@ mod tests {
             result,
             Err(JobFailure::Transient(OrderRejected::OuterFailure))
         ));
-        assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
+        assert_eq!(*run.calls.lock().unwrap(), ["perform"]);
         assert!(ctx.verdict.get().is_none());
     }
 
     #[tokio::test]
-    async fn first_execution_routes_to_submit_and_delivers_the_verdict() {
+    async fn first_execution_routes_to_perform_and_delivers_the_verdict() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
+        let job = probe(ProbeExecution::Succeed, ProbeVerdict::Settled);
         let ctx = ctx_with_claim_seq(2);
 
         let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
 
         deliver_verdict(&job, &ctx, &run).await;
-        assert_eq!(*run.calls.lock().unwrap(), ["submit"]);
+        assert_eq!(*run.calls.lock().unwrap(), ["perform"]);
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert!(matches!(
             run.port.delivered.lock().unwrap().as_slice(),
@@ -1146,15 +1146,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn later_execution_routes_to_reconcile() {
+    async fn later_execution_routes_to_check() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
+        let job = probe(ProbeExecution::Succeed, ProbeVerdict::Settled);
 
         let ctx = ctx_with_claim_seq(3);
         let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
 
         deliver_verdict(&job, &ctx, &run).await;
-        assert_eq!(*run.calls.lock().unwrap(), ["reconcile"]);
+        assert_eq!(*run.calls.lock().unwrap(), ["check"]);
         assert!(matches!(outcome, JobOutcome::Done(())));
         assert!(matches!(
             run.port.delivered.lock().unwrap().as_slice(),
@@ -1164,36 +1164,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_not_submitted_authorizes_a_resubmit() {
+    async fn check_not_started_authorizes_perform() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::NotStarted);
+        let job = probe(ProbeExecution::Succeed, ProbeVerdict::NotStarted);
 
         let outcome = execute_entity(&job, &ctx_with_claim_seq(4), &run)
             .await
             .unwrap();
 
-        assert_eq!(*run.calls.lock().unwrap(), ["reconcile", "submit"]);
+        assert_eq!(*run.calls.lock().unwrap(), ["check", "perform"]);
         assert!(matches!(outcome, JobOutcome::Done(())));
     }
 
     #[tokio::test]
-    async fn reconcile_indeterminate_defers_without_submitting_or_delivering() {
+    async fn indeterminate_check_defers_without_performing_or_delivering() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Unknown);
+        let job = probe(ProbeExecution::Succeed, ProbeVerdict::Unknown);
 
         let outcome = execute_entity(&job, &ctx_with_claim_seq(3), &run)
             .await
             .unwrap();
 
-        assert_eq!(*run.calls.lock().unwrap(), ["reconcile"]);
+        assert_eq!(*run.calls.lock().unwrap(), ["check"]);
         assert!(matches!(outcome, JobOutcome::Defer(_)));
         assert!(run.port.delivered.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn terminal_failure_delivers_the_rejection_before_dead_lettering() {
+    async fn terminal_failure_delivers_the_typed_rejection() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::RejectTerminal, ProbeVerdict::Settled);
+        let job = probe(ProbeExecution::RejectTerminal, ProbeVerdict::Settled);
         let ctx = ctx_with_claim_seq(2);
 
         let outcome = execute_entity(&job, &ctx, &run).await.unwrap();
@@ -1213,7 +1213,7 @@ mod tests {
         run.port
             .unavailable
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let job = probe(ProbeSubmit::Succeed, ProbeVerdict::Settled);
+        let job = probe(ProbeExecution::Succeed, ProbeVerdict::Settled);
         let retry_delay = Duration::from_millis(750);
         let ctx = JobContext {
             route: Some(crate::job::Route::Delivery(crate::job::Verdict::Success(
@@ -1262,7 +1262,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_of_retry_exhaustion_preserves_the_attempt_count() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotStarted);
+        let job = probe(ProbeExecution::FailTransient, ProbeVerdict::NotStarted);
         let ctx = JobContext {
             route: Some(crate::job::Route::Delivery(
                 crate::job::Verdict::Exhausted {
@@ -1293,7 +1293,7 @@ mod tests {
     #[tokio::test]
     async fn nonfinal_transient_attempt_delivers_nothing() {
         let run = probe_run();
-        let job = probe(ProbeSubmit::FailTransient, ProbeVerdict::NotStarted);
+        let job = probe(ProbeExecution::FailTransient, ProbeVerdict::NotStarted);
         let ctx = JobContext {
             attempt: 1,
             max_attempts: 5,

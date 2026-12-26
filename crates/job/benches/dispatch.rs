@@ -16,6 +16,53 @@ use event_sorcery_job::{
     JobId, JobOutcome, JobStatus, Settled, fx, jobs,
 };
 
+fn bench_dispatch_machine(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("dispatch-machine");
+
+    group.bench_function("dispatch_guarded_kickoff", |bencher| {
+        let idle = DispatchedJob::<BenchJob>::Idle;
+        bencher.iter(|| ok(idle.dispatch::<BenchEntity, _>(black_box(job()))));
+    });
+
+    group.bench_function("evolve_dispatched", |bencher| {
+        let idle = DispatchedJob::<BenchJob>::Idle;
+        let event = DispatchEvent::Dispatched {
+            job_id: JobId::new(),
+            job: job(),
+        };
+        bencher.iter(|| ok(idle.evolve(black_box(&event))));
+    });
+
+    group.bench_function("settle_confirmed", |bencher| {
+        let job_id = JobId::new();
+        let in_flight = DispatchedJob::<BenchJob>::InFlight {
+            job_id: job_id.clone(),
+        };
+        bencher.iter(|| {
+            ok(
+                in_flight.settle(black_box(DispatchOutcome::simulated_confirmed(
+                    job_id.clone(),
+                    100,
+                    1,
+                ))),
+            )
+        });
+    });
+
+    group.bench_function("state_serde_roundtrip", |bencher| {
+        let job_id = JobId::new();
+        let confirmed = DispatchedJob::<BenchJob>::Confirmed(Settled::simulated(job_id, 100, 1));
+        bencher.iter(|| {
+            let encoded = ok(serde_json::to_string(black_box(&confirmed)));
+            let decoded: DispatchedJob<BenchJob> = ok(serde_json::from_str(&encoded));
+            debug_assert_eq!(decoded, confirmed);
+            decoded
+        });
+    });
+
+    group.finish();
+}
+
 fn ok<Value, Error: Debug>(result: Result<Value, Error>) -> Value {
     result.unwrap_or_else(|error| panic!("bench setup failed: {error:?}"))
 }
@@ -140,53 +187,6 @@ fn job() -> BenchJob {
         origin: 7,
         amount: 100,
     }
-}
-
-fn bench_dispatch_machine(criterion: &mut Criterion) {
-    let mut group = criterion.benchmark_group("dispatch-machine");
-
-    group.bench_function("dispatch_guarded_kickoff", |bencher| {
-        let idle = DispatchedJob::<BenchJob>::Idle;
-        bencher.iter(|| ok(idle.dispatch::<BenchEntity, _>(black_box(job()))));
-    });
-
-    group.bench_function("evolve_dispatched", |bencher| {
-        let idle = DispatchedJob::<BenchJob>::Idle;
-        let event = DispatchEvent::Dispatched {
-            job_id: JobId::new(),
-            job: job(),
-        };
-        bencher.iter(|| ok(idle.evolve(black_box(&event))));
-    });
-
-    group.bench_function("settle_confirmed", |bencher| {
-        let job_id = JobId::new();
-        let in_flight = DispatchedJob::<BenchJob>::InFlight {
-            job_id: job_id.clone(),
-        };
-        bencher.iter(|| {
-            ok(
-                in_flight.settle(black_box(DispatchOutcome::simulated_confirmed(
-                    job_id.clone(),
-                    100,
-                    1,
-                ))),
-            )
-        });
-    });
-
-    group.bench_function("state_serde_roundtrip", |bencher| {
-        let job_id = JobId::new();
-        let confirmed = DispatchedJob::<BenchJob>::Confirmed(Settled::simulated(job_id, 100, 1));
-        bencher.iter(|| {
-            let encoded = ok(serde_json::to_string(black_box(&confirmed)));
-            let decoded: DispatchedJob<BenchJob> = ok(serde_json::from_str(&encoded));
-            debug_assert_eq!(decoded, confirmed);
-            decoded
-        });
-    });
-
-    group.finish();
 }
 
 criterion_group!(benches, bench_dispatch_machine);

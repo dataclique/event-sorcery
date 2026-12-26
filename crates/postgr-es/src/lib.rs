@@ -13,7 +13,7 @@ use sqlx::PgConnection;
 pub use backend::{PostgresBackend, PostgresStoreRepository};
 pub use commit_outcome::UnknownCommitOutcome;
 pub use event_repository::{MIGRATOR, PostgresBackendError, PostgresEventRepository};
-pub use view_repository::{PostgresViewRepository, ProjectionVersionError};
+pub use view_repository::{PostgresViewRepository, ViewVersionError};
 
 /// Quotes a PostgreSQL identifier using double quotes.
 pub(crate) fn quote_identifier(identifier: &str) -> String {

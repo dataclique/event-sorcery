@@ -76,44 +76,6 @@ pub use wire::load_serialized_events;
 pub use wire::test_store;
 pub use wire::{StoreBuilder, load_entity, send_command};
 
-/// A materialized view table name.
-#[derive(Debug, Clone, Copy)]
-pub struct Table(
-    /// The table declared by the entity for its materialized view.
-    pub &'static str,
-);
-
-impl std::fmt::Display for Table {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self(name) = self;
-        formatter.write_str(name)
-    }
-}
-
-/// Whether old events may be deleted after they are captured in a snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactionPolicy {
-    /// Keep all events indefinitely.
-    Retain,
-    /// Delete events at or before the current snapshot sequence.
-    CompactAfterSnapshot,
-    /// Preserve a trailing sequence window independently for each aggregate type and id.
-    ///
-    /// Delete only events both covered by the snapshot and at or below the
-    /// stream's newest sequence minus `events`. Unsnapshotted events survive
-    /// even when they exceed the window. Sparse histories may retain fewer
-    /// rows than the numeric window. Without a snapshot, nothing is deleted.
-    RetainLast {
-        /// Width of the retained sequence interval; zero keeps only unsnapshotted events.
-        events: usize,
-    },
-}
-
-type EsCqrs<Entity, Backend> = CqrsFramework<
-    Lifecycle<Entity>,
-    PersistedEventStore<<Backend as EventBackend>::PersistenceRepo, Lifecycle<Entity>>,
->;
-
 /// The core abstraction for event-sourced domain entities.
 #[async_trait]
 pub trait EventSourced:
@@ -194,6 +156,44 @@ impl<Entity: EventSourced, Backend: EventBackend> Store<Entity, Backend> {
         Ok(context.aggregate.into_result()?)
     }
 }
+
+/// A materialized view table name.
+#[derive(Debug, Clone, Copy)]
+pub struct Table(
+    /// The table declared by the entity for its materialized view.
+    pub &'static str,
+);
+
+impl std::fmt::Display for Table {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(name) = self;
+        formatter.write_str(name)
+    }
+}
+
+/// Whether old events may be deleted after they are captured in a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionPolicy {
+    /// Keep all events indefinitely.
+    Retain,
+    /// Delete events at or before the current snapshot sequence.
+    CompactAfterSnapshot,
+    /// Preserve a trailing sequence window independently for each aggregate type and id.
+    ///
+    /// Delete only events both covered by the snapshot and at or below the
+    /// stream's newest sequence minus `events`. Unsnapshotted events survive
+    /// even when they exceed the window. Sparse histories may retain fewer
+    /// rows than the numeric window. Without a snapshot, nothing is deleted.
+    RetainLast {
+        /// Width of the retained sequence interval; zero keeps only unsnapshotted events.
+        events: usize,
+    },
+}
+
+type EsCqrs<Entity, Backend> = CqrsFramework<
+    Lifecycle<Entity>,
+    PersistedEventStore<<Backend as EventBackend>::PersistenceRepo, Lifecycle<Entity>>,
+>;
 
 /// Error returned by [`Store::send`] and [`Store::load`].
 pub type SendError<Entity> = AggregateError<LifecycleError<Entity>>;

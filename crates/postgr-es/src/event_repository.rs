@@ -864,12 +864,12 @@ pub(crate) fn adapter_error(error: PersistenceError) -> PersistenceError {
     WriteContext::Ordinary.adapter_error(error)
 }
 
-pub(crate) fn write_error(error: sqlx::Error) -> EngineError {
+fn write_error(error: sqlx::Error) -> EngineError {
     WriteContext::Ordinary.sql_error(error)
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum WriteContext {
+enum WriteContext {
     Ordinary,
     Settlement,
 }
@@ -885,7 +885,7 @@ impl WriteContext {
         }
     }
 
-    pub(crate) fn persistence_error(self, error: sqlx::Error) -> PersistenceError {
+    fn persistence_error(self, error: sqlx::Error) -> PersistenceError {
         use WriteContext::{Ordinary, Settlement};
 
         match (self, self.sql_error(error)) {
@@ -956,8 +956,37 @@ mod tests {
     use crate::PostgresBackend;
 
     #[sqlx::test(migrations = false)]
+    async fn an_older_open_transaction_holds_back_the_visible_event_head(pool: PgPool) {
+        apply_migrations(&pool).await;
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let mut older = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *older)
+            .await
+            .unwrap();
+
+        let id = JobId::new();
+        repository
+            .enqueue(pending_job(id.clone(), "note", json!({}), 0))
+            .await
+            .unwrap();
+        assert_eq!(repository.event_head().await.unwrap(), None);
+
+        older.rollback().await.unwrap();
+        let head = repository.event_head().await.unwrap().unwrap();
+        let page = repository
+            .read_events(None, head, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0, head);
+        assert_eq!(page[0].1.aggregate_id, id.to_string());
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn event_pages_exclude_later_commits_and_the_resume_position(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool };
         assert_eq!(repository.event_head().await.unwrap(), None);
         let first = JobId::new();
@@ -992,7 +1021,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn invalid_position_is_not_a_missing_checkpoint(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool };
         let head = event_sorcery::EventPosition::from_storage(1, 1).unwrap();
         let cursor = event_sorcery::EventPosition {
@@ -2541,13 +2570,13 @@ mod tests {
         );
     }
 
-    async fn provision_feed_fixture(pool: &PgPool) {
+    async fn apply_migrations(pool: &PgPool) {
         MIGRATOR.run(pool).await.unwrap();
     }
 
     #[sqlx::test(migrations = false)]
     async fn encoded_enqueue_commits_event_and_seed_together(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job_id = JobId::new();
         let seed = pending_job(
@@ -2629,7 +2658,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn direct_job_commits_distinguish_rejection_from_disconnect(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job = JobId::new();
         let job_key = job.to_string();
@@ -3335,7 +3364,7 @@ mod tests {
         use event_sorcery::ClaimOutcome::{Abandoned, Skip, Won};
         use event_sorcery::LeaseRenewal::{Held, Lost};
 
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job_id = JobId::new();
         let job_key = job_id.to_string();
@@ -3444,7 +3473,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn staged_queue_rebuild_restores_the_renewed_lease(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let backend = PostgresBackend { pool: pool.clone() };
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let job = JobId::new();

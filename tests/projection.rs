@@ -244,8 +244,11 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
     assert_eq!(error.member_id, MemberId("riley".into()));
     assert_eq!(reversed.len(), 1);
 
-    let mut unsupported = badge.clone();
-    unsupported.event_version = "9".into();
+    let unsupported = SerializedEvent {
+        event_version: "9".into(),
+        ..badge.clone()
+    };
+
     // Without the registration, the trailing badge would fail the fold.
     let mut stored = [unsupported, badge].into_iter();
     let StoredReplayError::Decode(error) = replay(&projection, &mut stored).unwrap_err() else {

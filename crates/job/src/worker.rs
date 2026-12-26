@@ -1,6 +1,6 @@
 //! Worker configuration, registration, execution, and Apalis queue integration.
 pub(super) mod acknowledgement;
-pub(super) mod polling;
+mod polling;
 
 use apalis_core::backend::finalize::Ephemeral;
 use apalis_core::backend::{Backend, BackendConfig};
