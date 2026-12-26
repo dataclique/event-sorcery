@@ -6,7 +6,8 @@ use event_sorcery_core::{
     DispatchNotBuffered, EventBackend, MaterializedViewError, ReconcileError,
 };
 
-use crate::job::{ErasedJob, JobState, WorkerId, plan_claim};
+use crate::job::{ErasedJob, WorkerId, plan_claim};
+use crate::lifecycle::JobState;
 use crate::{ClaimDecision, ClaimRead, JobId, JobKind, WorkerName};
 
 /// Runs the library claim planner for adapter conformance tests.

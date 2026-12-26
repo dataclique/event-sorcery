@@ -268,3 +268,59 @@ pub fn test_store<Entity: EventSourced, Backend: EventBackend>(
     let cqrs = es_cqrs(event_store, vec![]);
     Store::new(cqrs, backend)
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::SchemaRegistry;
+    use crate::view::tests::{Counter, InMemoryViewBackend};
+
+    #[tokio::test]
+    async fn builder_binds_the_same_store_it_returns_after_reconciliation() {
+        let (send, receive) = oneshot::channel();
+        let store = StoreBuilder::<SchemaRegistry, _>::with_backend(InMemoryViewBackend)
+            .on_build(Box::new(move |store| {
+                Box::pin(async move {
+                    assert!(send.send(store).is_ok(), "binding receiver dropped");
+                })
+            }))
+            .build()
+            .await
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&store, &receive.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn failed_view_recovery_names_the_entity_and_never_binds_a_store() {
+        let result = StoreBuilder::<Counter, _>::with_backend(InMemoryViewBackend)
+            .on_build(Box::new(|_| panic!("failed startup cannot bind a store")))
+            .build()
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(ReconcileError::Sqlx {
+                aggregate_type: Some("Counter"),
+                source: sqlx::Error::PoolClosed,
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn raw_history_distinguishes_storage_failure_from_an_absent_stream() {
+        let empty =
+            load_serialized_events::<SchemaRegistry>(&InMemoryViewBackend, &"absent".into())
+                .await
+                .unwrap();
+
+        assert_eq!(empty, Vec::<SerializedEvent>::new());
+        let failed =
+            load_serialized_events::<SchemaRegistry>(&InMemoryViewBackend, &"conflict".into())
+                .await;
+
+        assert!(matches!(failed, Err(PersistenceError::OptimisticLockError)));
+    }
+}

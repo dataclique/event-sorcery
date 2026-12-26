@@ -160,8 +160,8 @@ mod tests {
         assert_eq!(versions(fx(update(8))), [8]);
         assert_eq!(versions(fx([update(4), update(2)])), [4, 2]);
         assert_eq!(versions(fx(vec![update(3), update(1)])), [3, 1]);
-        assert!(versions(fx([])).is_empty());
-        assert!(versions(uneventful()).is_empty());
+        assert_eq!(versions(fx([])), Vec::<u64>::new());
+        assert_eq!(versions(uneventful()), Vec::<u64>::new());
     }
 
     #[tokio::test]

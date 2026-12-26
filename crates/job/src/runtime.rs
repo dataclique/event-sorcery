@@ -11,10 +11,10 @@ use event_sorcery_core::{
 
 use crate::delivery::Recipients;
 use crate::job::{
-    ClaimId, DeadReason, EnqueueRequest, FailureDetail, Job, JobCommand, JobId, JobKind, JobState,
-    JobStoreError, Route, WorkerId, WorkerName, enqueue_request, enqueued_event,
-    pending_job_payload, plan_claim,
+    ClaimId, DeadReason, EnqueueRequest, FailureDetail, Job, JobId, JobKind, JobStoreError, Route,
+    WorkerId, WorkerName, enqueue_request, enqueued_event, pending_job_payload, plan_claim,
 };
+use crate::lifecycle::{JobCommand, JobState};
 use crate::worker::acknowledgement::{
     SETTLEMENT_TIMEOUT, SettlementDeadlineElapsed, SettlementTimeoutOutOfRange, SettlementVerdict,
     report_fenced_settlement, settled_outcome, settlement_attempt,
@@ -122,95 +122,6 @@ pub enum JobSettlementResult {
     Applied,
     /// A newer claim owns the job, so no outcome event was persisted.
     Fenced,
-}
-
-/// An aggregate rejection that prevents a native worker from completing its claim.
-#[derive(Debug, thiserror::Error)]
-pub enum WorkerSettlementError {
-    /// The event or queue envelope cannot be decoded after persistence.
-    #[error("job {job_id} produced an unreadable verdict: {source}")]
-    InvalidVerdict {
-        /// Job whose verdict was rejected.
-        job_id: JobId,
-        /// Original aggregate rejection.
-        #[source]
-        source: BoxDynError,
-    },
-    /// The aggregate refused a different non-fencing settlement command.
-    #[error("job {job_id} refused settlement: {source}")]
-    Rejected {
-        /// Job whose settlement was refused.
-        job_id: JobId,
-        /// Original aggregate rejection.
-        #[source]
-        source: BoxDynError,
-    },
-}
-
-/// Infrastructure failures from the language-neutral job facade.
-#[derive(Debug, thiserror::Error)]
-pub enum JobRuntimeError<BackendError> {
-    /// The backend claim or renewal transaction failed.
-    #[error("job backend operation failed")]
-    Backend(#[source] BackendError),
-    /// The rebuildable queue materialized view could not be queried.
-    #[error("job queue materialized view failed: {0}")]
-    MaterializedView(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// cqrs-es could not load or persist the job aggregate.
-    #[error("job aggregate operation failed: {0}")]
-    Aggregate(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The settlement may have committed. Do not retry it automatically.
-    #[error("job {job_id} settlement outcome is unknown: {source}")]
-    SettlementUnknown {
-        /// Job whose outcome could not be confirmed.
-        job_id: JobId,
-        /// Timeout or backend failure while awaiting commit acknowledgement.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-    /// The job aggregate refused the settlement, so resending it cannot help.
-    ///
-    /// Distinct from [`Self::Aggregate`], which carries the infrastructure
-    /// failures a caller may retry. A refusal is terminal for this claim: the
-    /// caller must stop settling and surface the job as unsettleable.
-    #[error("job {job_id} refused the settlement: {source}")]
-    SettlementRefused {
-        /// Identity of the job whose settlement the aggregate refused.
-        job_id: JobId,
-        /// Why the aggregate refused the command.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-    /// A millisecond instant was outside chrono's supported range.
-    #[error("job instant is out of range: {0}")]
-    InvalidInstant(i64),
-    /// Another failure cannot be represented by the persisted attempt counter.
-    #[error("job attempt counter exhausted")]
-    AttemptExhausted,
-    /// The requested lease or claim budget cannot produce a valid claim.
-    #[error("invalid job claim policy")]
-    InvalidClaimPolicy,
-}
-
-impl<BackendError> From<SettlementDeadlineElapsed> for JobRuntimeError<BackendError> {
-    fn from(error: SettlementDeadlineElapsed) -> Self {
-        Self::Aggregate(Box::new(error))
-    }
-}
-
-impl<BackendError> From<JobStoreError> for JobRuntimeError<BackendError> {
-    fn from(error: JobStoreError) -> Self {
-        match error {
-            JobStoreError::InvalidInstant(millis) => Self::InvalidInstant(millis),
-            other => Self::Aggregate(Box::new(other)),
-        }
-    }
-}
-
-impl<BackendError> From<MaterializedViewError<JobState>> for JobRuntimeError<BackendError> {
-    fn from(error: MaterializedViewError<JobState>) -> Self {
-        Self::MaterializedView(Box::new(error))
-    }
 }
 
 impl<Backend: PersistenceBackend> Clone for JobRuntime<Backend> {
@@ -518,7 +429,7 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
     /// the reactor / poller / job-chain / startup enqueue path -- there is no
     /// command commit for the job to ride. Returns the new job's id.
     ///
-    /// Contrast the handler-side [`Effect::Dispatch`](crate::Effect), where
+    /// Contrast the handler-side [`Effect::Dispatch`](event_sorcery_core::Effect::Dispatch), where
     /// the framework enqueues atomically with the `Dispatched` event. Use that
     /// for entity jobs and [`Self::dispatch`] for independent jobs. A standalone
     /// enqueue is its own transaction -- NOT atomic with whatever event or poll
@@ -557,6 +468,95 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
             .map_err(JobEnqueueError::Backend)?;
 
         Ok(request.job_id)
+    }
+}
+
+/// An aggregate rejection that prevents a native worker from completing its claim.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerSettlementError {
+    /// The event or queue envelope cannot be decoded after persistence.
+    #[error("job {job_id} produced an unreadable verdict: {source}")]
+    InvalidVerdict {
+        /// Job whose verdict was rejected.
+        job_id: JobId,
+        /// Original aggregate rejection.
+        #[source]
+        source: BoxDynError,
+    },
+    /// The aggregate refused a different non-fencing settlement command.
+    #[error("job {job_id} refused settlement: {source}")]
+    Rejected {
+        /// Job whose settlement was refused.
+        job_id: JobId,
+        /// Original aggregate rejection.
+        #[source]
+        source: BoxDynError,
+    },
+}
+
+/// Infrastructure failures from the language-neutral job facade.
+#[derive(Debug, thiserror::Error)]
+pub enum JobRuntimeError<BackendError> {
+    /// The backend claim or renewal transaction failed.
+    #[error("job backend operation failed")]
+    Backend(#[source] BackendError),
+    /// The rebuildable queue materialized view could not be queried.
+    #[error("job queue materialized view failed: {0}")]
+    MaterializedView(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// cqrs-es could not load or persist the job aggregate.
+    #[error("job aggregate operation failed: {0}")]
+    Aggregate(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The settlement may have committed. Do not retry it automatically.
+    #[error("job {job_id} settlement outcome is unknown: {source}")]
+    SettlementUnknown {
+        /// Job whose outcome could not be confirmed.
+        job_id: JobId,
+        /// Timeout or backend failure while awaiting commit acknowledgement.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// The job aggregate refused the settlement, so resending it cannot help.
+    ///
+    /// Distinct from [`Self::Aggregate`], which carries the infrastructure
+    /// failures a caller may retry. A refusal is terminal for this claim: the
+    /// caller must stop settling and surface the job as unsettleable.
+    #[error("job {job_id} refused the settlement: {source}")]
+    SettlementRefused {
+        /// Identity of the job whose settlement the aggregate refused.
+        job_id: JobId,
+        /// Why the aggregate refused the command.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// A millisecond instant was outside chrono's supported range.
+    #[error("job instant is out of range: {0}")]
+    InvalidInstant(i64),
+    /// Another failure cannot be represented by the persisted attempt counter.
+    #[error("job attempt counter exhausted")]
+    AttemptExhausted,
+    /// The requested lease or claim budget cannot produce a valid claim.
+    #[error("invalid job claim policy")]
+    InvalidClaimPolicy,
+}
+
+impl<BackendError> From<SettlementDeadlineElapsed> for JobRuntimeError<BackendError> {
+    fn from(error: SettlementDeadlineElapsed) -> Self {
+        Self::Aggregate(Box::new(error))
+    }
+}
+
+impl<BackendError> From<JobStoreError> for JobRuntimeError<BackendError> {
+    fn from(error: JobStoreError) -> Self {
+        match error {
+            JobStoreError::InvalidInstant(millis) => Self::InvalidInstant(millis),
+            other => Self::Aggregate(Box::new(other)),
+        }
+    }
+}
+
+impl<BackendError> From<MaterializedViewError<JobState>> for JobRuntimeError<BackendError> {
+    fn from(error: MaterializedViewError<JobState>) -> Self {
+        Self::MaterializedView(Box::new(error))
     }
 }
 

@@ -104,88 +104,6 @@ impl<Model: Projection> VersionedDefinition<Model> {
     }
 }
 
-enum FeedReader {
-    Live(crate::PostgresEventRepository),
-    #[cfg(test)]
-    Paused(std::sync::Arc<tests::PausedReader>),
-    #[cfg(test)]
-    Empty,
-}
-
-impl FeedReader {
-    async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
-        match self {
-            Self::Live(reader) => reader.event_head().await,
-            #[cfg(test)]
-            Self::Paused(paused) => paused.reader.event_head().await,
-            #[cfg(test)]
-            Self::Empty => Ok(None),
-        }
-    }
-
-    async fn read_events(
-        &self,
-        after: Option<EventPosition>,
-        through: EventPosition,
-        limit: NonZeroUsize,
-    ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
-        match self {
-            Self::Live(reader) => reader.read_events(after, through, limit).await,
-            #[cfg(test)]
-            Self::Paused(paused) => {
-                let page = paused.reader.read_events(after, through, limit).await?;
-                if page
-                    .iter()
-                    .any(|(position, _)| *position == paused.pause_at)
-                {
-                    paused.waiting.notify_one();
-                    paused.resume.notified().await;
-                }
-                Ok(page)
-            }
-            #[cfg(test)]
-            Self::Empty => Ok(Vec::new()),
-        }
-    }
-}
-
-async fn drive_replay<Model: Projection>(
-    mut driver: ReplayDriver<'_, Model>,
-    reader: &FeedReader,
-    store: &CheckpointStore,
-    token: RegistrationToken,
-) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
-where
-    Model::Payload: PartialEq,
-{
-    use ReplayStep::{Complete, Publish, ReadPage};
-
-    loop {
-        match driver.next_step()? {
-            ReadPage(request) => {
-                let page = reader
-                    .read_events(request.after, request.through, request.limit)
-                    .await
-                    .map_err(|source| ReplayError::Page {
-                        through: request.through,
-                        source,
-                    })?;
-
-                driver.apply_page(request, page)?;
-            }
-            Publish { fence, candidate } => {
-                let version = store
-                    .publish(token, fence, candidate)
-                    .await
-                    .map_err(CatchUpError::Publish)?;
-
-                driver.confirm_published(version);
-            }
-            Complete(row) => return Ok(row),
-        }
-    }
-}
-
 /// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
 pub struct PostgresProjectionAdapter<Model: Projection> {
     store: CheckpointStore,
@@ -414,6 +332,88 @@ pub struct RecoveredDefinition<Model: Projection> {
     pub model: Model,
     /// Ordered event upcasters for this definition.
     pub upcasters: Vec<Box<dyn EventUpcaster>>,
+}
+
+enum FeedReader {
+    Live(crate::PostgresEventRepository),
+    #[cfg(test)]
+    Paused(std::sync::Arc<tests::PausedReader>),
+    #[cfg(test)]
+    Empty,
+}
+
+impl FeedReader {
+    async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
+        match self {
+            Self::Live(reader) => reader.event_head().await,
+            #[cfg(test)]
+            Self::Paused(paused) => paused.reader.event_head().await,
+            #[cfg(test)]
+            Self::Empty => Ok(None),
+        }
+    }
+
+    async fn read_events(
+        &self,
+        after: Option<EventPosition>,
+        through: EventPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
+        match self {
+            Self::Live(reader) => reader.read_events(after, through, limit).await,
+            #[cfg(test)]
+            Self::Paused(paused) => {
+                let page = paused.reader.read_events(after, through, limit).await?;
+                if page
+                    .iter()
+                    .any(|(position, _)| *position == paused.pause_at)
+                {
+                    paused.waiting.notify_one();
+                    paused.resume.notified().await;
+                }
+                Ok(page)
+            }
+            #[cfg(test)]
+            Self::Empty => Ok(Vec::new()),
+        }
+    }
+}
+
+async fn drive_replay<Model: Projection>(
+    mut driver: ReplayDriver<'_, Model>,
+    reader: &FeedReader,
+    store: &CheckpointStore,
+    token: RegistrationToken,
+) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+where
+    Model::Payload: PartialEq,
+{
+    use ReplayStep::{Complete, Publish, ReadPage};
+
+    loop {
+        match driver.next_step()? {
+            ReadPage(request) => {
+                let page = reader
+                    .read_events(request.after, request.through, request.limit)
+                    .await
+                    .map_err(|source| ReplayError::Page {
+                        through: request.through,
+                        source,
+                    })?;
+
+                driver.apply_page(request, page)?;
+            }
+            Publish { fence, candidate } => {
+                let version = store
+                    .publish(token, fence, candidate)
+                    .await
+                    .map_err(CatchUpError::Publish)?;
+
+                driver.confirm_published(version);
+            }
+            Complete(row) => return Ok(row),
+        }
+    }
 }
 
 struct CheckpointStore {
@@ -2900,6 +2900,57 @@ mod tests {
             .await,
             Err(PublishError::IncompatibleRow)
         ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn recovery_requires_both_checkpoint_coordinates_or_neither(pool: PgPool) {
+        provision(&pool).await;
+        let load = || {
+            super::load_checkpoint_for_recovery(
+                pool.clone(),
+                projection_id(),
+                registration_token(),
+                configuration(),
+            )
+        };
+
+        let candidate = CheckpointCandidate {
+            position: Some(pos(4)),
+            payload: json!({"total": 3}),
+        };
+        publish_first(&pool, projection_id(), registration_token(), &candidate)
+            .await
+            .unwrap();
+        let initial = load().await.unwrap().unwrap();
+        assert_eq!(initial.version, version(1));
+        assert_eq!(initial.checkpoint, Some(pos(4)));
+
+        for (tx, id) in [
+            (None, Some(4_i64)),
+            (Some(1_i64), None),
+            (Some(-1), Some(4)),
+            (Some(1), Some(0)),
+        ] {
+            sqlx::query(
+                "UPDATE public.totals_projection SET checkpoint_tx = $1, checkpoint_id = $2",
+            )
+            .bind(tx)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            assert!(matches!(load().await, Err(PublishError::IncompatibleRow)));
+        }
+
+        sqlx::query(
+            "UPDATE public.totals_projection SET checkpoint_tx = NULL, checkpoint_id = NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(load().await.unwrap().unwrap().checkpoint, None);
     }
 
     #[sqlx::test(migrations = false)]

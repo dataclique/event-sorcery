@@ -453,7 +453,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct ProjectedNote<const VERSION: u64, const COMPACT: bool = false> {
+    pub(crate) struct ProjectedNote<const VERSION: u64, const COMPACT: bool = false> {
         text: String,
         history: Vec<String>,
     }
@@ -531,7 +531,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn projected_pool(pool: PgPool) -> PgPool {
+    pub(crate) async fn projected_pool(pool: PgPool) -> PgPool {
         MIGRATOR.run(&pool).await.unwrap();
         let pool = PgPoolOptions::new()
             .max_connections(1)

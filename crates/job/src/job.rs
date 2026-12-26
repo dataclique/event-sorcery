@@ -32,7 +32,7 @@ use event_sorcery_core::{
 };
 
 use crate::dispatch::DeliveryPolicy;
-pub(crate) use crate::lifecycle::{JobCommand, JobError, JobEvent, JobState};
+use crate::lifecycle::{JobError, JobEvent, JobState};
 use crate::{ClaimDecision, ClaimRead, JOB_AGGREGATE_TYPE};
 
 /// A persisted operation. The worker checks uncertain earlier attempts before repeating it.
@@ -60,7 +60,7 @@ pub trait Job: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send +
         + 'static;
 
     /// Caller ID within this kind. Its display must be stable and injective.
-    /// Use [`crate::Never`] for jobs enqueued without a caller ID.
+    /// Use [`event_sorcery_core::Never`] for jobs enqueued without a caller ID.
     type Id: Clone + std::fmt::Display + Sync + Send + 'static;
 
     /// Stable identifier for this job kind, recorded on the `Enqueued` event
@@ -180,12 +180,12 @@ pub struct JobContext {
     pub(crate) claim_id: ClaimId,
     /// Recorded failures so far (0 on first run), from the fold.
     pub(crate) attempt: u32,
-    /// The worker's retry budget ([`crate::JobWorkerConfig::max_attempts`]),
+    /// The worker's retry budget ([`crate::WorkerConfig::max_attempts`]),
     /// captured at claim time; 0 when unknown (a context built outside a
     /// worker).
     pub(crate) max_attempts: u32,
     /// The worker's verdict-delivery deferrals
-    /// ([`crate::JobWorkerConfig::delivery`]), captured at claim time.
+    /// ([`crate::WorkerConfig::delivery`]), captured at claim time.
     pub(crate) delivery: DeliveryPolicy,
     /// Execution or delivery authorized by the current claim.
     pub(crate) route: Option<Route>,
@@ -514,7 +514,7 @@ pub(super) struct EntityEnvelope {
 }
 
 impl EnqueueRequest {
-    pub(crate) fn for_stream(self, stream: &StreamIdentity) -> Result<Self, JobStoreError> {
+    fn for_stream(self, stream: &StreamIdentity) -> Result<Self, JobStoreError> {
         if !matches!(self.route, Some(Route::Entity)) {
             return Ok(self);
         }
@@ -989,7 +989,10 @@ mod tests {
     use proptest::prelude::*;
     use serde::{Deserialize, Serialize};
 
+    use event_sorcery_core::{CommitRequest, EngineError, stage, with_scope};
+
     use super::*;
+    use crate::lifecycle::JobCommand;
 
     #[test]
     fn write_only_verdicts_cannot_enter_settlement() {
@@ -1222,9 +1225,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn committed_batch_preserves_jobs_buffered_after_prepare() {
-        use event_sorcery_core::{CommitRequest, stage, with_scope};
+    async fn staged_intent_preserves_the_origin_and_raw_arguments() {
+        with_scope(async {
+            let id = JobId::new();
+            stage(stage_intent(id.clone(), Box::new(TestPendingJob), None)).unwrap();
+            let (request, _) = CommitRequest::prepare_repository("Order", &[], None).unwrap();
+            let (_, _, _, _, jobs) = request.prepare().unwrap().into_parts();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].event.aggregate_id, id.to_string());
 
+            let event: JobEvent = serde_json::from_value(jobs[0].event.payload.clone()).unwrap();
+            let JobEvent::Enqueued {
+                route: Some(Route::Entity),
+                payload,
+                ..
+            } = event
+            else {
+                panic!("expected a routed enqueue");
+            };
+
+            let envelope: EntityEnvelope = serde_json::from_value(payload).unwrap();
+            assert_eq!(envelope.stream, StreamIdentity::new("Order", ""));
+            assert_eq!(envelope.job, serde_json::json!({"payload": "test"}));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_delay_rejects_the_whole_staged_batch_on_each_attempt() {
+        with_scope(async {
+            stage(stage_intent(JobId::new(), Box::new(TestPendingJob), None)).unwrap();
+            stage(stage_intent(JobId::new(), Box::new(TestPendingJob), Some(Duration::MAX))).unwrap();
+
+            for _ in 0..2 {
+                let result = CommitRequest::prepare_repository("Order", &[], None);
+                assert!(matches!(result, Err(EngineError::JobFlush(source))
+                    if matches!(source.downcast_ref::<JobStoreError>(), Some(JobStoreError::DelayOverflow))));
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn committed_batch_preserves_jobs_buffered_after_prepare() {
         with_scope(async {
             let committed_job_id = JobId::new();
             stage(stage_intent(
@@ -1264,8 +1306,6 @@ mod tests {
 
     #[tokio::test]
     async fn commit_receipt_acknowledges_its_original_scope_inside_another_scope() {
-        use event_sorcery_core::{CommitRequest, stage, with_scope};
-
         with_scope(async {
             stage(stage_intent(JobId::new(), Box::new(TestPendingJob), None)).unwrap();
             let (_, receipt) = CommitRequest::prepare_repository("Test", &[], None).unwrap();
@@ -1297,8 +1337,6 @@ mod tests {
 
     #[tokio::test]
     async fn commit_receipt_can_complete_after_its_command_scope_ends() {
-        use event_sorcery_core::{CommitRequest, stage, with_scope};
-
         let receipt = with_scope(async {
             stage(stage_intent(JobId::new(), Box::new(TestPendingJob), None)).unwrap();
             CommitRequest::prepare_repository("Test", &[], None)

@@ -109,7 +109,7 @@ pub enum CompactionPolicy {
     },
 }
 
-pub(crate) type EsCqrs<Entity, Backend> = CqrsFramework<
+type EsCqrs<Entity, Backend> = CqrsFramework<
     Lifecycle<Entity>,
     PersistedEventStore<<Backend as EventBackend>::PersistenceRepo, Lifecycle<Entity>>,
 >;
@@ -213,4 +213,42 @@ pub trait DomainError:
 impl<T> DomainError for T where
     T: std::error::Error + Clone + Serialize + DeserializeOwned + Send + Sync
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::tests::{Counter, CounterCommand, CounterError};
+    use crate::view::tests::InMemoryViewBackend;
+
+    #[tokio::test]
+    async fn sending_a_dispatch_uses_a_fresh_scope_and_restores_the_callers_scope() {
+        let store = test_store::<Counter, _>(&InMemoryViewBackend);
+        let id = "counter".to_owned();
+        with_scope(async {
+            store.send(&id, CounterCommand::Dispatch).await.unwrap();
+            let (request, _) = CommitRequest::prepare_repository("Outer", &[], None).unwrap();
+            let (_, _, _, _, jobs) = request.check().unwrap().into_parts();
+            assert!(
+                jobs.is_empty(),
+                "nested dispatch leaked into the outer commit"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_state_is_not_a_rejected_command() {
+        let store = test_store::<Counter, _>(&InMemoryViewBackend);
+        let id = "counter".to_owned();
+        assert_eq!(store.load(&id).await.unwrap(), None);
+
+        let rejected = store.send(&id, CounterCommand::Fail).await;
+        assert!(matches!(
+            rejected,
+            Err(AggregateError::UserError(LifecycleError::Apply(
+                CounterError
+            )))
+        ));
+    }
 }

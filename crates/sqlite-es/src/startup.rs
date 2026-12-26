@@ -159,15 +159,15 @@ impl EventBackend for SqliteBackend {
         through: EventPosition,
         limit: NonZeroUsize,
     ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
-        let row_id = |position: EventPosition| match position.into_storage() {
+        let decode_position = |position: EventPosition| match position.into_storage() {
             Some((0, id)) => Ok(id),
             _ => Err(sqlx::Error::Protocol(format!(
                 "invalid SQLite event position {position:?}"
             ))),
         };
 
-        let start = after.map(row_id).transpose()?.unwrap_or_default();
-        let end = row_id(through)?;
+        let start = after.map(decode_position).transpose()?.unwrap_or_default();
+        let end = decode_position(through)?;
         let bound =
             i64::try_from(limit.get()).map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
 

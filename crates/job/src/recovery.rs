@@ -6,9 +6,10 @@ use cqrs_es::persist::{PersistenceError, SerializedEvent};
 use event_sorcery_core::{EventSourced, load_serialized_events};
 
 use crate::job::{
-    EnqueueRequest, Job, JobEvent, JobKind, JobState, Route, Verdict, enqueued_event,
-    pending_job_payload, resolve_run_at_ms, survives_storage,
+    EnqueueRequest, Job, JobKind, Route, Verdict, enqueued_event, pending_job_payload,
+    resolve_run_at_ms, survives_storage,
 };
+use crate::lifecycle::{JobEvent, JobState};
 use crate::{DeadReason, JobId, JobRuntime, JobStoreError, PersistenceBackend};
 
 /// The committed job, regardless of which caller won the dispatch.
@@ -41,6 +42,81 @@ pub enum DispatchStatus<Output, Error> {
     Rejected(Error),
     /// The execution budget ran out without a business verdict.
     Exhausted(DeadReason),
+}
+
+impl<Backend: PersistenceBackend> JobRuntime<Backend> {
+    /// Commit one job per kind and caller ID. Equal retries recover the original job.
+    pub async fn dispatch<J: Job>(
+        &self,
+        id: J::Id,
+        job: J,
+    ) -> Result<DispatchResult<J>, DispatchError> {
+        use DispatchError::{Commit, Conflict, InvalidPayload, LossyPayload};
+        use DispatchResult::{Created, Existing};
+
+        let stream = JobId::for_job::<J>(&id)?;
+        let payload = serde_json::to_value(&job)?;
+
+        if !survives_storage(&job, &payload).map_err(InvalidPayload)? {
+            return Err(LossyPayload);
+        }
+
+        if let Some(existing) = self.recover::<J>(&id, &stream).await? {
+            return if existing.job == job {
+                Ok(Existing(existing))
+            } else {
+                Err(Conflict)
+            };
+        }
+
+        let request = EnqueueRequest {
+            job_id: stream.clone(),
+            route: Some(Route::Independent),
+            kind: JobKind::new(J::KIND),
+            run_at_ms: resolve_run_at_ms(None)?,
+            payload,
+        };
+
+        let event = enqueued_event(&request)?;
+        let seed = pending_job_payload(&request)?;
+        let result = self.backend.enqueue(event, seed).await;
+
+        // Both a competing append and a lost acknowledgement can leave a committed job.
+        let Some(committed) = self.recover::<J>(&id, &stream).await? else {
+            result.map_err(|error| Commit(Box::new(error)))?;
+            return Err(LoadError::MissingDispatch(stream).into());
+        };
+
+        if committed.job != job {
+            return Err(Conflict);
+        }
+
+        Ok(if result.is_ok() {
+            Created(committed)
+        } else {
+            Existing(committed)
+        })
+    }
+
+    /// Read retained events directly, even after removal of the queue row.
+    pub async fn load<J: Job>(&self, id: &J::Id) -> Result<Option<Dispatch<J>>, LoadError> {
+        let stream = JobId::for_job::<J>(id)?;
+        self.recover::<J>(id, &stream).await
+    }
+
+    async fn recover<J: Job>(
+        &self,
+        id: &J::Id,
+        stream: &JobId,
+    ) -> Result<Option<Dispatch<J>>, LoadError> {
+        let events = load_serialized_events::<JobState>(&self.backend, stream).await?;
+
+        if events.is_empty() {
+            return Ok(None);
+        }
+
+        decode_history::<J>(id, stream, events).map(Some)
+    }
 }
 
 /// A failed lookup never implies absence.
@@ -128,81 +204,6 @@ pub enum DispatchError {
     /// Could not establish the committed dispatch.
     #[error(transparent)]
     Load(#[from] LoadError),
-}
-
-impl<Backend: PersistenceBackend> JobRuntime<Backend> {
-    /// Commit one job per kind and caller ID. Equal retries recover the original job.
-    pub async fn dispatch<J: Job>(
-        &self,
-        id: J::Id,
-        job: J,
-    ) -> Result<DispatchResult<J>, DispatchError> {
-        use DispatchError::{Commit, Conflict, InvalidPayload, LossyPayload};
-        use DispatchResult::{Created, Existing};
-
-        let stream = JobId::for_job::<J>(&id)?;
-        let payload = serde_json::to_value(&job)?;
-
-        if !survives_storage(&job, &payload).map_err(InvalidPayload)? {
-            return Err(LossyPayload);
-        }
-
-        if let Some(existing) = self.recover::<J>(&id, &stream).await? {
-            return if existing.job == job {
-                Ok(Existing(existing))
-            } else {
-                Err(Conflict)
-            };
-        }
-
-        let request = EnqueueRequest {
-            job_id: stream.clone(),
-            route: Some(Route::Independent),
-            kind: JobKind::new(J::KIND),
-            run_at_ms: resolve_run_at_ms(None)?,
-            payload,
-        };
-
-        let event = enqueued_event(&request)?;
-        let seed = pending_job_payload(&request)?;
-        let result = self.backend.enqueue(event, seed).await;
-
-        // Both a competing append and a lost acknowledgement can leave a committed job.
-        let Some(committed) = self.recover::<J>(&id, &stream).await? else {
-            result.map_err(|error| Commit(Box::new(error)))?;
-            return Err(LoadError::MissingDispatch(stream).into());
-        };
-
-        if committed.job != job {
-            return Err(Conflict);
-        }
-
-        Ok(if result.is_ok() {
-            Created(committed)
-        } else {
-            Existing(committed)
-        })
-    }
-
-    /// Read retained events directly, even after removal of the queue row.
-    pub async fn load<J: Job>(&self, id: &J::Id) -> Result<Option<Dispatch<J>>, LoadError> {
-        let stream = JobId::for_job::<J>(id)?;
-        self.recover::<J>(id, &stream).await
-    }
-
-    async fn recover<J: Job>(
-        &self,
-        id: &J::Id,
-        stream: &JobId,
-    ) -> Result<Option<Dispatch<J>>, LoadError> {
-        let events = load_serialized_events::<JobState>(&self.backend, stream).await?;
-
-        if events.is_empty() {
-            return Ok(None);
-        }
-
-        decode_history::<J>(id, stream, events).map(Some)
-    }
 }
 
 fn decode_event(id: &JobId, expected: usize, row: SerializedEvent) -> Result<JobEvent, LoadError> {

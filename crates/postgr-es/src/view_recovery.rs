@@ -228,3 +228,66 @@ impl PostgresMaterializedViewRecovery<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+
+    use event_sorcery::{MaterializedViewError, StoreBuilder};
+
+    use crate::PostgresBackend;
+    use crate::backend::tests::{ProjectedNote, projected_pool};
+
+    #[sqlx::test(migrations = false)]
+    async fn single_stream_rebuild_does_not_recreate_an_unrelated_missing_row(pool: PgPool) {
+        let pool = projected_pool(pool).await;
+        let backend = PostgresBackend { pool: pool.clone() };
+        let (store, view) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+        let first = "first".to_owned();
+        let second = "second".to_owned();
+        store.send(&first, "one".into()).await.unwrap();
+        store.send(&second, "two".into()).await.unwrap();
+        let original = view.load(&first).await.unwrap().unwrap();
+        sqlx::query("DELETE FROM note_projection")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        view.rebuild(&first).await.unwrap();
+        assert_eq!(view.load(&first).await.unwrap(), Some(original));
+        assert_eq!(view.load(&second).await.unwrap(), None);
+
+        view.catch_up().await.unwrap();
+        assert_eq!(
+            view.load(&second).await.unwrap(),
+            store.load(&second).await.unwrap()
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn rejected_replay_write_restores_the_checkpoint_deleted_by_reset(pool: PgPool) {
+        let pool = projected_pool(pool).await;
+        let backend = PostgresBackend { pool: pool.clone() };
+        let (store, view) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
+            .build()
+            .await
+            .unwrap();
+        let id = "one".to_owned();
+        store.send(&id, "keep".into()).await.unwrap();
+        let original = view.load(&id).await.unwrap().unwrap();
+        sqlx::query(
+            "ALTER TABLE note_projection ADD CONSTRAINT reject_replay CHECK (false) NOT VALID",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(view.rebuild_all().await, Err(MaterializedViewError::Sqlx(sqlx::Error::Database(source))) if source.constraint() == Some("reject_replay"))
+        );
+        assert_eq!(view.load(&id).await.unwrap(), Some(original));
+    }
+}

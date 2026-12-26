@@ -21,9 +21,9 @@ use event_sorcery_core::{LifecycleError, SendError, Store};
 
 use super::{Clock, Job, JobScheduleError, WorkerConfig};
 use crate::job::{
-    DeadReason, FailureDetail, JobCommand, JobContext, JobError, JobFailure, JobId, JobOutcome,
-    JobState, Route, VerdictCodecError,
+    DeadReason, FailureDetail, JobContext, JobFailure, JobId, JobOutcome, Route, VerdictCodecError,
 };
+use crate::lifecycle::{JobCommand, JobError, JobState};
 use crate::{LeaseRenewal, PersistenceBackend, WorkerSettlementError};
 
 /// Holds a job's lease during execution and durably records its outcome.
@@ -642,9 +642,9 @@ mod tests {
     #[test]
     #[tracing_test::traced_test]
     fn fenced_diagnostics_distinguish_execution_from_delivery() {
-        use crate::job::JobCommand::{Record, Succeed};
         use crate::job::Route::{Delivery, Entity};
         use crate::job::Verdict::{Rejected, Success};
+        use crate::lifecycle::JobCommand::{Record, Succeed};
 
         let record = |verdict| Record {
             claim_id: ClaimId::new(),

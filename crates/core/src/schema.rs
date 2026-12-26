@@ -235,6 +235,38 @@ pub fn validate_snapshot_history(
     Ok(())
 }
 
+/// Records reconciled schema versions through the registry's existing aggregate.
+pub struct SchemaRegistryWriter<Repository: PersistedEventRepository> {
+    cqrs: CqrsFramework<
+        Lifecycle<SchemaRegistry>,
+        PersistedEventStore<Repository, Lifecycle<SchemaRegistry>>,
+    >,
+}
+
+impl<Repository: PersistedEventRepository> SchemaRegistryWriter<Repository> {
+    /// Opens the registry's command handler over caller-owned storage.
+    pub fn new(repository: Repository) -> Self {
+        let store = PersistedEventStore::new_event_store(repository);
+        let cqrs = crate::wire::es_cqrs::<SchemaRegistry, _>(store, vec![]);
+
+        Self { cqrs }
+    }
+
+    /// Marks a schema version after its recovery has durably completed.
+    pub async fn record(&self, target: &SchemaTarget) -> Result<(), ReconcileError> {
+        crate::engine::with_scope(self.cqrs.execute(
+            REGISTRY_ID,
+            SchemaRegistryCommand::Register {
+                name: target.aggregate_type.clone(),
+                version: target.version,
+            },
+        ))
+        .await?;
+
+        Ok(())
+    }
+}
+
 struct AggregateLabel(Option<&'static str>);
 
 impl std::fmt::Display for AggregateLabel {
@@ -424,38 +456,6 @@ impl From<PersistenceError> for ReconcileError {
 impl From<Never> for ReconcileError {
     fn from(never: Never) -> Self {
         match never {}
-    }
-}
-
-/// Records reconciled schema versions through the registry's existing aggregate.
-pub struct SchemaRegistryWriter<Repository: PersistedEventRepository> {
-    cqrs: CqrsFramework<
-        Lifecycle<SchemaRegistry>,
-        PersistedEventStore<Repository, Lifecycle<SchemaRegistry>>,
-    >,
-}
-
-impl<Repository: PersistedEventRepository> SchemaRegistryWriter<Repository> {
-    /// Opens the registry's command handler over caller-owned storage.
-    pub fn new(repository: Repository) -> Self {
-        let store = PersistedEventStore::new_event_store(repository);
-        let cqrs = crate::wire::es_cqrs::<SchemaRegistry, _>(store, vec![]);
-
-        Self { cqrs }
-    }
-
-    /// Marks a schema version after its recovery has durably completed.
-    pub async fn record(&self, target: &SchemaTarget) -> Result<(), ReconcileError> {
-        crate::engine::with_scope(self.cqrs.execute(
-            REGISTRY_ID,
-            SchemaRegistryCommand::Register {
-                name: target.aggregate_type.clone(),
-                version: target.version,
-            },
-        ))
-        .await?;
-
-        Ok(())
     }
 }
 

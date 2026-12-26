@@ -233,6 +233,44 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn failed_recovery_keeps_the_previous_view_and_retry_publishes_once() {
+        let pool = crate::testing::create_test_pool().await.unwrap();
+        sqlx::query("CREATE TABLE probe_view AS SELECT 7 AS total")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let recover = |increment| {
+            recover_materialized_view::<sqlx::Error>(
+                &pool,
+                MaterializedViewRecoveryMode::CatchUp,
+                move |storage, _| {
+                    Box::pin(async move {
+                        sqlx::query("UPDATE probe_view SET total = total + ?")
+                            .bind(increment)
+                            .execute(&mut *storage.connection)
+                            .await?;
+                        if increment < 0 {
+                            return Err(sqlx::Error::Protocol("replay failed".into()));
+                        }
+
+                        Ok(())
+                    })
+                },
+            )
+        };
+
+        let read = || sqlx::query_scalar::<_, i64>("SELECT total FROM probe_view").fetch_one(&pool);
+        assert!(
+            matches!(recover(-1_i64).await, Err(sqlx::Error::Protocol(message)) if message == "replay failed")
+        );
+        assert_eq!(read().await.unwrap(), 7);
+
+        recover(3).await.unwrap();
+        assert_eq!(read().await.unwrap(), 10);
+    }
+
+    #[tokio::test]
     async fn recovery_reserves_the_writer_before_reading() {
         let options = "sqlite::memory:"
             .parse::<SqliteConnectOptions>()

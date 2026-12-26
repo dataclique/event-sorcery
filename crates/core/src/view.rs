@@ -771,7 +771,7 @@ impl<Entity: EventSourced, Backend: EventBackend> MaterializedView<Entity, Backe
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use async_trait::async_trait;
     use cqrs_es::persist::{
         PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent,
@@ -841,7 +841,7 @@ mod tests {
     }
 
     /// In-memory view repository for testing `MaterializedView::load`.
-    struct InMemoryRepo<View, Agg>
+    pub(crate) struct InMemoryRepo<View, Agg>
     where
         View: cqrs_es::View<Agg>,
         Agg: cqrs_es::Aggregate,
@@ -901,14 +901,18 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct StubEventRepo;
+    pub(crate) struct StubEventRepo;
 
     impl PersistedEventRepository for StubEventRepo {
         fn get_events<A: Aggregate>(
             &self,
-            _aggregate_id: &str,
+            aggregate_id: &str,
         ) -> impl Future<Output = Result<Vec<SerializedEvent>, PersistenceError>> + Send {
-            std::future::ready(Ok(vec![]))
+            ready(if aggregate_id == "conflict" {
+                Err(PersistenceError::OptimisticLockError)
+            } else {
+                Ok(vec![])
+            })
         }
 
         fn get_last_events<A: Aggregate>(
@@ -951,22 +955,22 @@ mod tests {
 
     macro_rules! view_only_backend {
         () => {
-            async fn reconcile<Entity: EventSourced<Materialized = Nil> + 'static>(
+            fn reconcile<Entity: EventSourced<Materialized = Nil> + 'static>(
                 &self,
-            ) -> Result<(), crate::ReconcileError> {
-                unreachable!("view tests do not open stores")
+            ) -> impl Future<Output = Result<(), crate::ReconcileError>> + Send {
+                ready(Ok(()))
             }
 
-            async fn reconcile_view<Entity: EventSourced<Materialized = Table> + 'static>(
+            fn reconcile_view<Entity: EventSourced<Materialized = Table> + 'static>(
                 &self,
-            ) -> Result<MaterializedView<Entity, Self>, crate::ReconcileError> {
-                unreachable!("view tests do not open stores")
+            ) -> impl Future<Output = Result<MaterializedView<Entity, Self>, crate::ReconcileError>> + Send {
+                ready(Err(sqlx::Error::PoolClosed.into()))
             }
         };
     }
 
     #[derive(Clone)]
-    struct InMemoryViewBackend;
+    pub(crate) struct InMemoryViewBackend;
 
     impl EventBackend for InMemoryViewBackend {
         view_only_backend!();
@@ -1868,12 +1872,12 @@ mod tests {
     // -- catch_up tests --
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    struct Counter {
+    pub(crate) struct Counter {
         value: i64,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    enum CounterEvent {
+    pub(crate) enum CounterEvent {
         Created { initial: i64 },
         Incremented,
     }

@@ -54,7 +54,7 @@ where
 /// ```
 ///
 /// Accepts anything implementing [`Fx`]: a single event, a `Vec`/array of
-/// events, a [`Job`] (the infallible [`Effect::kickoff`] -- initialize-side),
+/// events, a [`Job`] (the infallible [`kickoff`] -- initialize-side),
 /// a guarded [`JobDispatch`], or the entity's domain error (which becomes the
 /// `Err` arm).
 pub fn fx<Entity, Marker, Value>(value: Value) -> Result<Effect<Entity>, Entity::Error>
@@ -277,7 +277,7 @@ impl<DomainError> SettledFailure<DomainError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DispatchFailure<DomainError> {
     /// The external system definitively rejected the job
-    /// ([`JobFailure::Terminal`]).
+    /// ([`crate::JobFailure::Terminal`]).
     Rejected(DomainError),
     /// The job dead-lettered without a definitive answer (retries exhausted,
     /// claim budget, undecodable payload). Inspect `detail` for the cause.
@@ -484,7 +484,7 @@ pub enum OriginDeliveryError {
 }
 
 /// How long a worker defers after a failed verdict delivery, per failure
-/// class. Set on [`JobWorkerConfig`](crate::JobWorkerConfig); deferrals ride
+/// class. Set on [`WorkerConfig`](crate::WorkerConfig); deferrals ride
 /// [`JobOutcome::Defer`], so they never count attempts.
 #[derive(Clone, Copy, Debug)]
 pub struct DeliveryPolicy {

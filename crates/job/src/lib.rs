@@ -4,7 +4,7 @@
 //! [`DispatchedJob`], the Apalis worker builder, and durable settlement
 //! delivery back to originating entities.
 
-pub(crate) mod delivery;
+mod delivery;
 mod dispatch;
 mod job;
 mod lifecycle;

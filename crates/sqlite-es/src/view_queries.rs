@@ -81,13 +81,28 @@ pub enum SqliteProjectionFilterError {
 
 #[cfg(test)]
 mod tests {
-    use sqlx::SqlitePool;
-
     use super::{SqliteProjectionFilterError, filter_projection, projection_rows};
+    use crate::testing::create_test_pool;
+
+    #[tokio::test]
+    async fn punctuation_in_a_column_name_is_part_of_one_identifier() {
+        let pool = create_test_pool().await.unwrap();
+        sqlx::query(r#"CREATE TABLE note_projection AS SELECT 'n' AS view_id, '{}' AS payload, 'ok' AS "a.b""c""#)
+            .execute(&pool).await.unwrap();
+
+        let rows = filter_projection(&pool, "note_projection", "a.b\"c", &"ok")
+            .await
+            .unwrap();
+        assert_eq!(rows, [("n".to_owned(), "{}".to_owned())]);
+        assert!(matches!(
+            filter_projection(&pool, "note_projection", "a.b", &"ok").await,
+            Err(SqliteProjectionFilterError::ColumnNotFound)
+        ));
+    }
 
     #[tokio::test]
     async fn filter_accepts_a_column_whose_name_is_a_sql_keyword() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = create_test_pool().await.unwrap();
         sqlx::query(
             "CREATE TABLE note_projection (
                 view_id TEXT PRIMARY KEY,
@@ -111,7 +126,7 @@ mod tests {
 
     #[tokio::test]
     async fn filter_distinguishes_missing_stale_and_real_matches() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = create_test_pool().await.unwrap();
         sqlx::query(
             "CREATE TABLE note_projection (view_id TEXT PRIMARY KEY, payload TEXT NOT NULL, label TEXT)",
         )

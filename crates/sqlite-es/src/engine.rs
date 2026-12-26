@@ -15,22 +15,6 @@ use event_sorcery::{
 use crate::commit::{Commit, commit_atomic};
 use crate::{Reconciler, SqliteJobError, StoredEventRow};
 
-/// Snapshot state stored independently after replaying through a known sequence.
-pub struct SnapshotWrite {
-    aggregate: Value,
-    last_sequence: usize,
-}
-
-impl SnapshotWrite {
-    /// Creates a snapshot write covering events through `last_sequence`.
-    pub fn new(aggregate: Value, last_sequence: usize) -> Self {
-        Self {
-            aggregate,
-            last_sequence,
-        }
-    }
-}
-
 /// Shared serialized SQLite persistence engine.
 #[derive(Clone)]
 pub struct Engine {
@@ -273,6 +257,22 @@ pub(crate) async fn commit_serialized(
         |job| job.queue_payload(),
     )
     .await
+}
+
+/// Snapshot state stored independently after replaying through a known sequence.
+pub struct SnapshotWrite {
+    aggregate: Value,
+    last_sequence: usize,
+}
+
+impl SnapshotWrite {
+    /// Creates a snapshot write covering events through `last_sequence`.
+    pub fn new(aggregate: Value, last_sequence: usize) -> Self {
+        Self {
+            aggregate,
+            last_sequence,
+        }
+    }
 }
 
 impl From<crate::StoreSnapshotError> for EngineError {
@@ -1011,6 +1011,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["JobEnqueued"]
         );
+    }
+
+    #[tokio::test]
+    async fn later_job_encoding_failure_rolls_back_the_first_job_and_its_queue_row() {
+        let engine = Engine::new(create_test_pool().await.unwrap());
+        let first = JobId::new();
+        let second = JobId::new();
+        let request =
+            CommitRequest::for_job(pending_job(first.clone(), "mail", serde_json::json!({}), 0))
+                .with_job(pending_job(
+                    second.clone(),
+                    "mail",
+                    serde_json::json!({}),
+                    i64::MAX,
+                ));
+
+        let error = engine.commit(request).await.unwrap_err();
+        assert!(matches!(error, EngineError::JobFlush(source)
+            if matches!(source.downcast_ref::<JobStoreError>(), Some(JobStoreError::InvalidInstant(i64::MAX)))));
+
+        for id in [first, second] {
+            let stream = StreamIdentity::new("job", id.to_string());
+            assert_eq!(
+                engine.load_events(&stream, None).await.unwrap(),
+                Vec::<SerializedEvent>::new()
+            );
+            assert_eq!(queue_row_count(&engine, &id).await, 0);
+        }
     }
 
     #[tokio::test]

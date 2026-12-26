@@ -402,7 +402,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use async_trait::async_trait;
     use cqrs_es::event_sink::EventSink;
     use cqrs_es::{Aggregate, DomainEvent, EventEnvelope, View};
@@ -417,12 +417,12 @@ mod tests {
 
     /// Test entity: a simple counter with controllable error behavior.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    struct Counter {
+    pub(crate) struct Counter {
         value: u32,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    enum CounterEvent {
+    pub(crate) enum CounterEvent {
         Created {
             initial: u32,
         },
@@ -444,9 +444,9 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
     #[error("domain error")]
-    struct CounterError;
+    pub(crate) struct CounterError;
 
-    enum CounterCommand {
+    pub(crate) enum CounterCommand {
         Create {
             initial: u32,
         },
@@ -544,7 +544,7 @@ mod tests {
             result,
             Err(LifecycleError::DispatchNotBuffered(_))
         ));
-        assert!(sink.collect().await.is_empty());
+        assert_eq!(sink.collect().await, Vec::<CounterEvent>::new());
     }
 
     #[tokio::test]

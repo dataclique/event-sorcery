@@ -420,14 +420,14 @@ mod tests {
             .await
             .unwrap();
 
-        let poll = |now| super::poll_due_jobs(&pool, &kind, now, Oldest, 1);
-        assert!(poll(99).await.unwrap().is_empty());
-        assert_eq!(poll(100).await.unwrap(), [id.clone()]);
-        assert!(
+        let due = |now| super::poll_due_jobs(&pool, &kind, now, Oldest, 1);
+        assert_eq!(due(99).await.unwrap(), Vec::<JobId>::new());
+        assert_eq!(due(100).await.unwrap(), std::slice::from_ref(&id));
+        assert_eq!(
             super::poll_due_jobs(&pool, &JobKind::new("other"), 100, Oldest, 1)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::<JobId>::new()
         );
 
         let result = runtime
@@ -435,8 +435,8 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(result, JobClaimResult::Claimed(_)));
-        assert!(poll(150).await.unwrap().is_empty());
-        assert_eq!(poll(151).await.unwrap(), [id]);
+        assert_eq!(due(150).await.unwrap(), Vec::<JobId>::new());
+        assert_eq!(due(151).await.unwrap(), [id]);
     }
 
     #[tokio::test]
@@ -447,11 +447,11 @@ mod tests {
         let kind = JobKind::new("mail");
         pool.close().await;
         for limit in [-1, 0] {
-            assert!(
+            assert_eq!(
                 super::poll_due_jobs(&pool, &kind, 0, Oldest, limit)
                     .await
-                    .unwrap()
-                    .is_empty()
+                    .unwrap(),
+                Vec::<JobId>::new()
             );
         }
 

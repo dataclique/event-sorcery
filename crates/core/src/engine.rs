@@ -353,41 +353,6 @@ impl PreparedJob {
     }
 }
 
-/// Failures produced by serialized engine operations.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum EngineError {
-    #[error("optimistic lock error: aggregate has been modified concurrently")]
-    OptimisticLock,
-    #[error("snapshot update was requested without persisted events")]
-    EmptySnapshotUpdate,
-    #[error("snapshot sequence {proposed} is beyond the current stream version {current}")]
-    SnapshotBeyondCurrentVersion { proposed: usize, current: usize },
-    #[error("snapshot version is exhausted")]
-    SnapshotVersionExhausted,
-    #[error("commit event stream {actual:?} does not match requested stream {expected:?}")]
-    StreamIdentityMismatch {
-        expected: StreamIdentity,
-        actual: StreamIdentity,
-    },
-    #[error("event page storage bytes {observed} exceed limit {limit}")]
-    EventPageTooLarge { observed: usize, limit: usize },
-    #[error("event metadata uses reserved engine key {key}")]
-    ReservedMetadata { key: &'static str },
-    #[error("unsupported opaque payload envelope version {actual}")]
-    OpaquePayloadVersion { actual: u8 },
-    #[error(transparent)]
-    Sql(#[from] sqlx::Error),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Integer(#[from] std::num::TryFromIntError),
-    #[error(transparent)]
-    JobFlush(#[from] Box<dyn std::error::Error + Send + Sync>),
-    #[error(transparent)]
-    Schema(#[from] ReconcileError),
-}
-
 type PendingJobBuilder =
     Box<dyn Fn() -> Result<PreparedJob, Box<dyn std::error::Error + Send + Sync>> + Send>;
 
@@ -708,6 +673,41 @@ impl<'events> CommitRequest<'events> {
 
         Ok(())
     }
+}
+
+/// Failures produced by serialized engine operations.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EngineError {
+    #[error("optimistic lock error: aggregate has been modified concurrently")]
+    OptimisticLock,
+    #[error("snapshot update was requested without persisted events")]
+    EmptySnapshotUpdate,
+    #[error("snapshot sequence {proposed} is beyond the current stream version {current}")]
+    SnapshotBeyondCurrentVersion { proposed: usize, current: usize },
+    #[error("snapshot version is exhausted")]
+    SnapshotVersionExhausted,
+    #[error("commit event stream {actual:?} does not match requested stream {expected:?}")]
+    StreamIdentityMismatch {
+        expected: StreamIdentity,
+        actual: StreamIdentity,
+    },
+    #[error("event page storage bytes {observed} exceed limit {limit}")]
+    EventPageTooLarge { observed: usize, limit: usize },
+    #[error("event metadata uses reserved engine key {key}")]
+    ReservedMetadata { key: &'static str },
+    #[error("unsupported opaque payload envelope version {actual}")]
+    OpaquePayloadVersion { actual: u8 },
+    #[error(transparent)]
+    Sql(#[from] sqlx::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Integer(#[from] std::num::TryFromIntError),
+    #[error(transparent)]
+    JobFlush(#[from] Box<dyn std::error::Error + Send + Sync>),
+    #[error(transparent)]
+    Schema(#[from] ReconcileError),
 }
 
 impl From<EngineError> for PersistenceError {

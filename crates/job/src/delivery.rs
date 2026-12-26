@@ -12,6 +12,19 @@ use event_sorcery_core::{
 
 use crate::{DispatchOutcome, Job, JobRuntime, OriginDeliveryError, PersistenceBackend};
 
+impl<Backend: PersistenceBackend> JobRuntime<Backend> {
+    /// Build an entity store whose declared jobs can deliver results through this runtime.
+    pub fn store<Entity: EventSourced>(&self) -> StoreBuilder<Entity, Backend>
+    where
+        Entity::Jobs: Bind<Entity, Backend>,
+    {
+        let recipients = self.recipients.clone();
+        StoreBuilder::with_backend(self.backend.clone()).on_build(Box::new(move |store| {
+            Box::pin(async move { Entity::Jobs::bind(store, &recipients).await })
+        }))
+    }
+}
+
 type DestinationMap = HashMap<(&'static str, TypeId), Arc<dyn Any + Send + Sync>>;
 
 type SendOutcome<J> = Box<
@@ -145,19 +158,6 @@ where
             .await;
 
         Tail::bind(store, recipients).await;
-    }
-}
-
-impl<Backend: PersistenceBackend> JobRuntime<Backend> {
-    /// Build an entity store whose declared jobs can deliver results through this runtime.
-    pub fn store<Entity: EventSourced>(&self) -> StoreBuilder<Entity, Backend>
-    where
-        Entity::Jobs: Bind<Entity, Backend>,
-    {
-        let recipients = self.recipients.clone();
-        StoreBuilder::with_backend(self.backend.clone()).on_build(Box::new(move |store| {
-            Box::pin(async move { Entity::Jobs::bind(store, &recipients).await })
-        }))
     }
 }
 
