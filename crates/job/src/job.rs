@@ -383,7 +383,7 @@ pub(crate) struct WorkerId(String);
 impl WorkerId {
     /// A process-run-unique worker id: the name plus a fresh ULID.
     pub(crate) fn new(name: WorkerName) -> Self {
-        Self(format!("{}:{}", name.0, Ulid::new()))
+        Self(name.0 + ":" + &Ulid::new().to_string())
     }
 }
 
