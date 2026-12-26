@@ -43,7 +43,6 @@ impl DomainEvent for EventB {
     }
 }
 
-#[async_trait]
 impl EventSourced for AggregateA {
     type Id = String;
     type Error = Never;
@@ -66,16 +65,15 @@ impl EventSourced for AggregateA {
         Ok(Some(Self))
     }
 
-    async fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
+    fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
         uneventful()
     }
 
-    async fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
+    fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
         uneventful()
     }
 }
 
-#[async_trait]
 impl EventSourced for AggregateB {
     type Id = String;
     type Error = Never;
@@ -98,11 +96,11 @@ impl EventSourced for AggregateB {
         Ok(Some(Self))
     }
 
-    async fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
+    fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
         uneventful()
     }
 
-    async fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
+    fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
         uneventful()
     }
 }
@@ -201,7 +199,6 @@ impl DomainEvent for TallyEvent {
     }
 }
 
-#[async_trait]
 impl<const VERSION: u64> EventSourced for Tally<VERSION> {
     type Id = String;
     type Error = Never;
@@ -230,12 +227,12 @@ impl<const VERSION: u64> EventSourced for Tally<VERSION> {
         }
     }
 
-    async fn initialize((): ()) -> Result<Effect<Self>, Never> {
+    fn initialize((): ()) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![TallyEvent::Bumped]))
     }
 
-    async fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
-        Self::initialize(()).await
+    fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
+        Self::initialize(())
     }
 }
 

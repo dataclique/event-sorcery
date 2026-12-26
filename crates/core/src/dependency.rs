@@ -573,7 +573,6 @@ macro_rules! register_entities {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
     use cqrs_es::DomainEvent;
     use serde::{Deserialize, Serialize};
     use std::cell::Cell;
@@ -605,7 +604,6 @@ mod tests {
     #[error("alpha error")]
     struct AlphaError;
 
-    #[async_trait]
     impl EventSourced for Alpha {
         type Id = String;
         type Error = AlphaError;
@@ -632,11 +630,11 @@ mod tests {
             Ok(None)
         }
 
-        async fn initialize((): ()) -> Result<Effect<Self>, AlphaError> {
+        fn initialize((): ()) -> Result<Effect<Self>, AlphaError> {
             Ok(Effect::Events(vec![AlphaEvent::Born]))
         }
 
-        async fn transition(&self, (): ()) -> Result<Effect<Self>, AlphaError> {
+        fn transition(&self, (): ()) -> Result<Effect<Self>, AlphaError> {
             uneventful()
         }
     }
@@ -665,7 +663,6 @@ mod tests {
     #[error("beta error")]
     struct BetaError;
 
-    #[async_trait]
     impl EventSourced for Beta {
         type Id = u64;
         type Error = BetaError;
@@ -690,11 +687,11 @@ mod tests {
             Ok(None)
         }
 
-        async fn initialize((): ()) -> Result<Effect<Self>, BetaError> {
+        fn initialize((): ()) -> Result<Effect<Self>, BetaError> {
             Ok(Effect::Events(vec![BetaEvent::Spawned]))
         }
 
-        async fn transition(&self, (): ()) -> Result<Effect<Self>, BetaError> {
+        fn transition(&self, (): ()) -> Result<Effect<Self>, BetaError> {
             uneventful()
         }
     }

@@ -355,7 +355,6 @@ impl Aggregate for PreviousSnapshotAggregate {
     }
 }
 
-#[async_trait::async_trait]
 impl EventSourced for PreviousSnapshotAggregate {
     type Id = String;
     type Error = Never;
@@ -382,11 +381,11 @@ impl EventSourced for PreviousSnapshotAggregate {
         Ok(Some(Self { events }))
     }
 
-    async fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
+    fn initialize(_command: ()) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![TestEvent::Created]))
     }
 
-    async fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
+    fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![TestEvent::Created]))
     }
 }

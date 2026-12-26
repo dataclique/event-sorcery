@@ -415,7 +415,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[async_trait]
     impl<const VERSION: u64, const COMPACT: bool> EventSourced for Note<VERSION, COMPACT> {
         type Id = String;
         type Command = String;
@@ -443,12 +442,12 @@ pub(crate) mod tests {
             Ok(Self::originate(event))
         }
 
-        async fn initialize(text: String) -> Result<Effect<Self>, Never> {
+        fn initialize(text: String) -> Result<Effect<Self>, Never> {
             Ok(Effect::Events(vec![NoteEvent::Written { text }]))
         }
 
-        async fn transition(&self, text: String) -> Result<Effect<Self>, Never> {
-            Self::initialize(text).await
+        fn transition(&self, text: String) -> Result<Effect<Self>, Never> {
+            Self::initialize(text)
         }
     }
 
@@ -465,7 +464,6 @@ pub(crate) mod tests {
 
     static REPLAY_GATE: Mutex<Option<ReplayGate>> = Mutex::new(None);
 
-    #[async_trait]
     impl<const VERSION: u64, const COMPACT: bool> EventSourced for ProjectedNote<VERSION, COMPACT> {
         type Id = String;
         type Command = String;
@@ -516,11 +514,11 @@ pub(crate) mod tests {
             }))
         }
 
-        async fn initialize(text: String) -> Result<Effect<Self>, Never> {
+        fn initialize(text: String) -> Result<Effect<Self>, Never> {
             Ok(Effect::Events(vec![NoteEvent::Written { text }]))
         }
 
-        async fn transition(&self, text: String) -> Result<Effect<Self>, Never> {
+        fn transition(&self, text: String) -> Result<Effect<Self>, Never> {
             Ok(Effect::Events(
                 text.lines()
                     .map(|text| NoteEvent::Written {

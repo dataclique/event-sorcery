@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use cqrs_es::persist::{SerializedEvent, ViewContext};
 use cqrs_es::{Aggregate, AggregateError, View};
 use serde::{Deserialize, Serialize};
@@ -66,7 +65,6 @@ impl DomainEvent for ProbeEvent {
     }
 }
 
-#[async_trait]
 impl<const VERSION: u64, const COMPACT: bool> EventSourced for SchemaProbe<VERSION, COMPACT> {
     type Id = String;
     type Command = u64;
@@ -94,12 +92,12 @@ impl<const VERSION: u64, const COMPACT: bool> EventSourced for SchemaProbe<VERSI
         Ok(Self::originate(event))
     }
 
-    async fn initialize(value: u64) -> Result<Effect<Self>, Never> {
+    fn initialize(value: u64) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![ProbeEvent::ValueWritten { value }]))
     }
 
-    async fn transition(&self, value: u64) -> Result<Effect<Self>, Never> {
-        Self::initialize(value).await
+    fn transition(&self, value: u64) -> Result<Effect<Self>, Never> {
+        Self::initialize(value)
     }
 }
 

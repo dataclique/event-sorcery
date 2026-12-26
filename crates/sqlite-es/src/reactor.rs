@@ -357,7 +357,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl EventSourced for TestEntity {
         type Id = String;
         type Error = Never;
@@ -382,11 +381,11 @@ mod tests {
             Ok(Some(entity.clone()))
         }
 
-        async fn initialize((): ()) -> Result<Effect<Self>, Never> {
+        fn initialize((): ()) -> Result<Effect<Self>, Never> {
             Ok(Effect::Events(vec![TestEvent]))
         }
 
-        async fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
+        fn transition(&self, _command: ()) -> Result<Effect<Self>, Never> {
             uneventful()
         }
     }

@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 apalis-core.workspace = true
-async-trait.workspace = true
 backon.workspace = true
 chrono.workspace = true
 cqrs-es.workspace = true

@@ -68,7 +68,6 @@ impl cqrs_es::DomainEvent for DeskEvent {
     }
 }
 
-#[async_trait::async_trait]
 impl EventSourced for Desk {
     type Id = u64;
     type Error = DeskError;
@@ -98,23 +97,17 @@ impl EventSourced for Desk {
             .map(|order| Self { order }))
     }
 
-    async fn initialize(command: DeskCommand) -> Result<Effect<Self>, DeskError> {
+    fn initialize(command: DeskCommand) -> Result<Effect<Self>, DeskError> {
         match command {
             DeskCommand::Place(job) => fx(job),
             DeskCommand::Settle(_) => fx(DeskError::Refused(DispatchRefused::OutcomeMismatch)),
         }
     }
 
-    async fn transition(&self, command: DeskCommand) -> Result<Effect<Self>, DeskError> {
+    fn transition(&self, command: DeskCommand) -> Result<Effect<Self>, DeskError> {
         match command {
             DeskCommand::Place(job) => fx(self.order.dispatch(job)?),
-            DeskCommand::Settle(outcome) => {
-                if HANG_ONCE.replace(false) {
-                    std::future::pending::<()>().await;
-                }
-
-                fx(self.order.settle(outcome)?)
-            }
+            DeskCommand::Settle(outcome) => fx(self.order.settle(outcome)?),
         }
     }
 }
@@ -164,11 +157,6 @@ fn confirmed(job_id: JobId) -> DispatchOutcome<PlaceOrder> {
     DispatchOutcome::simulated_confirmed(job_id, "filled".to_string(), 1)
 }
 
-// These tests run on isolated current-thread Tokio runtimes.
-thread_local! {
-    static HANG_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 async fn wait_for_version(pool: &sqlx::SqlitePool, expected: i64) -> std::io::Result<()> {
     loop {
         let version: i64 = sqlx::query_scalar("SELECT version FROM job_queue_projection")
@@ -199,7 +187,7 @@ async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
         ..WorkerConfig::default()
     };
 
-    HANG_ONCE.set(true);
+    runtime.stall_delivery::<Desk, PlaceOrder>().await;
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let worker = worker!(
@@ -216,6 +204,11 @@ async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
     .await
     .unwrap()
     .unwrap();
+
+    assert!(matches!(
+        origin.load(&7).await.unwrap().unwrap().order,
+        DispatchedJob::InFlight { .. }
+    ));
 
     let later = now + config.delivery.retry_delay;
     let runtime = JobRuntime::build(backend).await.unwrap();

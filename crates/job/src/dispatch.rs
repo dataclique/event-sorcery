@@ -687,7 +687,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl EventSourced for Desk {
         type Id = u64;
         type Error = DeskError;
@@ -717,14 +716,14 @@ mod tests {
                 .map(|order| Self { order }))
         }
 
-        async fn initialize(command: DeskCommand) -> Result<Effect<Self>, DeskError> {
+        fn initialize(command: DeskCommand) -> Result<Effect<Self>, DeskError> {
             match command {
                 DeskCommand::Place(job) => fx(job),
                 DeskCommand::Settle(_) => fx(DeskError::Refused(DispatchRefused::OutcomeMismatch)),
             }
         }
 
-        async fn transition(&self, command: DeskCommand) -> Result<Effect<Self>, DeskError> {
+        fn transition(&self, command: DeskCommand) -> Result<Effect<Self>, DeskError> {
             match command {
                 DeskCommand::Place(job) => fx(self.order.dispatch(job)?),
                 DeskCommand::Settle(outcome) => fx(self.order.settle(outcome)?),
@@ -944,10 +943,9 @@ mod tests {
     }
 
     /// Staging a job intent outside a command scope returns `DispatchNotBuffered`.
-    #[tokio::test]
-    async fn dispatch_outside_a_pending_scope_fails_the_command() {
-        let Effect::Dispatch(dispatch) =
-            Desk::initialize(DeskCommand::Place(place())).await.unwrap()
+    #[test]
+    fn dispatch_outside_a_pending_scope_fails_the_command() {
+        let Effect::Dispatch(dispatch) = Desk::initialize(DeskCommand::Place(place())).unwrap()
         else {
             panic!("expected a job dispatch effect");
         };

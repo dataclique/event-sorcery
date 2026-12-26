@@ -186,8 +186,8 @@ where
         sink: &EventSink<Self>,
     ) -> Result<(), Self::Error> {
         let decision = match &*self {
-            Self::Uninitialized => Entity::initialize(command).await,
-            Self::Live(entity) => entity.transition(command).await,
+            Self::Uninitialized => Entity::initialize(command),
+            Self::Live(entity) => entity.transition(command),
             Self::Failed { error, .. } => {
                 warn!(
                     %error,
@@ -458,7 +458,6 @@ pub(super) mod tests {
         BrokenBatch,
     }
 
-    #[async_trait]
     impl EventSourced for Counter {
         type Id = String;
         type Error = CounterError;
@@ -491,7 +490,7 @@ pub(super) mod tests {
             }
         }
 
-        async fn initialize(command: CounterCommand) -> Result<Effect<Self>, CounterError> {
+        fn initialize(command: CounterCommand) -> Result<Effect<Self>, CounterError> {
             use CounterCommand::*;
             match command {
                 Create { initial } => Ok(Effect::Events(vec![CounterEvent::Created { initial }])),
@@ -508,7 +507,7 @@ pub(super) mod tests {
             }
         }
 
-        async fn transition(&self, command: CounterCommand) -> Result<Effect<Self>, CounterError> {
+        fn transition(&self, command: CounterCommand) -> Result<Effect<Self>, CounterError> {
             match command {
                 CounterCommand::Create { .. } => uneventful(),
                 CounterCommand::Increment => Ok(Effect::Events(vec![CounterEvent::Incremented])),
@@ -519,6 +518,22 @@ pub(super) mod tests {
                 ])),
             }
         }
+    }
+
+    #[test]
+    fn counter_decisions_need_no_runtime() {
+        let initial = Counter::initialize(CounterCommand::Create { initial: 7 });
+        let Ok(Effect::Events(events)) = initial else {
+            panic!("creation should emit a domain event");
+        };
+
+        assert_eq!(events, [CounterEvent::Created { initial: 7 }]);
+
+        let counter = Counter::originate(&events[0]).unwrap();
+        assert!(matches!(
+            counter.transition(CounterCommand::Fail),
+            Err(CounterError)
+        ));
     }
 
     #[test]

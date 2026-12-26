@@ -625,7 +625,6 @@ dependencies = [
 name = "event-sorcery"
 version = "0.7.0"
 dependencies = [
- "async-trait",
  "cqrs-es",
  "event-sorcery-core",
  "event-sorcery-job",
@@ -676,7 +675,6 @@ name = "event-sorcery-job"
 version = "0.7.0"
 dependencies = [
  "apalis-core",
- "async-trait",
  "backon",
  "chrono",
  "cqrs-es",

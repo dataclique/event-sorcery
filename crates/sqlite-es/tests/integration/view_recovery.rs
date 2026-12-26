@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use cqrs_es::DomainEvent;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -28,7 +27,6 @@ impl DomainEvent for RecoveryEvent {
     }
 }
 
-#[async_trait]
 impl<const ACCEPT_HISTORY: bool> EventSourced for RecoveryEntity<ACCEPT_HISTORY> {
     type Id = String;
     type Command = ();
@@ -51,11 +49,11 @@ impl<const ACCEPT_HISTORY: bool> EventSourced for RecoveryEntity<ACCEPT_HISTORY>
         Ok(None)
     }
 
-    async fn initialize((): ()) -> Result<Effect<Self>, Never> {
+    fn initialize((): ()) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![RecoveryEvent::Created]))
     }
 
-    async fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
+    fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
         uneventful()
     }
 }
@@ -151,7 +149,6 @@ impl DomainEvent for CounterEvent {
     }
 }
 
-#[async_trait]
 impl EventSourced for Counter {
     type Id = String;
     type Error = Never;
@@ -182,11 +179,11 @@ impl EventSourced for Counter {
         }
     }
 
-    async fn initialize(_increments: usize) -> Result<Effect<Self>, Never> {
+    fn initialize(_increments: usize) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![CounterEvent::Created { initial: 4 }]))
     }
 
-    async fn transition(&self, increments: usize) -> Result<Effect<Self>, Never> {
+    fn transition(&self, increments: usize) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![CounterEvent::Incremented; increments]))
     }
 }

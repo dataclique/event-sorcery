@@ -1,6 +1,5 @@
 //! Event-sourced job transitions, from enqueue through final settlement.
 
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use cqrs_es::DomainEvent;
 use cqrs_es::persist::SerializedEvent;
@@ -312,7 +311,6 @@ impl JobState {
     }
 }
 
-#[async_trait]
 impl EventSourced for JobState {
     type Id = JobId;
     type Error = JobError;
@@ -553,13 +551,13 @@ impl EventSourced for JobState {
         Ok(Some(next))
     }
 
-    async fn initialize(_command: JobCommand) -> Result<Effect<Self>, JobError> {
+    fn initialize(_command: JobCommand) -> Result<Effect<Self>, JobError> {
         // Jobs are born from the enqueue flush (a raw `Enqueued` append), never a
         // command. An ack of a vanished job is a harmless no-op.
         uneventful()
     }
 
-    async fn transition(&self, command: JobCommand) -> Result<Effect<Self>, JobError> {
+    fn transition(&self, command: JobCommand) -> Result<Effect<Self>, JobError> {
         use DeadReason::RetriesExhausted;
         use JobCommand::{Kill, Record, Reschedule, RetrySchedule, Succeed};
         use JobEvent::{Completed, Dead, Rescheduled, RetryScheduled, Succeeded, VerdictSealed};
@@ -823,8 +821,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn only_the_current_owner_can_seal_and_delivery_cannot_change_the_verdict() {
+    #[test]
+    fn only_the_current_owner_can_seal_and_delivery_cannot_change_the_verdict() {
         use JobCommand::{Record, Succeed};
         use JobError::{Fenced, UnsupportedSettlement};
         use JobEvent::{Succeeded, VerdictSealed};
@@ -845,12 +843,11 @@ mod tests {
         };
 
         assert!(matches!(
-            execution.transition(record(ClaimId::new())).await,
+            execution.transition(record(ClaimId::new())),
             Err(Fenced)
         ));
         assert_eq!(JobState::evolve(&execution, &Succeeded).unwrap(), None);
-        let Effect::Events(events) = execution.transition(record(owner.clone())).await.unwrap()
-        else {
+        let Effect::Events(events) = execution.transition(record(owner.clone())).unwrap() else {
             panic!("recording a result must emit a seal");
         };
 
@@ -873,14 +870,11 @@ mod tests {
         };
 
         assert!(matches!(
-            delivery.transition(replacement).await,
+            delivery.transition(replacement),
             Err(UnsupportedSettlement)
         ));
         assert_eq!(JobState::evolve(&delivery, &events[0]).unwrap(), None);
-        let Effect::Events(accepted) = delivery
-            .transition(Succeed { claim_id: owner })
-            .await
-            .unwrap()
+        let Effect::Events(accepted) = delivery.transition(Succeed { claim_id: owner }).unwrap()
         else {
             panic!("accepted delivery must end the job");
         };

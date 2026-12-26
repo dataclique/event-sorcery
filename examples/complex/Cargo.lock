@@ -406,7 +406,6 @@ name = "event-sorcery-job"
 version = "0.7.0"
 dependencies = [
  "apalis-core",
- "async-trait",
  "backon",
  "chrono",
  "cqrs-es",

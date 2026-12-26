@@ -6,7 +6,6 @@
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
-use async_trait::async_trait;
 use cqrs_es::DomainEvent;
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +76,6 @@ pub enum InventoryError {
     Underflow { on_hand: u32, taken: u32 },
 }
 
-#[async_trait]
 impl EventSourced for Inventory {
     type Id = Sku;
     type Error = InventoryError;
@@ -138,7 +136,7 @@ impl EventSourced for Inventory {
         }
     }
 
-    async fn initialize(command: InventoryCommand) -> Result<Effect<Self>, InventoryError> {
+    fn initialize(command: InventoryCommand) -> Result<Effect<Self>, InventoryError> {
         use InventoryCommand::{Consume, Initialize, Restock};
 
         match command {
@@ -148,7 +146,7 @@ impl EventSourced for Inventory {
         }
     }
 
-    async fn transition(&self, command: InventoryCommand) -> Result<Effect<Self>, InventoryError> {
+    fn transition(&self, command: InventoryCommand) -> Result<Effect<Self>, InventoryError> {
         use InventoryCommand::{Consume, Initialize, Restock};
         use InventoryEvent::{Consumed, Restocked};
 
