@@ -7,16 +7,10 @@
 -- renewal -- a bare UPDATE of this column -- is invisible to the event stream,
 -- which is exactly why claiming re-reads it under BEGIN IMMEDIATE). The poll
 -- keys (kind/status/run_at) are generated from the payload.
--- Drop the pre-view-table runnable index before replacing job_queue.
 DROP INDEX IF EXISTS job_queue_runnable;
-
--- Drop the pre-view-table reclaim index before replacing job_queue.
 DROP INDEX IF EXISTS job_queue_reclaim;
-
--- Drop the legacy non-view job_queue table so it can be recreated as a cqrs-es view.
 DROP TABLE IF EXISTS job_queue;
 
--- Event-sourced view table for Lifecycle<JobState> with generated polling keys and live lease.
 CREATE TABLE job_queue (
     view_id     TEXT    NOT NULL PRIMARY KEY,   -- = job_id
     version     INTEGER NOT NULL,               -- == last applied event sequence

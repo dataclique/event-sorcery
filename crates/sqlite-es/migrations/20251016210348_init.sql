@@ -10,11 +10,8 @@ CREATE TABLE IF NOT EXISTS events (
     PRIMARY KEY (aggregate_type, aggregate_id, sequence)
 );
 
--- Speeds up scanning or replaying all streams of a single aggregate type.
 CREATE INDEX IF NOT EXISTS idx_events_type
     ON events(aggregate_type);
-
--- Speeds up loading events for a given aggregate_id.
 CREATE INDEX IF NOT EXISTS idx_events_aggregate
     ON events(aggregate_id);
 
