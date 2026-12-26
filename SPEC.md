@@ -1027,7 +1027,7 @@ a claim or abandoning the job.
 
 **Deferred binding parity.** Non-Rust bindings, including Haskell, do not yet
 support routed jobs. `OpaqueCommitRequest::with_job` commits a binding's
-`JobSeed` atomically with its events but records no route. These jobs use
+`PendingJob` atomically with its events but records no route. These jobs use
 ordinary settlement without a durable verdict separate from origin delivery.
 Lightweight standalone enqueues and historical jobs without a route also
 remain eligible for ordinary claims.

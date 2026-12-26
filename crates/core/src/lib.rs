@@ -4,7 +4,7 @@
 //! [`EventSourced`], [`Store`], [`StoreBuilder`], [`MaterializedView`],
 //! [`Projection`], [`Reactor`], [`SchemaRegistry`], and [`EventBackend`].
 
-pub(crate) mod dependency;
+mod dependency;
 mod effect;
 mod engine;
 mod lifecycle;
@@ -39,9 +39,9 @@ pub use effect::{
     Contains, DispatchNotBuffered, Effect, Fx, Here, JobDispatch, JobList, There, fx, uneventful,
 };
 pub use engine::{
-    CheckedCommit, CommitReceipt, CommitRequest, EngineError, JobSeed, OpaqueCommitRequest,
-    OpaqueProposedEvent, OpaqueStoredEvent, PreparedCommit, PreparedJob, PreparedSnapshot,
-    SnapshotUpdate, StreamIdentity, decode_opaque_payload, encode_opaque_payload,
+    CheckedCommit, CommitReceipt, CommitRequest, EngineError, OpaqueCommitRequest,
+    OpaqueProposedEvent, OpaqueStoredEvent, PendingJob, PreparedCommit, PreparedJob,
+    PreparedSnapshot, SnapshotUpdate, StreamIdentity, decode_opaque_payload, encode_opaque_payload,
     validate_expected_version,
 };
 #[doc(hidden)]
@@ -66,9 +66,9 @@ pub use schema::{
 #[cfg(any(test, feature = "test-support"))]
 pub use testing::{ReactorHarness, SpyReactor, TestHarness, TestResult, TestStore, replay};
 pub use view::{
-    Column, MaterializedView, MaterializedViewCheckpoint, MaterializedViewError,
-    MaterializedViewRecoveryMode, MaterializedViewReplay, MaterializedViewReplayRow,
-    SnapshotHistory, validate_materialized_view_recovery,
+    Column, MaterializedView, MaterializedViewError, MaterializedViewRecoveryMode,
+    MaterializedViewReplay, MaterializedViewReplayRow, SnapshotHistory,
+    validate_materialized_view_recovery,
 };
 #[doc(hidden)]
 pub use wire::load_serialized_events;

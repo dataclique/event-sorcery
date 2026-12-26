@@ -27,7 +27,7 @@ use tracing::error;
 use ulid::Ulid;
 
 use event_sorcery_core::{
-    EventSourced, JobIntent, JobSeed, PreparedJob, StreamIdentity, decode_live_lifecycle,
+    EventSourced, JobIntent, PendingJob, PreparedJob, StreamIdentity, decode_live_lifecycle,
     encode_live_lifecycle,
 };
 
@@ -947,7 +947,7 @@ pub(crate) fn stage_intent(
         .for_stream(origin)?;
 
         let stream = StreamIdentity::new(JOB_AGGREGATE_TYPE, request.job_id.to_string());
-        Ok(JobSeed::from_builder(stream, move || {
+        Ok(PendingJob::from_builder(stream, move || {
             Ok(PreparedJob::new(
                 enqueued_event(&request)?,
                 pending_seed_payload(&request)?,

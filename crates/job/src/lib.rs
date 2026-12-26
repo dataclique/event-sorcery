@@ -10,7 +10,7 @@ mod job;
 mod lifecycle;
 mod recovery;
 mod runtime;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 mod testing;
 mod worker;
 
@@ -34,7 +34,7 @@ pub use runtime::{
     ClaimedJob, JobClaimHandle, JobClaimResult, JobEnqueueError, JobLeaseResult, JobRuntime,
     JobRuntimeError, JobSettlementResult, WorkerSettlementError,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub use testing::{
     RecoveredJobQueryError, buffer_pending_job, plan_test_claim, process_test_task,
     recover_job_queue_row, test_job_poller, with_pending_jobs,
@@ -50,6 +50,80 @@ pub mod __worker {
 
 /// Persisted aggregate type shared by job events and queue adapters.
 pub const JOB_AGGREGATE_TYPE: &str = "job";
+
+/// Full persistence contract: event and view storage ([`EventBackend`]) plus
+/// durable job queue operations.
+pub trait PersistenceBackend: EventBackend {
+    /// Backend-native error.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Whether an unexpected settlement failure carries a lost commit
+    /// acknowledgement.
+    fn settlement_outcome_unknown(_source: &(dyn std::error::Error + 'static)) -> bool {
+        false
+    }
+
+    /// Returns up to `limit` due job IDs for `kind` at `now_ms`.
+    fn poll_due_jobs(
+        &self,
+        kind: &JobKind,
+        now_ms: i64,
+        order: JobPollOrder<'_>,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<JobId>, Self::Error>> + Send;
+
+    /// Claims one job in a single write-locked transaction.
+    fn claim<Decide, Won>(
+        &self,
+        job_id: &str,
+        decide: Decide,
+    ) -> impl Future<Output = Result<ClaimOutcome<Won>, Self::Error>> + Send
+    where
+        Decide: FnOnce(Option<ClaimRead>) -> ClaimDecision<Won> + Send,
+        Won: Send;
+
+    /// Extends the current claim in Unix milliseconds atomically.
+    fn renew(
+        &self,
+        job_id: &str,
+        claim_seq: i64,
+        new_lease_until_ms: i64,
+    ) -> impl Future<Output = Result<LeaseRenewal, Self::Error>> + Send;
+
+    /// Standalone durable enqueue: append the `Enqueued` event and seed its
+    /// `job_queue_projection` row in the backend's own transaction.
+    fn enqueue(
+        &self,
+        event: SerializedEvent,
+        payload: String,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// Builds a language-neutral [`event_sorcery_core::PendingJob`] for the canonical
+/// event-sourced job aggregate.
+#[must_use]
+pub fn job_seed(
+    job_id: JobId,
+    kind: impl Into<String>,
+    payload: serde_json::Value,
+    run_at_ms: i64,
+) -> event_sorcery_core::PendingJob {
+    let stream = StreamIdentity::new(JOB_AGGREGATE_TYPE, job_id.to_string());
+    let request = job::EnqueueRequest {
+        route: None,
+        job_id,
+        kind: JobKind::new(kind),
+        payload,
+        run_at_ms,
+    };
+
+    event_sorcery_core::PendingJob::from_builder(stream, move || {
+        Ok(PreparedJob::new(
+            job::enqueued_event(&request)?,
+            job::pending_seed_payload(&request)?,
+        ))
+    })
+}
 
 /// Ordering and cursor for polling due jobs from `job_queue_projection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,80 +195,6 @@ pub enum LeaseRenewal {
     Held,
     /// The job was settled or the claim was replaced.
     Lost,
-}
-
-/// Full persistence contract: event and view storage ([`EventBackend`]) plus
-/// durable job queue operations.
-pub trait PersistenceBackend: EventBackend {
-    /// Backend-native error.
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Whether an unexpected settlement failure carries a lost commit
-    /// acknowledgement.
-    fn settlement_outcome_unknown(_source: &(dyn std::error::Error + 'static)) -> bool {
-        false
-    }
-
-    /// Returns up to `limit` due job IDs for `kind` at `now_ms`.
-    fn poll_due_jobs(
-        &self,
-        kind: &JobKind,
-        now_ms: i64,
-        order: JobPollOrder<'_>,
-        limit: i64,
-    ) -> impl Future<Output = Result<Vec<JobId>, Self::Error>> + Send;
-
-    /// Claims one job in a single write-locked transaction.
-    fn claim<Decide, Won>(
-        &self,
-        job_id: &str,
-        decide: Decide,
-    ) -> impl Future<Output = Result<ClaimOutcome<Won>, Self::Error>> + Send
-    where
-        Decide: FnOnce(Option<ClaimRead>) -> ClaimDecision<Won> + Send,
-        Won: Send;
-
-    /// Extends the current claim in Unix milliseconds atomically.
-    fn renew(
-        &self,
-        job_id: &str,
-        claim_seq: i64,
-        new_lease_until_ms: i64,
-    ) -> impl Future<Output = Result<LeaseRenewal, Self::Error>> + Send;
-
-    /// Standalone durable enqueue: append the `Enqueued` event and seed its
-    /// `job_queue_projection` row in the backend's own transaction.
-    fn enqueue(
-        &self,
-        event: SerializedEvent,
-        payload: String,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-}
-
-/// Builds a language-neutral [`event_sorcery_core::JobSeed`] for the canonical
-/// event-sourced job aggregate.
-#[must_use]
-pub fn job_seed(
-    job_id: JobId,
-    kind: impl Into<String>,
-    payload: serde_json::Value,
-    run_at_ms: i64,
-) -> event_sorcery_core::JobSeed {
-    let stream = StreamIdentity::new(JOB_AGGREGATE_TYPE, job_id.to_string());
-    let request = job::EnqueueRequest {
-        route: None,
-        job_id,
-        kind: JobKind::new(kind),
-        payload,
-        run_at_ms,
-    };
-
-    event_sorcery_core::JobSeed::from_builder(stream, move || {
-        Ok(PreparedJob::new(
-            job::enqueued_event(&request)?,
-            job::pending_seed_payload(&request)?,
-        ))
-    })
 }
 
 #[doc(hidden)]

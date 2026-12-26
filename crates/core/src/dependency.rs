@@ -36,61 +36,6 @@ use std::sync::Arc;
 use crate::lifecycle::Never;
 use crate::{EventSourced, StreamIdentity};
 
-/// Failure decoding a persisted event for a declared dependency list.
-#[derive(Debug, thiserror::Error)]
-pub enum DecodeError {
-    /// The persisted aggregate ID could not be parsed into the entity's ID type.
-    #[error("invalid aggregate id for {stream:?} at sequence {sequence}")]
-    InvalidId {
-        /// Stream whose aggregate ID failed to parse.
-        stream: StreamIdentity,
-        /// Sequence number of the stored event.
-        sequence: usize,
-        /// Parser error from `Entity::Id::from_str`.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-    /// An upcaster altered the event's stream identity or sequence.
-    #[error("upcaster changed identity of {stream:?} at sequence {sequence}")]
-    UpcastIdentity {
-        /// Original stream identity before upcasting.
-        stream: StreamIdentity,
-        /// Original sequence number before upcasting.
-        sequence: usize,
-    },
-    /// The JSON payload could not deserialize into the entity's event type.
-    #[error("failed to deserialize event for {stream:?} at sequence {sequence}")]
-    Payload {
-        /// Stream containing the unreadable payload.
-        stream: StreamIdentity,
-        /// Sequence number of the stored event.
-        sequence: usize,
-        /// Deserialization error.
-        #[source]
-        source: serde_json::Error,
-    },
-    /// The persisted `event_type` did not match the decoded variant's `event_type()`.
-    #[error("unsupported event type '{event_type}' for {stream:?} at sequence {sequence}")]
-    UnsupportedType {
-        /// Stream containing the event.
-        stream: StreamIdentity,
-        /// Sequence number of the stored event.
-        sequence: usize,
-        /// Persisted event type name.
-        event_type: String,
-    },
-    /// The persisted `event_version` did not match the decoded variant's `event_version()`.
-    #[error("unsupported event version '{event_version}' for {stream:?} at sequence {sequence}")]
-    UnsupportedVersion {
-        /// Stream containing the event.
-        stream: StreamIdentity,
-        /// Sequence number of the stored event.
-        sequence: usize,
-        /// Persisted event version.
-        event_version: String,
-    },
-}
-
 /// Type-level cons cell for building linked lists of entities.
 ///
 /// Forms a compile-time linked list:
@@ -450,6 +395,61 @@ impl<Entity: EventSourced> HasEntity<Entity> for Cons<Entity, Nil> {
     fn inject(id: Entity::Id, event: Entity::Event) -> Self::Event {
         OneOf::Here((id, event))
     }
+}
+
+/// Failure decoding a persisted event for a declared dependency list.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    /// The persisted aggregate ID could not be parsed into the entity's ID type.
+    #[error("invalid aggregate id for {stream:?} at sequence {sequence}")]
+    InvalidId {
+        /// Stream whose aggregate ID failed to parse.
+        stream: StreamIdentity,
+        /// Sequence number of the stored event.
+        sequence: usize,
+        /// Parser error from `Entity::Id::from_str`.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// An upcaster altered the event's stream identity or sequence.
+    #[error("upcaster changed identity of {stream:?} at sequence {sequence}")]
+    UpcastIdentity {
+        /// Original stream identity before upcasting.
+        stream: StreamIdentity,
+        /// Original sequence number before upcasting.
+        sequence: usize,
+    },
+    /// The JSON payload could not deserialize into the entity's event type.
+    #[error("failed to deserialize event for {stream:?} at sequence {sequence}")]
+    Payload {
+        /// Stream containing the unreadable payload.
+        stream: StreamIdentity,
+        /// Sequence number of the stored event.
+        sequence: usize,
+        /// Deserialization error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The persisted `event_type` did not match the decoded variant's `event_type()`.
+    #[error("unsupported event type '{event_type}' for {stream:?} at sequence {sequence}")]
+    UnsupportedType {
+        /// Stream containing the event.
+        stream: StreamIdentity,
+        /// Sequence number of the stored event.
+        sequence: usize,
+        /// Persisted event type name.
+        event_type: String,
+    },
+    /// The persisted `event_version` did not match the decoded variant's `event_version()`.
+    #[error("unsupported event version '{event_version}' for {stream:?} at sequence {sequence}")]
+    UnsupportedVersion {
+        /// Stream containing the event.
+        stream: StreamIdentity,
+        /// Sequence number of the stored event.
+        sequence: usize,
+        /// Persisted event version.
+        event_version: String,
+    },
 }
 
 /// Build a type-level dependency list from entity types.
@@ -831,5 +831,244 @@ mod tests {
             .await;
 
         assert_eq!(result.unwrap(), "recovered:42:beta failed");
+    }
+
+    fn stored_event(
+        aggregate_type: &str,
+        aggregate_id: &str,
+        sequence: usize,
+        event_type: &str,
+        event_version: &str,
+        payload: serde_json::Value,
+    ) -> SerializedEvent {
+        SerializedEvent::new(
+            aggregate_id.to_owned(),
+            sequence,
+            aggregate_type.to_owned(),
+            event_type.to_owned(),
+            event_version.to_owned(),
+            payload,
+            serde_json::json!({}),
+        )
+    }
+
+    struct LegacyAlphaV0ToV05;
+
+    impl EventUpcaster for LegacyAlphaV0ToV05 {
+        fn can_upcast(&self, event_type: &str, event_version: &str) -> bool {
+            event_type == "AlphaBorn" && event_version == "0"
+        }
+
+        fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
+            event.event_version = "0.5".to_owned();
+            event.payload = serde_json::json!("Intermediate");
+            event
+        }
+    }
+
+    struct LegacyAlphaV05ToV1;
+
+    impl EventUpcaster for LegacyAlphaV05ToV1 {
+        fn can_upcast(&self, event_type: &str, event_version: &str) -> bool {
+            event_type == "AlphaBorn" && event_version == "0.5"
+        }
+
+        fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
+            event.event_version = "1".to_owned();
+            event.payload = serde_json::json!("Born");
+            event
+        }
+    }
+
+    enum IdentityMutation {
+        AggregateType,
+        AggregateId,
+        Sequence,
+    }
+
+    struct MutatingUpcaster(IdentityMutation);
+
+    impl EventUpcaster for MutatingUpcaster {
+        fn can_upcast(&self, event_type: &str, event_version: &str) -> bool {
+            event_type == "AlphaBorn" && event_version == "1"
+        }
+
+        fn upcast(&self, mut event: SerializedEvent) -> SerializedEvent {
+            use IdentityMutation::{AggregateId, AggregateType, Sequence};
+
+            match self.0 {
+                AggregateType => event.aggregate_type = "Other".to_owned(),
+                AggregateId => event.aggregate_id = "tampered".to_owned(),
+                Sequence => event.sequence += 1,
+            }
+            event
+        }
+    }
+
+    #[test]
+    fn decode_returns_none_for_nil_and_unrelated_aggregates() {
+        let alpha = stored_event(
+            "Alpha",
+            "a1",
+            1,
+            "AlphaBorn",
+            "1",
+            serde_json::json!("Born"),
+        );
+        assert!(Nil::decode(alpha, &[]).unwrap().is_none());
+
+        let unrelated = stored_event(
+            "Gamma",
+            "g1",
+            1,
+            "GammaCreated",
+            "1",
+            serde_json::json!("Created"),
+        );
+
+        assert!(TwoEntityList::decode(unrelated, &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn decode_selects_head_and_tail_dependencies() {
+        let alpha = stored_event(
+            "Alpha",
+            "a1",
+            1,
+            "AlphaBorn",
+            "1",
+            serde_json::json!("Born"),
+        );
+        let decoded_alpha = TwoEntityList::decode(alpha, &[]).unwrap().unwrap();
+        assert!(matches!(
+            decoded_alpha,
+            OneOf::Here((ref id, AlphaEvent::Born)) if id == "a1"
+        ));
+
+        let beta = stored_event(
+            "Beta",
+            "42",
+            3,
+            "BetaSpawned",
+            "1",
+            serde_json::json!("Spawned"),
+        );
+
+        let decoded_beta = TwoEntityList::decode(beta, &[]).unwrap().unwrap();
+        assert!(matches!(
+            decoded_beta,
+            OneOf::There(OneOf::Here((42, BetaEvent::Spawned)))
+        ));
+    }
+
+    #[test]
+    fn decode_applies_matching_upcasters_in_order() {
+        let legacy = stored_event(
+            "Alpha",
+            "a1",
+            2,
+            "AlphaBorn",
+            "0",
+            serde_json::json!({"legacy": true}),
+        );
+
+        let upcasters: Vec<Box<dyn EventUpcaster>> =
+            vec![Box::new(LegacyAlphaV0ToV05), Box::new(LegacyAlphaV05ToV1)];
+
+        let decoded = TwoEntityList::decode(legacy, &upcasters).unwrap().unwrap();
+        assert!(matches!(
+            decoded,
+            OneOf::Here((ref id, AlphaEvent::Born)) if id == "a1"
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_invalid_aggregate_id() {
+        let bad_id = stored_event(
+            "Beta",
+            "not-a-number",
+            4,
+            "BetaSpawned",
+            "1",
+            serde_json::json!("Spawned"),
+        );
+
+        let error = TwoEntityList::decode(bad_id, &[]).err().unwrap();
+        assert!(matches!(
+            error,
+            DecodeError::InvalidId { ref stream, sequence: 4, .. }
+                if *stream == StreamIdentity::new("Beta", "not-a-number")
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_upcaster_mutating_stream_identity_or_sequence() {
+        use IdentityMutation::{AggregateId, AggregateType, Sequence};
+
+        for mutation in [AggregateType, AggregateId, Sequence] {
+            let event = stored_event(
+                "Alpha",
+                "a1",
+                5,
+                "AlphaBorn",
+                "1",
+                serde_json::json!("Born"),
+            );
+            let upcasters: Vec<Box<dyn EventUpcaster>> = vec![Box::new(MutatingUpcaster(mutation))];
+            let error = TwoEntityList::decode(event, &upcasters).err().unwrap();
+            assert!(matches!(
+                error,
+                DecodeError::UpcastIdentity { ref stream, sequence: 5 }
+                    if *stream == StreamIdentity::new("Alpha", "a1")
+            ));
+        }
+    }
+
+    #[test]
+    fn decode_rejects_malformed_payload_and_mismatched_type_or_version() {
+        let bad_payload = stored_event(
+            "Alpha",
+            "a1",
+            6,
+            "AlphaBorn",
+            "1",
+            serde_json::json!({"unexpected": 123}),
+        );
+
+        assert!(matches!(
+            TwoEntityList::decode(bad_payload, &[]).err().unwrap(),
+            DecodeError::Payload { ref stream, sequence: 6, .. }
+                if *stream == StreamIdentity::new("Alpha", "a1")
+        ));
+
+        let bad_type = stored_event(
+            "Alpha",
+            "a1",
+            7,
+            "WrongEventType",
+            "1",
+            serde_json::json!("Born"),
+        );
+
+        assert!(matches!(
+            TwoEntityList::decode(bad_type, &[]).err().unwrap(),
+            DecodeError::UnsupportedType { ref stream, sequence: 7, ref event_type }
+                if *stream == StreamIdentity::new("Alpha", "a1") && event_type == "WrongEventType"
+        ));
+
+        let bad_version = stored_event(
+            "Alpha",
+            "a1",
+            8,
+            "AlphaBorn",
+            "99",
+            serde_json::json!("Born"),
+        );
+
+        assert!(matches!(
+            TwoEntityList::decode(bad_version, &[]).err().unwrap(),
+            DecodeError::UnsupportedVersion { ref stream, sequence: 8, ref event_version }
+                if *stream == StreamIdentity::new("Alpha", "a1") && event_version == "99"
+        ));
     }
 }

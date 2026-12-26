@@ -70,7 +70,7 @@ pub struct OpaqueCommitRequest<'events> {
     stream: StreamIdentity,
     expected_version: usize,
     events: &'events [OpaqueProposedEvent],
-    jobs: Vec<JobSeed>,
+    jobs: Vec<PendingJob>,
 }
 
 impl<'events> OpaqueCommitRequest<'events> {
@@ -94,7 +94,7 @@ impl<'events> OpaqueCommitRequest<'events> {
     /// transaction that appends these events, so a binding never observes a
     /// committed event whose job never reached the queue.
     #[must_use]
-    pub fn with_job(mut self, job: JobSeed) -> Self {
+    pub fn with_job(mut self, job: PendingJob) -> Self {
         self.jobs.push(job);
         self
     }
@@ -256,7 +256,7 @@ pub struct CommitRequest<'events> {
     /// Aggregate snapshot to commit alongside the events, when supplied.
     pub(crate) snapshot: Option<SnapshotUpdate>,
     /// Durable job intents committed in the same transaction.
-    pub(crate) jobs: Vec<JobSeed>,
+    pub(crate) jobs: Vec<PendingJob>,
 }
 
 /// Validated batch whose snapshot and jobs are prepared at their write steps.
@@ -265,7 +265,7 @@ pub struct CheckedCommit<'events> {
     expected_version: Option<usize>,
     events: &'events [SerializedEvent],
     snapshot: Option<SnapshotUpdate>,
-    jobs: Vec<JobSeed>,
+    jobs: Vec<PendingJob>,
 }
 
 impl<'events> CheckedCommit<'events> {
@@ -278,7 +278,7 @@ impl<'events> CheckedCommit<'events> {
         Option<usize>,
         &'events [SerializedEvent],
         Option<SnapshotUpdate>,
-        Vec<JobSeed>,
+        Vec<PendingJob>,
     ) {
         (
             self.stream,
@@ -388,11 +388,11 @@ pub enum EngineError {
     Schema(#[from] ReconcileError),
 }
 
-type JobSeedBuilder =
+type PendingJobBuilder =
     Box<dyn Fn() -> Result<PreparedJob, Box<dyn std::error::Error + Send + Sync>> + Send>;
 
 type JobResolver = Box<
-    dyn Fn(&StreamIdentity) -> Result<JobSeed, Box<dyn std::error::Error + Send + Sync>> + Send,
+    dyn Fn(&StreamIdentity) -> Result<PendingJob, Box<dyn std::error::Error + Send + Sync>> + Send,
 >;
 
 /// An erased job intent staged during command execution and bound to the
@@ -406,7 +406,9 @@ impl JobIntent {
     /// Constructs a job intent from a resolver that binds the originating stream.
     #[doc(hidden)]
     pub fn new(
-        resolve: impl Fn(&StreamIdentity) -> Result<JobSeed, Box<dyn std::error::Error + Send + Sync>>
+        resolve: impl Fn(
+            &StreamIdentity,
+        ) -> Result<PendingJob, Box<dyn std::error::Error + Send + Sync>>
         + Send
         + 'static,
     ) -> Self {
@@ -418,7 +420,7 @@ impl JobIntent {
     fn resolve(
         &self,
         origin: &StreamIdentity,
-    ) -> Result<JobSeed, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<PendingJob, Box<dyn std::error::Error + Send + Sync>> {
         (self.resolve)(origin)
     }
 }
@@ -429,12 +431,12 @@ impl JobIntent {
 /// jobs commits. On failure, drop the receipt so the original entries remain
 /// eligible for preparation.
 pub struct CommitReceipt {
-    jobs: Vec<JobSeed>,
+    jobs: Vec<PendingJob>,
     acknowledgements: Vec<Arc<AtomicBool>>,
 }
 
 impl CommitReceipt {
-    pub(crate) fn take_jobs(&mut self) -> Vec<JobSeed> {
+    pub(crate) fn take_jobs(&mut self) -> Vec<PendingJob> {
         std::mem::take(&mut self.jobs)
     }
 
@@ -508,13 +510,13 @@ fn prepare_scope(
 }
 
 /// An erased durable-job intent committed atomically with domain events.
-pub struct JobSeed {
+pub struct PendingJob {
     stream: StreamIdentity,
-    prepare: JobSeedBuilder,
+    prepare: PendingJobBuilder,
 }
 
-impl JobSeed {
-    /// Constructs a job seed from its stream identity and lazy serializer.
+impl PendingJob {
+    /// Constructs a pending job from its stream identity and lazy serializer.
     #[doc(hidden)]
     pub fn from_builder(
         stream: StreamIdentity,
@@ -585,20 +587,20 @@ impl<'events> CommitRequest<'events> {
 
     #[must_use]
     /// Attaches durable jobs that must commit atomically with the events.
-    pub(crate) fn with_jobs(mut self, jobs: Vec<JobSeed>) -> Self {
+    pub(crate) fn with_jobs(mut self, jobs: Vec<PendingJob>) -> Self {
         self.jobs = jobs;
         self
     }
 
     /// Includes one durable job intent in the same event-store transaction.
     #[must_use]
-    pub fn with_job(mut self, job: JobSeed) -> Self {
+    pub fn with_job(mut self, job: PendingJob) -> Self {
         self.jobs.push(job);
         self
     }
 
     /// Prepares a standalone job for the same atomic storage path as commands.
-    pub fn for_job(job: JobSeed) -> Self {
+    pub fn for_job(job: PendingJob) -> Self {
         let stream = job.stream();
         Self::new(stream, &[]).with_jobs(vec![job])
     }
@@ -671,7 +673,7 @@ impl<'events> CommitRequest<'events> {
             .transpose()?;
         let jobs = jobs
             .iter()
-            .map(JobSeed::prepare)
+            .map(PendingJob::prepare)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(PreparedCommit {
             stream,
@@ -884,7 +886,52 @@ mod tests {
     use cqrs_es::persist::SerializedEvent;
     use serde_json::json;
 
-    use super::{CommitRequest, EngineError, StreamIdentity};
+    use super::{
+        CommitRequest, EngineError, JobIntent, PendingJob, StreamIdentity, stage, with_scope,
+    };
+
+    #[tokio::test]
+    async fn staged_jobs_survive_rollback_and_are_removed_only_after_commit() {
+        with_scope(async {
+            stage(JobIntent::new(|origin| {
+                assert_eq!(origin.aggregate_type, "Order");
+                Ok(PendingJob::from_builder(
+                    StreamIdentity::new("job", "send"),
+                    || panic!("checking a batch must not serialize the job"),
+                ))
+            }))
+            .unwrap();
+
+            let prepare = || {
+                let (request, receipt) =
+                    CommitRequest::prepare_repository("Order", &[], None).unwrap();
+                let (_, _, _, _, jobs) = request.check().unwrap().into_parts();
+                (jobs, receipt)
+            };
+
+            let (first, rollback) = prepare();
+            assert_eq!(first.len(), 1);
+            drop(rollback);
+            let (retry, receipt) = prepare();
+            assert_eq!(retry.len(), 1);
+            assert_eq!(retry[0].stream(), StreamIdentity::new("job", "send"));
+            receipt.mark_committed();
+            assert!(prepare().0.is_empty());
+        })
+        .await;
+    }
+
+    #[test]
+    fn job_serialization_failure_prevents_commit_preparation() {
+        let job = PendingJob::from_builder(StreamIdentity::new("job", "send"), || {
+            Err("cannot encode queue payload".into())
+        });
+
+        assert!(matches!(
+            CommitRequest::for_job(job).prepare(),
+            Err(EngineError::JobFlush(source)) if source.to_string() == "cannot encode queue payload"
+        ));
+    }
 
     #[test]
     fn unguarded_commit_rejects_noncontiguous_event_batches() {

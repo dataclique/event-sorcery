@@ -23,27 +23,6 @@ type SendOutcome<J> = Box<
         + Sync,
 >;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-enum DestinationError {
-    #[error("dispatching store is unavailable")]
-    Unavailable,
-    #[error("invalid persisted stream identity")]
-    InvalidId,
-    #[error("noncanonical stream identity")]
-    NoncanonicalId,
-}
-
-impl From<DestinationError> for OriginDeliveryError {
-    fn from(error: DestinationError) -> Self {
-        use DestinationError::{InvalidId, NoncanonicalId, Unavailable};
-
-        match error {
-            Unavailable => Self::Transport(Box::new(error)),
-            InvalidId | NoncanonicalId => Self::Refused(Box::new(error)),
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Recipients {
     stores: RwLock<DestinationMap>,
@@ -179,6 +158,27 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
         StoreBuilder::with_backend(self.backend.clone()).on_build(Box::new(move |store| {
             Box::pin(async move { Entity::Jobs::bind(store, &recipients).await })
         }))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum DestinationError {
+    #[error("dispatching store is unavailable")]
+    Unavailable,
+    #[error("invalid persisted stream identity")]
+    InvalidId,
+    #[error("noncanonical stream identity")]
+    NoncanonicalId,
+}
+
+impl From<DestinationError> for OriginDeliveryError {
+    fn from(error: DestinationError) -> Self {
+        use DestinationError::{InvalidId, NoncanonicalId, Unavailable};
+
+        match error {
+            Unavailable => Self::Transport(Box::new(error)),
+            InvalidId | NoncanonicalId => Self::Refused(Box::new(error)),
+        }
     }
 }
 

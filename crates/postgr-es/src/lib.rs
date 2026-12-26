@@ -15,10 +15,6 @@ pub use commit_outcome::UnknownCommitOutcome;
 pub use event_repository::{MIGRATOR, PostgresBackendError, PostgresEventRepository};
 pub use view_repository::{PostgresViewRepository, ProjectionVersionError};
 
-#[derive(Debug, thiserror::Error)]
-#[error("PostgreSQL search path has no usable storage schema")]
-pub(crate) struct MissingStorageSchema;
-
 /// Quotes a PostgreSQL identifier using double quotes.
 pub(crate) fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
@@ -45,3 +41,7 @@ pub(crate) async fn storage_schema(connection: &mut PgConnection) -> Result<Stri
 
     schema.ok_or_else(|| sqlx::Error::Configuration(Box::new(MissingStorageSchema)))
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("PostgreSQL search path has no usable storage schema")]
+pub(crate) struct MissingStorageSchema;

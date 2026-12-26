@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 
 use event_sorcery::{
     ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, EventPosition, JobId,
-    JobKind, JobPollOrder, JobSeed, JobSettlement, JobSettlementFoldError, LeaseRenewal,
+    JobKind, JobPollOrder, JobSettlement, JobSettlementFoldError, LeaseRenewal, PendingJob,
     PreparedJobRenewal, SnapshotUpdate, StreamIdentity, plan_job_renewal,
     validate_expected_version,
 };
@@ -497,7 +497,7 @@ impl PostgresEventRepository {
     ///
     /// Returns typed persistence errors for invalid jobs, duplicate identities,
     /// and storage failures without committing a partial enqueue.
-    pub async fn enqueue(&self, job: JobSeed) -> Result<(), PersistenceError> {
+    pub async fn enqueue(&self, job: PendingJob) -> Result<(), PersistenceError> {
         Box::pin(self.commit(CommitRequest::for_job(job))).await?;
         Ok(())
     }
@@ -2530,7 +2530,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 0);
-        assert_eq!(repository.event_head().await.unwrap(), None);
         sqlx::query("ALTER TABLE job_queue_projection DROP CONSTRAINT reject_encoded_seed")
             .execute(&pool)
             .await
@@ -2559,22 +2558,20 @@ mod tests {
         repository: &PostgresEventRepository,
         job_key: &str,
     ) -> Vec<(usize, String)> {
-        let head = repository
-            .event_head()
-            .await
-            .unwrap()
-            .expect("expected a nonempty event log");
-        let page = repository
-            .read_events(None, head, std::num::NonZeroUsize::new(8).unwrap())
-            .await
-            .unwrap();
-        let mut events = Vec::new();
-        for (_, envelope) in page {
-            assert_eq!(envelope.aggregate_type, "job");
-            assert_eq!(envelope.aggregate_id, job_key);
-            events.push((envelope.sequence, envelope.event_type));
-        }
-        events
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT sequence, event_type
+             FROM events
+             WHERE aggregate_type = 'job' AND aggregate_id = $1
+             ORDER BY txid ASC, id ASC",
+        )
+        .bind(job_key)
+        .fetch_all(&repository.pool)
+        .await
+        .unwrap();
+
+        rows.into_iter()
+            .map(|(sequence, event_type)| (usize::try_from(sequence).unwrap(), event_type))
+            .collect()
     }
 
     #[sqlx::test(migrations = false)]
@@ -4238,8 +4235,12 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(attempts, (1, true));
-        let reader = PostgresEventRepository { pool: pool.clone() };
-        assert_eq!(reader.event_head().await.unwrap(), None);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(count, 0);
 
         sqlx::query("DROP TRIGGER disconnect_commit ON events")
             .execute(&pool)
@@ -4250,22 +4251,21 @@ mod tests {
         let competing = CqrsFramework::new(store, vec![], None);
         competing.execute("stream", "value".into()).await.unwrap();
 
-        let head = reader
-            .event_head()
-            .await
-            .unwrap()
-            .expect("expected the competing writer to advance the feed");
-        let page = reader
-            .read_events(None, head, std::num::NonZeroUsize::new(2).unwrap())
-            .await
-            .unwrap();
-        let [(position, envelope)] = page.as_slice() else {
-            panic!("expected only the competing writer's event");
-        };
-        assert_eq!(*position, head);
-        assert_eq!(envelope.aggregate_id, "stream");
-        assert_eq!(envelope.sequence, 1);
-        assert_eq!(envelope.payload, json!({"Recorded": {"value": "value"}}));
+        let rows: Vec<(String, i64, Value)> = sqlx::query_as(
+            "SELECT aggregate_id, sequence, payload FROM events ORDER BY txid ASC, id ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rows,
+            [(
+                "stream".to_owned(),
+                1,
+                json!({"Recorded": {"value": "value"}})
+            )]
+        );
 
         let repository = PostgresEventRepository { pool };
         let events = repository

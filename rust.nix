@@ -75,6 +75,9 @@ in
       inherit cargoArtifacts;
       cargoExtraArgs = testCargoArgs;
       cargoBuildExtraArgs = "--all-targets";
+      # Cargo's test runner ignores nextest overrides. PostgreSQL visibility
+      # depends on the oldest open transaction across the whole test cluster.
+      RUST_TEST_THREADS = "1";
       preBuild = ''
         for package in event-sorcery postgr-es; do
           echo "Checking backend isolation for $package"

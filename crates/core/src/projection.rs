@@ -90,197 +90,6 @@ impl EventPosition {
     }
 }
 
-/// Failure while reading, decoding, or applying globally ordered events.
-#[derive(Debug, Error)]
-pub enum ReplayError<ReaderError, FoldError> {
-    /// A page of global events could not be read.
-    #[error("cannot read event page through {through:?}")]
-    Page {
-        /// Inclusive boundary captured for this operation.
-        through: EventPosition,
-        /// Storage reader failure.
-        #[source]
-        source: ReaderError,
-    },
-    /// A returned event fell outside the requested `(after, through]` range
-    /// or was not strictly ordered.
-    #[error("event position {observed:?} is out of order for page through {through:?}")]
-    OutOfOrder {
-        /// Position observed out of order.
-        observed: EventPosition,
-        /// Inclusive boundary captured for this operation.
-        through: EventPosition,
-    },
-    /// A declared dependency event did not decode.
-    #[error("cannot decode projection input at {position:?}")]
-    Decode {
-        /// Position of the undecodable event.
-        position: EventPosition,
-        /// Dependency decode failure.
-        #[source]
-        source: Box<DecodeError>,
-    },
-    /// The projection rejected a decoded event.
-    #[error("cannot fold projection input at {position:?}")]
-    Fold {
-        /// Position of the rejected event.
-        position: EventPosition,
-        /// Model-specific fold failure.
-        #[source]
-        source: FoldError,
-    },
-}
-
-/// Opaque identity of a registered projection instance.
-///
-/// Stored as canonical ULID text at the persistence boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ProjectionId(Ulid);
-
-impl ProjectionId {
-    /// Mints a fresh projection identity.
-    #[must_use]
-    pub fn generate() -> Self {
-        Self(Ulid::new())
-    }
-}
-
-impl std::fmt::Display for ProjectionId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self(ulid) = self;
-        std::fmt::Display::fmt(ulid, formatter)
-    }
-}
-
-impl std::str::FromStr for ProjectionId {
-    type Err = ulid::DecodeError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        raw.parse().map(Self)
-    }
-}
-
-/// Non-reusable token identifying one active registration revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RegistrationToken(
-    /// Token persisted by the adapter's instance registry.
-    pub Ulid,
-);
-
-/// Optimistic version of a published row, not a global event position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WriteVersion(
-    /// Positive persisted version, starting at one.
-    pub NonZeroU64,
-);
-
-/// Compare-and-set condition for the projection row within an active registration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowFence {
-    /// Insert only if no row exists.
-    Absent,
-    /// Update only if the durable row still has this version.
-    At(WriteVersion),
-}
-
-/// Payload and checkpoint that must become durable together.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Candidate {
-    /// Last applied position, including irrelevant events; `None` means genesis.
-    pub checkpoint: Option<EventPosition>,
-    /// JSON state after consuming the checkpoint.
-    pub payload: Value,
-}
-
-/// Durable state of the registered projection instance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishedRow {
-    /// Version to fence the next publication.
-    pub version: WriteVersion,
-    /// State and checkpoint published together at this version.
-    pub state: Candidate,
-}
-
-/// Durable checkpoint metadata needed to fence rebuild without reading its payload.
-#[derive(Clone, Copy, Debug)]
-pub struct PublishedCheckpoint {
-    /// Version of the row observed before replay.
-    pub version: WriteVersion,
-    /// Last position covered by the durable row; `None` means genesis.
-    pub checkpoint: Option<EventPosition>,
-}
-
-impl From<&PublishedRow> for PublishedCheckpoint {
-    fn from(row: &PublishedRow) -> Self {
-        Self {
-            version: row.version,
-            checkpoint: row.state.checkpoint,
-        }
-    }
-}
-
-/// Failure of an adapter's bounded catch-up or rebuild operation.
-#[derive(Debug, Error)]
-pub enum CatchUpError<ReaderError, StorageError, FoldError> {
-    /// Loading registration metadata, durable inputs, or saved state failed.
-    #[error("cannot load projection state")]
-    Load(#[source] StorageError),
-    /// Reading the global event head failed.
-    #[error("cannot capture event head")]
-    Head(#[source] ReaderError),
-    /// The saved checkpoint is ahead of the captured event head.
-    #[error("published checkpoint is ahead of the captured event head")]
-    IncompatibleCheckpoint,
-    /// The saved payload JSON could not be decoded into `Model::Payload`.
-    #[error("cannot decode projection payload")]
-    DecodePayload(#[source] serde_json::Error),
-    /// The candidate payload could not be serialized to or reloaded from JSON.
-    #[error("cannot serialize or reload candidate projection payload")]
-    EncodePayload(#[source] serde_json::Error),
-    /// Serializing and reloading the candidate payload produced an unequal value.
-    #[error("projection payload changed after a JSON round trip")]
-    LossyPayload,
-    /// Reading, decoding, or folding a page failed.
-    #[error("projection page replay failed")]
-    Replay(#[from] ReplayError<ReaderError, FoldError>),
-    /// Publishing the candidate checkpoint and payload failed.
-    #[error("cannot publish projection state")]
-    Publish(#[source] StorageError),
-}
-
-/// One bounded page read requested by [`ReplayDriver`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageRequest {
-    /// Last validated position, or `None` at genesis.
-    pub after: Option<EventPosition>,
-    /// Inclusive captured boundary for this operation.
-    pub through: EventPosition,
-    /// Maximum events to fetch in this page.
-    pub limit: NonZeroUsize,
-}
-
-/// Next action required from the storage adapter during catch-up or rebuild.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReplayStep {
-    /// Read one bounded page of globally ordered events.
-    ReadPage(PageRequest),
-    /// Atomically publish the candidate state under the observed row fence.
-    Publish {
-        /// Optimistic row fence matching the last observed durable version.
-        fence: RowFence,
-        /// Validated checkpoint and JSON payload to make durable.
-        candidate: Candidate,
-    },
-    /// Operation finished cleanly; returns the final durable row.
-    Complete(PublishedRow),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReplayMode {
-    CatchUp,
-    Rebuild,
-}
-
 /// Drives bounded catch-up or rebuild for one [`Projection`] without owning
 /// storage I/O.
 pub struct ReplayDriver<'a, Model: Projection> {
@@ -487,6 +296,197 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
         self.pending_publish = Some(candidate.clone());
         Ok(candidate)
     }
+}
+
+/// Next action required from the storage adapter during catch-up or rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayStep {
+    /// Read one bounded page of globally ordered events.
+    ReadPage(PageRequest),
+    /// Atomically publish the candidate state under the observed row fence.
+    Publish {
+        /// Optimistic row fence matching the last observed durable version.
+        fence: RowFence,
+        /// Validated checkpoint and JSON payload to make durable.
+        candidate: Candidate,
+    },
+    /// Operation finished cleanly; returns the final durable row.
+    Complete(PublishedRow),
+}
+
+/// One bounded page read requested by [`ReplayDriver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRequest {
+    /// Last validated position, or `None` at genesis.
+    pub after: Option<EventPosition>,
+    /// Inclusive captured boundary for this operation.
+    pub through: EventPosition,
+    /// Maximum events to fetch in this page.
+    pub limit: NonZeroUsize,
+}
+
+/// Opaque identity of a registered projection instance.
+///
+/// Stored as canonical ULID text at the persistence boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProjectionId(Ulid);
+
+impl ProjectionId {
+    /// Mints a fresh projection identity.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(Ulid::new())
+    }
+}
+
+impl std::fmt::Display for ProjectionId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(ulid) = self;
+        std::fmt::Display::fmt(ulid, formatter)
+    }
+}
+
+impl std::str::FromStr for ProjectionId {
+    type Err = ulid::DecodeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.parse().map(Self)
+    }
+}
+
+/// Non-reusable token identifying one active registration revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistrationToken(
+    /// Token persisted by the adapter's instance registry.
+    pub Ulid,
+);
+
+/// Optimistic version of a published row, not a global event position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteVersion(
+    /// Positive persisted version, starting at one.
+    pub NonZeroU64,
+);
+
+/// Compare-and-set condition for the projection row within an active registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowFence {
+    /// Insert only if no row exists.
+    Absent,
+    /// Update only if the durable row still has this version.
+    At(WriteVersion),
+}
+
+/// Payload and checkpoint that must become durable together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// Last applied position, including irrelevant events; `None` means genesis.
+    pub checkpoint: Option<EventPosition>,
+    /// JSON state after consuming the checkpoint.
+    pub payload: Value,
+}
+
+/// Durable state of the registered projection instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedRow {
+    /// Version to fence the next publication.
+    pub version: WriteVersion,
+    /// State and checkpoint published together at this version.
+    pub state: Candidate,
+}
+
+/// Durable checkpoint metadata needed to fence rebuild without reading its payload.
+#[derive(Clone, Copy, Debug)]
+pub struct PublishedCheckpoint {
+    /// Version of the row observed before replay.
+    pub version: WriteVersion,
+    /// Last position covered by the durable row; `None` means genesis.
+    pub checkpoint: Option<EventPosition>,
+}
+
+impl From<&PublishedRow> for PublishedCheckpoint {
+    fn from(row: &PublishedRow) -> Self {
+        Self {
+            version: row.version,
+            checkpoint: row.state.checkpoint,
+        }
+    }
+}
+
+/// Failure of an adapter's bounded catch-up or rebuild operation.
+#[derive(Debug, Error)]
+pub enum CatchUpError<ReaderError, StorageError, FoldError> {
+    /// Loading registration metadata, durable inputs, or saved state failed.
+    #[error("cannot load projection state")]
+    Load(#[source] StorageError),
+    /// Reading the global event head failed.
+    #[error("cannot capture event head")]
+    Head(#[source] ReaderError),
+    /// The saved checkpoint is ahead of the captured event head.
+    #[error("published checkpoint is ahead of the captured event head")]
+    IncompatibleCheckpoint,
+    /// The saved payload JSON could not be decoded into `Model::Payload`.
+    #[error("cannot decode projection payload")]
+    DecodePayload(#[source] serde_json::Error),
+    /// The candidate payload could not be serialized to or reloaded from JSON.
+    #[error("cannot serialize or reload candidate projection payload")]
+    EncodePayload(#[source] serde_json::Error),
+    /// Serializing and reloading the candidate payload produced an unequal value.
+    #[error("projection payload changed after a JSON round trip")]
+    LossyPayload,
+    /// Reading, decoding, or folding a page failed.
+    #[error("projection page replay failed")]
+    Replay(#[from] ReplayError<ReaderError, FoldError>),
+    /// Publishing the candidate checkpoint and payload failed.
+    #[error("cannot publish projection state")]
+    Publish(#[source] StorageError),
+}
+
+/// Failure while reading, decoding, or applying globally ordered events.
+#[derive(Debug, Error)]
+pub enum ReplayError<ReaderError, FoldError> {
+    /// A page of global events could not be read.
+    #[error("cannot read event page through {through:?}")]
+    Page {
+        /// Inclusive boundary captured for this operation.
+        through: EventPosition,
+        /// Storage reader failure.
+        #[source]
+        source: ReaderError,
+    },
+    /// A returned event fell outside the requested `(after, through]` range
+    /// or was not strictly ordered.
+    #[error("event position {observed:?} is out of order for page through {through:?}")]
+    OutOfOrder {
+        /// Position observed out of order.
+        observed: EventPosition,
+        /// Inclusive boundary captured for this operation.
+        through: EventPosition,
+    },
+    /// A declared dependency event did not decode.
+    #[error("cannot decode projection input at {position:?}")]
+    Decode {
+        /// Position of the undecodable event.
+        position: EventPosition,
+        /// Dependency decode failure.
+        #[source]
+        source: Box<DecodeError>,
+    },
+    /// The projection rejected a decoded event.
+    #[error("cannot fold projection input at {position:?}")]
+    Fold {
+        /// Position of the rejected event.
+        position: EventPosition,
+        /// Model-specific fold failure.
+        #[source]
+        source: FoldError,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayMode {
+    CatchUp,
+    Rebuild,
 }
 
 fn checkpoint_compatible(checkpoint: Option<EventPosition>, head: Option<EventPosition>) -> bool {
@@ -753,5 +753,44 @@ mod tests {
                     if *stream == StreamIdentity::new("Counter", "a") && event_version == "99"
             )
         ));
+    }
+
+    #[test]
+    fn event_position_storage_round_trip_and_ordering() {
+        let min = EventPosition::from_storage(0, 1).unwrap();
+        assert_eq!(min.into_storage(), Some((0, 1)));
+
+        let max = EventPosition::from_storage(i64::MAX, i64::MAX).unwrap();
+        assert_eq!(max.into_storage(), Some((i64::MAX, i64::MAX)));
+
+        let earlier_tx = EventPosition::from_storage(1, 99).unwrap();
+        let later_tx = EventPosition::from_storage(2, 1).unwrap();
+        let same_tx_later_id = EventPosition::from_storage(2, 2).unwrap();
+        assert!(min < earlier_tx);
+        assert!(earlier_tx < later_tx);
+        assert!(later_tx < same_tx_later_id);
+        assert!(same_tx_later_id < max);
+    }
+
+    #[test]
+    fn event_position_rejects_out_of_range_storage_values() {
+        assert_eq!(EventPosition::from_storage(-1, 1), None);
+        assert_eq!(EventPosition::from_storage(0, 0), None);
+        assert_eq!(EventPosition::from_storage(0, -1), None);
+        assert_eq!(EventPosition::from_storage(i64::MIN, i64::MIN), None);
+
+        let tx_overflow = EventPosition {
+            tx: u64::MAX,
+            id: NonZeroU64::MIN,
+        };
+
+        assert_eq!(tx_overflow.into_storage(), None);
+
+        let id_overflow = EventPosition {
+            tx: 0,
+            id: NonZeroU64::new(u64::MAX).unwrap(),
+        };
+
+        assert_eq!(id_overflow.into_storage(), None);
     }
 }

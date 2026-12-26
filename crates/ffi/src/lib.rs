@@ -26,8 +26,8 @@ use url::form_urlencoded;
 use event_sorcery::CommitRequest;
 use event_sorcery::{
     CompactionPolicy, DeadReason, EngineError, JobClaimHandle, JobClaimResult, JobId, JobKind,
-    JobLeaseResult, JobRuntime, JobRuntimeError, JobSeed, JobSettlementResult, JobStoreError,
-    OpaqueCommitRequest, OpaqueProposedEvent, OpaqueStoredEvent, ReconcileError,
+    JobLeaseResult, JobRuntime, JobRuntimeError, JobSettlementResult, JobStoreError,
+    OpaqueCommitRequest, OpaqueProposedEvent, OpaqueStoredEvent, PendingJob, ReconcileError,
     SchemaReconciliation, SchemaTarget, StreamIdentity, WorkerName, decode_opaque_payload,
     encode_opaque_payload, job_seed,
 };
@@ -73,9 +73,9 @@ static STORE_REGISTRY: OnceLock<Mutex<HashMap<usize, StoreEntry>>> = OnceLock::n
 type ProposedEventWire = (String, String, OpaqueBytes);
 type CommitWire = (u8, String, String, u64, CommitEvents);
 /// The durable job intent a commit carries: `[job_id, kind, payload, run_at_ms]`.
-type JobSeedWire = (String, String, OpaqueBytes, i64);
+type PendingJobWire = (String, String, OpaqueBytes, i64);
 /// [`CommitWire`] extended with the job intent committed in the same transaction.
-type CommitWithJobWire = (u8, String, String, u64, CommitEvents, JobSeedWire);
+type CommitWithJobWire = (u8, String, String, u64, CommitEvents, PendingJobWire);
 type StoredEventWire = (u64, String, String, OpaqueBytes);
 #[cfg(test)]
 type StoredEventsWire = (u8, Vec<StoredEventWire>);
@@ -2217,7 +2217,7 @@ fn commit_result(
     inner: &StoreInner,
     parts: CommitParts,
     expected: u64,
-    job: Option<JobSeed>,
+    job: Option<PendingJob>,
 ) -> Result<(), AbiError> {
     let CommitParts {
         aggregate_type,

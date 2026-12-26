@@ -25,82 +25,6 @@ use crate::reactor::{
 };
 use crate::{CompactionPolicy, EventSourced, StreamIdentity, Table, validate_snapshot_history};
 
-/// A column name for view table queries.
-///
-/// Used with [`MaterializedView::filter`] to query materialized views
-/// by generated column values. Column existence is validated
-/// against the table schema at query time to catch stale
-/// generated columns early.
-#[derive(Debug, Clone)]
-pub struct Column(pub &'static str);
-
-impl std::fmt::Display for Column {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-/// Errors from [`MaterializedView`] query operations.
-#[derive(Debug, thiserror::Error)]
-pub enum MaterializedViewError<Entity: EventSourced> {
-    /// Replay requires an entity configured to retain its event history.
-    #[error("projection recovery requires retained history for aggregate '{aggregate_type}'")]
-    RequiresRetainedHistory {
-        /// Entity type whose projection cannot be recovered from compactable history.
-        aggregate_type: &'static str,
-    },
-    /// A rebuild needs history covered by a snapshot that cannot be proven complete.
-    #[error("cannot rebuild projection: {0}")]
-    UnprovenSnapshotHistory(#[source] crate::ReconcileError),
-    /// Catch-up cannot prove coverage between the view and the stored snapshot.
-    #[error(
-        "incomplete snapshot-covered replay for {stream:?}: \
-         after {after}, through {covered_through}, retained {retained_events}"
-    )]
-    UnprovenReplayRange {
-        /// Aggregate whose projection could not catch up.
-        stream: crate::StreamIdentity,
-        /// Last event already covered by the decoded view, or zero for replay from scratch.
-        after: u64,
-        /// Last event covered by the aggregate snapshot.
-        covered_through: u64,
-        /// Number of retained events in the required snapshot-covered range.
-        retained_events: u64,
-    },
-    /// This operation requires a projection associated with a native view table.
-    #[error("operation requires a projection backed by a native persistence adapter")]
-    MissingViewTable,
-    #[error("column '{column}' does not exist in table '{table}'")]
-    ColumnNotFound { column: Column, table: String },
-    #[error(
-        "generated column '{column}' has all NULL values in \
-         table '{table}' ({row_count} rows) - likely stale \
-         JSON path in migration"
-    )]
-    StaleColumn {
-        column: Column,
-        table: String,
-        row_count: i64,
-    },
-    #[error("serde failed for aggregate '{aggregate_id}': {source}")]
-    Serde {
-        aggregate_id: String,
-        source: serde_json::Error,
-    },
-    #[error("projection query failed: {0}")]
-    Sqlx(#[from] sqlx::Error),
-    #[error("view repository operation failed: {0}")]
-    Persistence(#[from] PersistenceError),
-    #[error(transparent)]
-    Lifecycle(Box<LifecycleError<Entity>>),
-}
-
-impl<Entity: EventSourced> From<LifecycleError<Entity>> for MaterializedViewError<Entity> {
-    fn from(error: LifecycleError<Entity>) -> Self {
-        Self::Lifecycle(Box::new(error))
-    }
-}
-
 /// Materialized view of an event-sourced entity.
 ///
 /// Provides [`load`](Self::load) to retrieve a single entity by ID.
@@ -232,7 +156,7 @@ where
 
 impl<Entity: EventSourced, Backend: EventBackend> MaterializedView<Entity, Backend> {
     #[cfg(test)]
-    pub(crate) fn new(repo: Arc<Backend::ViewRepo<Lifecycle<Entity>, Lifecycle<Entity>>>) -> Self {
+    fn new(repo: Arc<Backend::ViewRepo<Lifecycle<Entity>, Lifecycle<Entity>>>) -> Self {
         Self {
             repo,
             backend: None,
@@ -262,6 +186,21 @@ impl<Entity: EventSourced, Backend: EventBackend> MaterializedView<Entity, Backe
     }
 }
 
+/// A column name for view table queries.
+///
+/// Used with [`MaterializedView::filter`] to query materialized views
+/// by generated column values. Column existence is validated
+/// against the table schema at query time to catch stale
+/// generated columns early.
+#[derive(Debug, Clone)]
+pub struct Column(pub &'static str);
+
+impl std::fmt::Display for Column {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 /// Retained history selected for a materialized-view recovery pass.
 #[derive(Clone, Debug)]
 pub enum MaterializedViewRecoveryMode {
@@ -281,13 +220,10 @@ pub enum MaterializedViewRecoveryMode {
     },
 }
 
-/// Stored state selected consistently with an event-stream maximum.
 #[derive(Debug)]
-pub struct MaterializedViewCheckpoint {
-    /// Event sequence covered by the stored materialized state, not schema version.
-    pub sequence: u64,
-    /// Serialized lifecycle state read with the checkpoint.
-    pub payload: String,
+struct MaterializedViewCheckpoint {
+    sequence: u64,
+    payload: String,
 }
 
 /// One stream selected for recovery by an events-to-views left join.
@@ -295,12 +231,10 @@ pub struct MaterializedViewCheckpoint {
 pub struct MaterializedViewReplayRow {
     /// Persisted aggregate identity of the authoritative event stream.
     pub aggregate_id: String,
-    /// Existing materialized state; absent when no view row exists.
-    pub checkpoint: Option<MaterializedViewCheckpoint>,
+    checkpoint: Option<MaterializedViewCheckpoint>,
     /// Positive event maximum captured in the same query as the checkpoint.
     pub maximum_sequence: NonZeroU64,
-    /// Last event covered by a stored snapshot, if one exists.
-    pub snapshot_sequence: Option<u64>,
+    snapshot_sequence: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -532,6 +466,67 @@ where
     Backend: EventBackend,
 {
     type Dependencies = Cons<Entity, Nil>;
+}
+
+/// Errors from [`MaterializedView`] query operations.
+#[derive(Debug, thiserror::Error)]
+pub enum MaterializedViewError<Entity: EventSourced> {
+    /// Replay requires an entity configured to retain its event history.
+    #[error("projection recovery requires retained history for aggregate '{aggregate_type}'")]
+    RequiresRetainedHistory {
+        /// Entity type whose projection cannot be recovered from compactable history.
+        aggregate_type: &'static str,
+    },
+    /// A rebuild needs history covered by a snapshot that cannot be proven complete.
+    #[error("cannot rebuild projection: {0}")]
+    UnprovenSnapshotHistory(#[source] crate::ReconcileError),
+    /// Catch-up cannot prove coverage between the view and the stored snapshot.
+    #[error(
+        "incomplete snapshot-covered replay for {stream:?}: \
+         after {after}, through {covered_through}, retained {retained_events}"
+    )]
+    UnprovenReplayRange {
+        /// Aggregate whose projection could not catch up.
+        stream: crate::StreamIdentity,
+        /// Last event already covered by the decoded view, or zero for replay from scratch.
+        after: u64,
+        /// Last event covered by the aggregate snapshot.
+        covered_through: u64,
+        /// Number of retained events in the required snapshot-covered range.
+        retained_events: u64,
+    },
+    /// This operation requires a projection associated with a native view table.
+    #[error("operation requires a projection backed by a native persistence adapter")]
+    MissingViewTable,
+    #[error("column '{column}' does not exist in table '{table}'")]
+    ColumnNotFound { column: Column, table: String },
+    #[error(
+        "generated column '{column}' has all NULL values in \
+         table '{table}' ({row_count} rows) - likely stale \
+         JSON path in migration"
+    )]
+    StaleColumn {
+        column: Column,
+        table: String,
+        row_count: i64,
+    },
+    #[error("serde failed for aggregate '{aggregate_id}': {source}")]
+    Serde {
+        aggregate_id: String,
+        source: serde_json::Error,
+    },
+    #[error("projection query failed: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("view repository operation failed: {0}")]
+    Persistence(#[from] PersistenceError),
+    #[error(transparent)]
+    Lifecycle(Box<LifecycleError<Entity>>),
+}
+
+impl<Entity: EventSourced> From<LifecycleError<Entity>> for MaterializedViewError<Entity> {
+    fn from(error: LifecycleError<Entity>) -> Self {
+        Self::Lifecycle(Box::new(error))
+    }
 }
 
 enum SkippedDelivery {

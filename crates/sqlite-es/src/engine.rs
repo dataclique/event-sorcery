@@ -7,9 +7,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use event_sorcery::{
-    CheckedCommit, ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, JobSeed,
-    LeaseRenewal, OpaqueCommitRequest, OpaqueStoredEvent, SchemaReconciliation, SchemaTarget,
-    StreamIdentity,
+    CheckedCommit, ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError,
+    LeaseRenewal, OpaqueCommitRequest, OpaqueStoredEvent, PendingJob, SchemaReconciliation,
+    SchemaTarget, StreamIdentity,
 };
 
 use crate::commit::{Commit, commit_atomic};
@@ -269,7 +269,7 @@ pub(crate) async fn commit_serialized(
                 current_snapshot: snapshot.snapshot_version,
             })
         },
-        JobSeed::event,
+        PendingJob::event,
         |job| job.queue_payload(),
     )
     .await

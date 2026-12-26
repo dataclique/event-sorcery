@@ -37,265 +37,6 @@ use crate::{
 use acknowledgement::{AckService, SETTLEMENT_TIMEOUT};
 use polling::{JobPoller, poll_jobs};
 
-/// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
-/// receives the job's durable identity alongside its input.
-impl<Args> FromRequest<Task<Args>> for JobContext {
-    type Error = MissingDataError;
-
-    fn from_request(task: &Task<Args>) -> impl Future<Output = Result<Self, Self::Error>> + Send {
-        ready(task.data().get_checked::<Self>().cloned())
-    }
-}
-
-/// Owned dependency extraction without requiring the task's job to be `Sync`.
-struct JobInput<Input>(Arc<Input>);
-
-impl<Args, Input: Send + Sync + 'static> FromRequest<Task<Args>> for JobInput<Input> {
-    type Error = MissingDataError;
-
-    fn from_request(task: &Task<Args>) -> impl Future<Output = Result<Self, Self::Error>> + Send {
-        ready(task.data().get_checked::<Arc<Input>>().cloned().map(Self))
-    }
-}
-
-pub(crate) async fn execute<J: Job>(
-    job: J,
-    ctx: JobContext,
-    input: Arc<J::Input>,
-    recipients: Arc<Recipients>,
-) -> Result<JobOutcome<()>, JobFailure<J::Error>> {
-    if let Some(Route::Delivery(verdict)) = &ctx.route {
-        return Ok(deliver_recorded::<J>(&ctx, &recipients, verdict).await);
-    }
-
-    let outcome = run_job(job, ctx.clone(), &input).await;
-    if ctx.route.is_none() {
-        use JobOutcome::{Defer, Done};
-
-        return outcome.map(|result| match result {
-            Done(_) => Done(()),
-            Defer(delay) => Defer(delay),
-        });
-    }
-
-    ctx.record(outcome)
-}
-
-async fn run_job<J: Job>(
-    job: J,
-    ctx: JobContext,
-    input: &J::Input,
-) -> Result<JobOutcome<J::Output>, JobFailure<J::Error>> {
-    use JobOutcome::{Defer, Done};
-    use JobStatus::{Completed, NotStarted, Unknown};
-
-    let handler = ctx.handler_context();
-    if !ctx.is_first_execution() {
-        match job.check(&handler, input).await? {
-            Completed(output) => return Ok(Done(output)),
-            Unknown(delay) => return Ok(Defer(delay)),
-            NotStarted => {}
-        }
-    }
-
-    job.perform(&handler, input).await
-}
-
-/// Register a job using the execution path inferred from its implementation.
-#[doc(hidden)]
-pub fn register<J: Job, StoreBackend: PersistenceBackend + Unpin>(
-    monitor: Monitor,
-    runtime: JobRuntime<StoreBackend>,
-    config: WorkerConfig,
-    clock: Clock,
-    input: J::Input,
-) -> Monitor {
-    let input = Arc::new(input);
-
-    monitor.register(move |index| {
-        let name = format!("{}-{index}", J::KIND);
-        let queue = Queue::<J, _>::configured(
-            runtime.clone(),
-            WorkerName::new(&name),
-            config.clone(),
-            clock.clone(),
-            |route| route.is_some() || TypeId::of::<J::Id>() == TypeId::of::<Never>(),
-        );
-
-        WorkerBuilder::new(name)
-            .backend(queue)
-            .data(input.clone())
-            .data(runtime.recipients.clone())
-            .build(
-                |job: J, context, input: JobInput<J::Input>, recipients: JobInput<Recipients>| {
-                    execute(job, context, input.0, recipients.0)
-                },
-            )
-    })
-}
-
-/// Register jobs with their operation dependencies, omitting unit inputs.
-///
-/// Supports either the default configuration (`worker!(JobA => dep, JobB)`)
-/// returning a closure `|runtime| -> Monitor`, or an explicit runtime,
-/// [`WorkerConfig`], and [`Clock`]:
-/// `worker!(runtime, config, clock, { JobA => dep, JobB => () })`.
-#[macro_export]
-macro_rules! worker {
-    (@input) => { () };
-    (@input $input:expr) => { $input };
-    ($runtime:expr, $config:expr, $clock:expr, { $($job:ty => $input:expr),+ $(,)? }) => {{
-        let runtime = $runtime;
-        let config = $config;
-        let clock = $clock;
-        let monitor = $crate::__worker::Monitor::new();
-        $(
-            let monitor = $crate::__worker::register::<$job, _>(
-                monitor,
-                ::std::clone::Clone::clone(&runtime),
-                ::std::clone::Clone::clone(&config),
-                ::std::clone::Clone::clone(&clock),
-                $input,
-            );
-        )+
-        monitor
-    }};
-    ($($job:ty $(=> $input:expr)?),+ $(,)?) => {
-        move |runtime| $crate::worker!(
-            runtime, $crate::WorkerConfig::default(), $crate::Clock::system(), {
-                $($job => $crate::worker!(@input $($input)?)),+
-            }
-        )
-    };
-}
-
-/// Event-sourced queue stream for a single job type `J` over a [`PersistenceBackend`].
-struct Queue<J: Job, StoreBackend: PersistenceBackend> {
-    runtime: JobRuntime<StoreBackend>,
-    config: WorkerConfig,
-    clock: Clock,
-    tasks: BoxStream<'static, Task<J>>,
-}
-
-impl<J: Job, StoreBackend: PersistenceBackend> Queue<J, StoreBackend> {
-    fn configured(
-        runtime: JobRuntime<StoreBackend>,
-        name: WorkerName,
-        config: WorkerConfig,
-        clock: Clock,
-        accepts: fn(Option<&Route>) -> bool,
-    ) -> Self {
-        let poller = JobPoller {
-            accepts,
-            runtime: runtime.clone(),
-            worker_id: WorkerId::new(name),
-            config: config.clone(),
-            clock: clock.clone(),
-        };
-
-        Self {
-            runtime,
-            config,
-            clock,
-            tasks: poll_jobs::<J, StoreBackend>(poller),
-        }
-    }
-}
-
-impl<J: Job, StoreBackend: PersistenceBackend> Backend for Queue<J, StoreBackend> {
-    type Task = Task<J>;
-    type Error = JobScheduleError;
-
-    fn poll_ready(
-        &mut self,
-        _cx: &mut Context<'_>,
-        _worker: &WorkerContext,
-    ) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(self.config.validate_schedule())
-    }
-
-    fn poll_next(
-        &mut self,
-        cx: &mut Context<'_>,
-        _worker: &WorkerContext,
-    ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
-        if let Err(error) = self.config.validate_schedule() {
-            return Poll::Ready(Some(Err(error)));
-        }
-        self.tasks.poll_next_unpin(cx).map(|task| task.map(Ok))
-    }
-
-    fn poll_close(
-        &mut self,
-        _cx: &mut Context<'_>,
-        _worker: &WorkerContext,
-    ) -> Poll<Result<(), Self::Error>> {
-        self.tasks = stream::empty().boxed();
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<J: Job, StoreBackend: PersistenceBackend> BackendConfig for Queue<J, StoreBackend> {
-    type Args = J;
-    type Id = String;
-    // Tasks are already decoded; the event store and AckService own durability.
-    type Kind = Ephemeral;
-    type Config = WorkerConfig;
-    type Layer = Stack<AckService<(), StoreBackend>, ConcurrencyLimitLayer>;
-
-    fn config(&self) -> &Self::Config {
-        &self.config
-    }
-
-    fn middleware(&mut self, _worker: &mut WorkerContext) -> Self::Layer {
-        Stack::new(
-            AckService::for_worker(self),
-            ConcurrencyLimitLayer::new(self.config.max_concurrency),
-        )
-    }
-}
-
-#[cfg(feature = "test-support")]
-pub fn test_job_poller<J: Job<Id = Never>, StoreBackend: PersistenceBackend>(
-    runtime: JobRuntime<StoreBackend>,
-    config: WorkerConfig,
-    clock: Clock,
-) -> impl Backend<Task = Task<J>, Error = JobScheduleError> {
-    Queue::configured(
-        runtime,
-        WorkerName::new(J::KIND),
-        config,
-        clock,
-        Route::for_standalone,
-    )
-}
-
-#[cfg(feature = "test-support")]
-pub async fn process_test_task<J: Job<Id = Never>, StoreBackend: PersistenceBackend>(
-    runtime: &JobRuntime<StoreBackend>,
-    task: Task<J>,
-    config: WorkerConfig,
-    clock: Clock,
-    handler: impl Service<
-        Task<J>,
-        Response = JobOutcome<()>,
-        Error: Into<BoxDynError> + Send + Sync + 'static,
-        Future: Send + 'static,
-    >,
-) -> Result<JobOutcome<()>, BoxDynError> {
-    Queue::<J, _>::configured(
-        runtime.clone(),
-        WorkerName::new(J::KIND),
-        config,
-        clock,
-        Route::for_standalone,
-    )
-    .middleware(&mut WorkerContext::new(J::KIND))
-    .layer(handler)
-    .oneshot(task)
-    .await
-}
-
 /// Tuning for a job worker. Defaults target a single-host bot with sub-second
 /// pickup; see the spec for the rationale behind each bound.
 #[derive(Clone, Debug)]
@@ -419,6 +160,103 @@ impl Backoff {
     }
 }
 
+/// Injectable timestamp source for job eligibility, lease and retry decisions.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>);
+
+impl Clock {
+    /// The real system clock.
+    #[must_use]
+    pub fn system() -> Self {
+        Self(Arc::new(Utc::now))
+    }
+
+    /// A fixed-function clock for tests.
+    #[must_use]
+    pub fn from_fn(now: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(now))
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        let Self(now) = self;
+        now()
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Clock")
+    }
+}
+
+/// Register a job using the execution path inferred from its implementation.
+#[doc(hidden)]
+pub fn register<J: Job, StoreBackend: PersistenceBackend + Unpin>(
+    monitor: Monitor,
+    runtime: JobRuntime<StoreBackend>,
+    config: WorkerConfig,
+    clock: Clock,
+    input: J::Input,
+) -> Monitor {
+    let input = Arc::new(input);
+
+    monitor.register(move |index| {
+        let name = format!("{}-{index}", J::KIND);
+        let queue = Queue::<J, _>::configured(
+            runtime.clone(),
+            WorkerName::new(&name),
+            config.clone(),
+            clock.clone(),
+            |route| route.is_some() || TypeId::of::<J::Id>() == TypeId::of::<Never>(),
+        );
+
+        WorkerBuilder::new(name)
+            .backend(queue)
+            .data(input.clone())
+            .data(runtime.recipients.clone())
+            .build(
+                |job: J, context, input: JobInput<J::Input>, recipients: JobInput<Recipients>| {
+                    execute(job, context, input.0, recipients.0)
+                },
+            )
+    })
+}
+
+/// Register jobs with their operation dependencies, omitting unit inputs.
+///
+/// Supports either the default configuration (`worker!(JobA => dep, JobB)`)
+/// returning a closure `|runtime| -> Monitor`, or an explicit runtime,
+/// [`WorkerConfig`], and [`Clock`]:
+/// `worker!(runtime, config, clock, { JobA => dep, JobB => () })`.
+#[macro_export]
+macro_rules! worker {
+    (@input) => { () };
+    (@input $input:expr) => { $input };
+    ($runtime:expr, $config:expr, $clock:expr, { $($job:ty => $input:expr),+ $(,)? }) => {{
+        let runtime = $runtime;
+        let config = $config;
+        let clock = $clock;
+        let monitor = $crate::__worker::Monitor::new();
+        $(
+            let monitor = $crate::__worker::register::<$job, _>(
+                monitor,
+                ::std::clone::Clone::clone(&runtime),
+                ::std::clone::Clone::clone(&config),
+                ::std::clone::Clone::clone(&clock),
+                $input,
+            );
+        )+
+        monitor
+    }};
+    ($($job:ty $(=> $input:expr)?),+ $(,)?) => {
+        move |runtime| $crate::worker!(
+            runtime, $crate::WorkerConfig::default(), $crate::Clock::system(), {
+                $($job => $crate::worker!(@input $($input)?)),+
+            }
+        )
+    };
+}
+
 /// Configuration or arithmetic failure while preparing a durable job schedule.
 #[derive(Debug, thiserror::Error)]
 pub enum JobScheduleError {
@@ -448,33 +286,195 @@ pub enum JobScheduleError {
     AttemptOverflow,
 }
 
-/// Injectable timestamp source for job eligibility, lease and retry decisions.
-#[derive(Clone)]
-pub struct Clock(Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>);
+#[cfg(feature = "test-support")]
+pub fn test_job_poller<J: Job<Id = Never>, StoreBackend: PersistenceBackend>(
+    runtime: JobRuntime<StoreBackend>,
+    config: WorkerConfig,
+    clock: Clock,
+) -> impl Backend<Task = Task<J>, Error = JobScheduleError> {
+    Queue::configured(
+        runtime,
+        WorkerName::new(J::KIND),
+        config,
+        clock,
+        Route::for_standalone,
+    )
+}
 
-impl Clock {
-    /// The real system clock.
-    #[must_use]
-    pub fn system() -> Self {
-        Self(Arc::new(Utc::now))
-    }
+#[cfg(feature = "test-support")]
+pub async fn process_test_task<J: Job<Id = Never>, StoreBackend: PersistenceBackend>(
+    runtime: &JobRuntime<StoreBackend>,
+    task: Task<J>,
+    config: WorkerConfig,
+    clock: Clock,
+    handler: impl Service<
+        Task<J>,
+        Response = JobOutcome<()>,
+        Error: Into<BoxDynError> + Send + Sync + 'static,
+        Future: Send + 'static,
+    >,
+) -> Result<JobOutcome<()>, BoxDynError> {
+    Queue::<J, _>::configured(
+        runtime.clone(),
+        WorkerName::new(J::KIND),
+        config,
+        clock,
+        Route::for_standalone,
+    )
+    .middleware(&mut WorkerContext::new(J::KIND))
+    .layer(handler)
+    .oneshot(task)
+    .await
+}
 
-    /// A fixed-function clock for tests.
-    #[must_use]
-    pub fn from_fn(now: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(now))
-    }
+/// Event-sourced queue stream for a single job type `J` over a [`PersistenceBackend`].
+struct Queue<J: Job, StoreBackend: PersistenceBackend> {
+    runtime: JobRuntime<StoreBackend>,
+    config: WorkerConfig,
+    clock: Clock,
+    tasks: BoxStream<'static, Task<J>>,
+}
 
-    fn now(&self) -> DateTime<Utc> {
-        let Self(now) = self;
-        now()
+impl<J: Job, StoreBackend: PersistenceBackend> Queue<J, StoreBackend> {
+    fn configured(
+        runtime: JobRuntime<StoreBackend>,
+        name: WorkerName,
+        config: WorkerConfig,
+        clock: Clock,
+        accepts: fn(Option<&Route>) -> bool,
+    ) -> Self {
+        let poller = JobPoller {
+            accepts,
+            runtime: runtime.clone(),
+            worker_id: WorkerId::new(name),
+            config: config.clone(),
+            clock: clock.clone(),
+        };
+
+        Self {
+            runtime,
+            config,
+            clock,
+            tasks: poll_jobs::<J, StoreBackend>(poller),
+        }
     }
 }
 
-impl std::fmt::Debug for Clock {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Clock")
+impl<J: Job, StoreBackend: PersistenceBackend> Backend for Queue<J, StoreBackend> {
+    type Task = Task<J>;
+    type Error = JobScheduleError;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut Context<'_>,
+        _worker: &WorkerContext,
+    ) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(self.config.validate_schedule())
     }
+
+    fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+        _worker: &WorkerContext,
+    ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
+        if let Err(error) = self.config.validate_schedule() {
+            return Poll::Ready(Some(Err(error)));
+        }
+        self.tasks.poll_next_unpin(cx).map(|task| task.map(Ok))
+    }
+
+    fn poll_close(
+        &mut self,
+        _cx: &mut Context<'_>,
+        _worker: &WorkerContext,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.tasks = stream::empty().boxed();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<J: Job, StoreBackend: PersistenceBackend> BackendConfig for Queue<J, StoreBackend> {
+    type Args = J;
+    type Id = String;
+    // Tasks are already decoded; the event store and AckService own durability.
+    type Kind = Ephemeral;
+    type Config = WorkerConfig;
+    type Layer = Stack<AckService<(), StoreBackend>, ConcurrencyLimitLayer>;
+
+    fn config(&self) -> &Self::Config {
+        &self.config
+    }
+
+    fn middleware(&mut self, _worker: &mut WorkerContext) -> Self::Layer {
+        Stack::new(
+            AckService::for_worker(self),
+            ConcurrencyLimitLayer::new(self.config.max_concurrency),
+        )
+    }
+}
+
+/// Extracts the claim-time [`JobContext`] into the task handler, so `perform`
+/// receives the job's durable identity alongside its input.
+impl<Args> FromRequest<Task<Args>> for JobContext {
+    type Error = MissingDataError;
+
+    fn from_request(task: &Task<Args>) -> impl Future<Output = Result<Self, Self::Error>> + Send {
+        ready(task.data().get_checked::<Self>().cloned())
+    }
+}
+
+/// Owned dependency extraction without requiring the task's job to be `Sync`.
+struct JobInput<Input>(Arc<Input>);
+
+impl<Args, Input: Send + Sync + 'static> FromRequest<Task<Args>> for JobInput<Input> {
+    type Error = MissingDataError;
+
+    fn from_request(task: &Task<Args>) -> impl Future<Output = Result<Self, Self::Error>> + Send {
+        ready(task.data().get_checked::<Arc<Input>>().cloned().map(Self))
+    }
+}
+
+pub(crate) async fn execute<J: Job>(
+    job: J,
+    ctx: JobContext,
+    input: Arc<J::Input>,
+    recipients: Arc<Recipients>,
+) -> Result<JobOutcome<()>, JobFailure<J::Error>> {
+    if let Some(Route::Delivery(verdict)) = &ctx.route {
+        return Ok(deliver_recorded::<J>(&ctx, &recipients, verdict).await);
+    }
+
+    let outcome = run_job(job, ctx.clone(), &input).await;
+    if ctx.route.is_none() {
+        use JobOutcome::{Defer, Done};
+
+        return outcome.map(|result| match result {
+            Done(_) => Done(()),
+            Defer(delay) => Defer(delay),
+        });
+    }
+
+    ctx.record(outcome)
+}
+
+async fn run_job<J: Job>(
+    job: J,
+    ctx: JobContext,
+    input: &J::Input,
+) -> Result<JobOutcome<J::Output>, JobFailure<J::Error>> {
+    use JobOutcome::{Defer, Done};
+    use JobStatus::{Completed, NotStarted, Unknown};
+
+    let handler = ctx.handler_context();
+    if !ctx.is_first_execution() {
+        match job.check(&handler, input).await? {
+            Completed(output) => return Ok(Done(output)),
+            Unknown(delay) => return Ok(Defer(delay)),
+            NotStarted => {}
+        }
+    }
+
+    job.perform(&handler, input).await
 }
 
 #[cfg(test)]

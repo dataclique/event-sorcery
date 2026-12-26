@@ -13,6 +13,147 @@ use event_sorcery::{
 use crate::event_repository::adapter_error;
 use crate::{quote_identifier, storage_schema};
 
+/// PostgreSQL storage for a materialized view and its optimistic version.
+///
+/// Application migrations provide `view_id TEXT PRIMARY KEY`, a positive `BIGINT`
+/// `version`, and a non-null `JSONB` payload. Updates preserve other columns.
+pub struct PostgresViewRepository<ViewState, AggregateType> {
+    pool: PgPool,
+    table: String,
+    repository: postgres_es::PostgresViewRepository<ViewState, AggregateType>,
+}
+
+impl<ViewState, AggregateType> AsRef<PgPool> for PostgresViewRepository<ViewState, AggregateType> {
+    fn as_ref(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+impl<ViewState, AggregateType> PostgresViewRepository<ViewState, AggregateType>
+where
+    ViewState: View<AggregateType>,
+    AggregateType: Aggregate,
+{
+    /// Constructs storage for an application-owned projection table.
+    pub fn new(pool: PgPool, table: &str) -> Self {
+        let repository = postgres_es::PostgresViewRepository::new(
+            AssertSqlSafe(quote_identifier(table)),
+            pool.clone(),
+        );
+        Self {
+            pool,
+            table: table.to_owned(),
+            repository,
+        }
+    }
+
+    async fn compare_update(
+        &self,
+        quoted_table: &str,
+        view: ViewState,
+        context: ViewContext,
+        observed_payload: String,
+    ) -> Result<(), PersistenceError> {
+        let version = next_version(context.version)?;
+        let payload = serde_json::to_value(view)?;
+
+        // Recovery can change the payload without advancing the event checkpoint.
+        // Compare PostgreSQL's original JSONB text without reserializing the view
+        // or letting a collation equate distinct payloads.
+        let result = sqlx::query(AssertSqlSafe(format!(
+            r#"UPDATE {quoted_table}
+               SET payload = $1, version = $2
+               WHERE view_id = $3 AND version = $4 AND payload::text COLLATE "C" = $5"#
+        )))
+        .bind(payload)
+        .bind(version)
+        .bind(context.view_instance_id)
+        .bind(context.version)
+        .bind(observed_payload)
+        .execute(&self.pool)
+        .await
+        .map_err(|source| PersistenceError::ConnectionError(Box::new(source)))?;
+
+        if result.rows_affected() == 0 {
+            return Err(PersistenceError::OptimisticLockError);
+        }
+        Ok(())
+    }
+}
+
+impl<ViewState, AggregateType> ViewRepository<ViewState, AggregateType>
+    for PostgresViewRepository<ViewState, AggregateType>
+where
+    ViewState: View<AggregateType>,
+    AggregateType: Aggregate,
+{
+    async fn load(&self, view_id: &str) -> Result<Option<ViewState>, PersistenceError> {
+        Ok(self.load_with_context(view_id).await?.map(|(view, _)| view))
+    }
+
+    async fn load_with_context(
+        &self,
+        view_id: &str,
+    ) -> Result<Option<(ViewState, ViewContext)>, PersistenceError> {
+        let routed;
+        let repository = if self.table == "job_queue_projection" {
+            let table = resolved_view_table(&self.pool, &self.table)
+                .await
+                .map_err(EngineError::from)?;
+            routed =
+                postgres_es::PostgresViewRepository::new(AssertSqlSafe(table), self.pool.clone());
+            &routed
+        } else {
+            &self.repository
+        };
+        let stored = repository
+            .load_with_context(view_id)
+            .await
+            .map_err(adapter_error)?;
+        if let Some((_, context)) = &stored {
+            validate_stored_version(context.version)?;
+        }
+        Ok(stored)
+    }
+
+    async fn update_view(
+        &self,
+        view: ViewState,
+        context: ViewContext,
+    ) -> Result<(), PersistenceError> {
+        next_version(context.version)?;
+        let routed;
+        let repository = if self.table == "job_queue_projection" {
+            let table = resolved_view_table(&self.pool, &self.table)
+                .await
+                .map_err(EngineError::from)?;
+            routed =
+                postgres_es::PostgresViewRepository::new(AssertSqlSafe(table), self.pool.clone());
+            &routed
+        } else {
+            &self.repository
+        };
+        repository
+            .update_view(view, context)
+            .await
+            .map_err(adapter_error)
+    }
+}
+
+/// Invalid optimistic versions rejected before accessing storage.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectionVersionError {
+    /// A caller supplied a negative expected version.
+    #[error("optimistic projection version cannot be negative: {0}")]
+    Negative(i64),
+    /// Advancing the expected version exceeds PostgreSQL storage range.
+    #[error("optimistic projection version cannot advance beyond storage range: {0}")]
+    Overflow(i64),
+    /// A persisted row has an invalid optimistic checkpoint.
+    #[error("stored optimistic projection version must be positive: {0}")]
+    StoredNonPositive(i64),
+}
+
 pub(crate) async fn view_rows(
     source: &PgPool,
     Table(table): Table,
@@ -197,146 +338,6 @@ pub(crate) fn is_retryable_view_error(error: &(dyn std::error::Error + 'static))
             Some("55P03" | "40001" | "40P01") => true,
             Some(_) | None => false,
         })
-}
-
-/// PostgreSQL storage for a materialized view and its optimistic version.
-///
-/// Application migrations provide `view_id TEXT PRIMARY KEY`, a positive `BIGINT`
-/// `version`, and a non-null `JSONB` payload. Updates preserve other columns.
-pub struct PostgresViewRepository<ViewState, AggregateType> {
-    pool: PgPool,
-    table: String,
-    repository: postgres_es::PostgresViewRepository<ViewState, AggregateType>,
-}
-
-impl<ViewState, AggregateType> AsRef<PgPool> for PostgresViewRepository<ViewState, AggregateType> {
-    fn as_ref(&self) -> &PgPool {
-        &self.pool
-    }
-}
-
-impl<ViewState, AggregateType> PostgresViewRepository<ViewState, AggregateType>
-where
-    ViewState: View<AggregateType>,
-    AggregateType: Aggregate,
-{
-    /// Constructs storage for an application-owned projection table.
-    pub fn new(pool: PgPool, table: &str) -> Self {
-        let repository = postgres_es::PostgresViewRepository::new(
-            AssertSqlSafe(quote_identifier(table)),
-            pool.clone(),
-        );
-        Self {
-            pool,
-            table: table.to_owned(),
-            repository,
-        }
-    }
-
-    async fn compare_update(
-        &self,
-        quoted_table: &str,
-        view: ViewState,
-        context: ViewContext,
-        observed_payload: String,
-    ) -> Result<(), PersistenceError> {
-        let version = next_version(context.version)?;
-        let payload = serde_json::to_value(view)?;
-
-        // Recovery can change the payload without advancing the event checkpoint.
-        // Compare PostgreSQL's original JSONB text without reserializing the view
-        // or letting a collation equate distinct payloads.
-        let result = sqlx::query(AssertSqlSafe(format!(
-            r#"UPDATE {quoted_table}
-               SET payload = $1, version = $2
-               WHERE view_id = $3 AND version = $4 AND payload::text COLLATE "C" = $5"#
-        )))
-        .bind(payload)
-        .bind(version)
-        .bind(context.view_instance_id)
-        .bind(context.version)
-        .bind(observed_payload)
-        .execute(&self.pool)
-        .await
-        .map_err(|source| PersistenceError::ConnectionError(Box::new(source)))?;
-        if result.rows_affected() == 0 {
-            return Err(PersistenceError::OptimisticLockError);
-        }
-        Ok(())
-    }
-}
-
-/// Invalid optimistic versions rejected before accessing storage.
-#[derive(Debug, thiserror::Error)]
-pub enum ProjectionVersionError {
-    /// A caller supplied a negative expected version.
-    #[error("optimistic projection version cannot be negative: {0}")]
-    Negative(i64),
-    /// Advancing the expected version exceeds PostgreSQL storage range.
-    #[error("optimistic projection version cannot advance beyond storage range: {0}")]
-    Overflow(i64),
-    /// A persisted row has an invalid optimistic checkpoint.
-    #[error("stored optimistic projection version must be positive: {0}")]
-    StoredNonPositive(i64),
-}
-
-impl<ViewState, AggregateType> ViewRepository<ViewState, AggregateType>
-    for PostgresViewRepository<ViewState, AggregateType>
-where
-    ViewState: View<AggregateType>,
-    AggregateType: Aggregate,
-{
-    async fn load(&self, view_id: &str) -> Result<Option<ViewState>, PersistenceError> {
-        Ok(self.load_with_context(view_id).await?.map(|(view, _)| view))
-    }
-
-    async fn load_with_context(
-        &self,
-        view_id: &str,
-    ) -> Result<Option<(ViewState, ViewContext)>, PersistenceError> {
-        let routed;
-        let repository = if self.table == "job_queue_projection" {
-            let table = resolved_view_table(&self.pool, &self.table)
-                .await
-                .map_err(EngineError::from)?;
-            routed =
-                postgres_es::PostgresViewRepository::new(AssertSqlSafe(table), self.pool.clone());
-            &routed
-        } else {
-            &self.repository
-        };
-        let stored = repository
-            .load_with_context(view_id)
-            .await
-            .map_err(adapter_error)?;
-        if let Some((_, context)) = &stored {
-            validate_stored_version(context.version)?;
-        }
-        Ok(stored)
-    }
-
-    async fn update_view(
-        &self,
-        view: ViewState,
-        context: ViewContext,
-    ) -> Result<(), PersistenceError> {
-        next_version(context.version)?;
-        let routed;
-        let repository = if self.table == "job_queue_projection" {
-            let table = resolved_view_table(&self.pool, &self.table)
-                .await
-                .map_err(EngineError::from)?;
-            routed =
-                postgres_es::PostgresViewRepository::new(AssertSqlSafe(table), self.pool.clone());
-            &routed
-        } else {
-            &self.repository
-        };
-        repository
-            .update_view(view, context)
-            .await
-            .map_err(adapter_error)
-    }
 }
 
 async fn resolved_view_table(pool: &PgPool, table: &str) -> Result<String, sqlx::Error> {
