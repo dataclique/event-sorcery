@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use event_sorcery_core::{
-    DispatchNotBuffered, MaterializedViewError, Reconcile, ReconcileError, Table,
+    DispatchNotBuffered, EventBackend, MaterializedViewError, ReconcileError,
 };
 
 use crate::job::{ErasedJob, JobState, WorkerId, plan_claim};
@@ -66,11 +66,11 @@ impl From<MaterializedViewError<JobState>> for RecoveredJobQueryError {
 
 /// Recovers the canonical job queue and reads one row through the typed projection.
 /// The serialized state is for adapter conformance assertions, not a public job model.
-pub async fn recover_job_queue_row<Backend: Reconcile<Table>>(
+pub async fn recover_job_queue_row<Backend: EventBackend>(
     backend: &Backend,
     job_id: &JobId,
 ) -> Result<Option<serde_json::Value>, RecoveredJobQueryError> {
-    let projection = backend.reconcile::<JobState>().await?;
+    let projection = backend.reconcile_view::<JobState>().await?;
     let state = projection.load(job_id).await?;
 
     Ok(state.map(serde_json::to_value).transpose()?)

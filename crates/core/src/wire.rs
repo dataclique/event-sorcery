@@ -46,7 +46,7 @@ use crate::lifecycle::{Lifecycle, ReactorBridge};
 use crate::reactor::Reactor;
 use crate::schema::ReconcileError;
 use crate::view::{MaterializedView, ProjectionQuery};
-use crate::{CompactionPolicy, EventBackend, EventSourced, Reconcile, SendError, Store, Table};
+use crate::{CompactionPolicy, EventBackend, EventSourced, SendError, Store, Table};
 
 type BindJobs<Entity, Backend> = Box<
     dyn FnOnce(Arc<Store<Entity, Backend>>) -> futures_util::future::BoxFuture<'static, ()> + Send,
@@ -143,7 +143,7 @@ pub(crate) fn es_cqrs<Entity: EventSourced, Repository: PersistedEventRepository
 impl<Entity, Backend> StoreBuilder<Entity, Backend, Table>
 where
     Entity: EventSourced<Materialized = Table> + 'static,
-    Backend: Reconcile<Table>,
+    Backend: EventBackend,
     Entity::Id: Clone,
     Entity::Event: Clone,
     <Entity::Id as FromStr>::Err: Debug,
@@ -172,7 +172,7 @@ where
 
         let projection = Arc::new(
             self.backend
-                .reconcile::<Entity>()
+                .reconcile_view::<Entity>()
                 .await
                 .map_err(|error| error.with_aggregate(Entity::AGGREGATE_TYPE))?,
         );
@@ -189,7 +189,7 @@ where
 impl<Entity, Backend> StoreBuilder<Entity, Backend, Nil>
 where
     Entity: EventSourced<Materialized = Nil> + 'static,
-    Backend: Reconcile<Nil>,
+    Backend: EventBackend,
 {
     pub async fn build(self) -> Result<Arc<Store<Entity, Backend>>, ReconcileError> {
         self.backend

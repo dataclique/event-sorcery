@@ -14,8 +14,8 @@ use std::ops::ControlFlow;
 use event_sorcery::{
     ClaimDecision, ClaimOutcome, ClaimRead, Column, CompactionPolicy, EventBackend, EventPosition,
     EventSourced, JobId, JobKind, JobPollOrder, LeaseRenewal, MaterializedView,
-    MaterializedViewError, MaterializedViewRecoveryMode, Nil, PersistenceBackend, Reconcile,
-    ReconcileError, ReconcileOutput, Table, ViewUpdateError, guard_snapshot,
+    MaterializedViewError, MaterializedViewRecoveryMode, Nil, PersistenceBackend, ReconcileError,
+    Table, ViewUpdateError, guard_snapshot,
 };
 
 use crate::event_repository::LEGACY_BOOTSTRAP_VERSION;
@@ -224,24 +224,16 @@ impl EventBackend for PostgresBackend {
         .read_events(after, through, limit)
         .await
     }
-}
 
-impl Reconcile<Nil> for PostgresBackend {
-    async fn reconcile<Entity>(
-        &self,
-    ) -> Result<<Nil as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
+    async fn reconcile<Entity>(&self) -> Result<(), ReconcileError>
     where
         Entity: EventSourced<Materialized = Nil> + 'static,
     {
         let (recovery, _) = PostgresRecovery::<Entity>::begin(&self.pool).await?;
         recovery.finish().await
     }
-}
 
-impl Reconcile<Table> for PostgresBackend {
-    async fn reconcile<Entity>(
-        &self,
-    ) -> Result<<Table as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
+    async fn reconcile_view<Entity>(&self) -> Result<MaterializedView<Entity, Self>, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
@@ -355,7 +347,7 @@ pub(crate) mod tests {
     use event_sorcery::{
         Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventBackend,
         EventSourced, MaterializedView, MaterializedViewError, Never, Nil, OneOf, Reactor,
-        ReactorContext, Reconcile, ReconcileError, Store, StoreBuilder, Table, WorkerName,
+        ReactorContext, ReconcileError, Store, StoreBuilder, Table, WorkerName,
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
@@ -619,7 +611,7 @@ pub(crate) mod tests {
         let pool = projected_pool(pool).await;
         let backend = PostgresBackend { pool: pool.clone() };
 
-        let result = backend.reconcile::<ProjectedNote<1, true>>().await;
+        let result = backend.reconcile_view::<ProjectedNote<1, true>>().await;
 
         assert!(matches!(
             result,
@@ -1192,7 +1184,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let backend = PostgresBackend { pool: pool.clone() };
-        let startup = tokio::spawn(async move { backend.reconcile::<ProjectedNote<1>>().await });
+        let startup =
+            tokio::spawn(async move { backend.reconcile_view::<ProjectedNote<1>>().await });
         wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
 
         let repository = crate::PostgresEventRepository { pool };
@@ -1233,7 +1226,7 @@ pub(crate) mod tests {
             .unwrap();
         seed_projected(&writer).await;
         let rebuilt = PostgresBackend { pool: writer }
-            .reconcile::<ProjectedNote<2>>()
+            .reconcile_view::<ProjectedNote<2>>()
             .await
             .unwrap();
         assert_eq!(
@@ -1260,7 +1253,11 @@ pub(crate) mod tests {
         let backend = PostgresBackend {
             pool: control.clone(),
         };
-        let error = backend.reconcile::<ProjectedNote<2>>().await.err().unwrap();
+        let error = backend
+            .reconcile_view::<ProjectedNote<2>>()
+            .await
+            .err()
+            .unwrap();
         assert!(
             matches!(
                 error,
@@ -1301,7 +1298,8 @@ pub(crate) mod tests {
             .execute(&mut *blocker)
             .await
             .unwrap();
-        let startup = tokio::spawn(async move { backend.reconcile::<ProjectedNote<2>>().await });
+        let startup =
+            tokio::spawn(async move { backend.reconcile_view::<ProjectedNote<2>>().await });
         wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
         let settlement = timeout(
             Duration::from_secs(5),

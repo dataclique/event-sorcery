@@ -10,8 +10,8 @@ use std::ops::ControlFlow;
 use event_sorcery::{
     Column, CommitRequest, CompactionPolicy, DomainEvent, Effect, EventBackend, EventPosition,
     EventSourced, JobId, MaterializedView, MaterializedViewError, MaterializedViewRecoveryMode,
-    Never, Nil, Reconcile, ReconcileError, ReconcileOutput, SchemaRegistry, Store, StoreBuilder,
-    StreamIdentity, Table, ViewUpdateError, buffer_pending_job, register_schema, with_pending_jobs,
+    Never, Nil, ReconcileError, SchemaRegistry, Store, StoreBuilder, StreamIdentity, Table,
+    ViewUpdateError, buffer_pending_job, register_schema, with_pending_jobs,
 };
 use sqlite_es::{Engine, SqliteBackend, SqliteJobError, SqliteViewRepository};
 
@@ -203,29 +203,21 @@ impl EventBackend for NarrowBackend {
         let Self(backend) = self;
         backend.read_events(after, through, limit).await
     }
-}
 
-impl Reconcile<Nil> for NarrowBackend {
-    async fn reconcile<Entity>(
-        &self,
-    ) -> Result<<Nil as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
+    async fn reconcile<Entity>(&self) -> Result<(), ReconcileError>
     where
         Entity: EventSourced<Materialized = Nil> + 'static,
     {
         let Self(backend) = self;
         backend.reconcile::<Entity>().await
     }
-}
 
-impl Reconcile<Table> for NarrowBackend {
-    async fn reconcile<Entity>(
-        &self,
-    ) -> Result<<Table as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
+    async fn reconcile_view<Entity>(&self) -> Result<MaterializedView<Entity, Self>, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
         let Self(backend) = self;
-        let _ = backend.reconcile::<Entity>().await?;
+        let _ = backend.reconcile_view::<Entity>().await?;
         Ok(MaterializedView::with_backend(self.clone()))
     }
 }
@@ -239,13 +231,29 @@ async fn narrow_backend_types_do_not_require_worker_capabilities() {
     let _: <SqliteBackend as EventBackend>::PersistenceRepo =
         backend.persistence_repo(CompactionPolicy::Retain);
     let _: Option<Store<SchemaRegistry, NarrowBackend>> = None;
-    let _builder = StoreBuilder::<SchemaRegistry, NarrowBackend>::with_backend(backend);
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(count, 0);
+
+    open_registry(backend).await;
+    let registered: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE aggregate_type = ?")
+            .bind(SchemaRegistry::AGGREGATE_TYPE)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    assert_eq!(registered, 1);
+}
+
+async fn open_registry<Backend: EventBackend>(backend: Backend) {
+    StoreBuilder::<SchemaRegistry, Backend>::with_backend(backend)
+        .build()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

@@ -151,39 +151,16 @@ pub trait EventBackend: Clone + Send + Sync + 'static {
         through: EventPosition,
         limit: NonZeroUsize,
     ) -> impl Future<Output = Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error>> + Send;
-}
 
-/// Result type produced when reconciling an entity with materialization marker `Self`.
-pub trait ReconcileOutput<Entity: EventSourced, Backend: EventBackend> {
-    /// `()` for [`Nil`] entities, [`MaterializedView`] for [`Table`] entities.
-    type Output;
-}
-
-impl<Entity, Backend> ReconcileOutput<Entity, Backend> for Nil
-where
-    Entity: EventSourced<Materialized = Self>,
-    Backend: EventBackend,
-{
-    type Output = ();
-}
-
-impl<Entity, Backend> ReconcileOutput<Entity, Backend> for Table
-where
-    Entity: EventSourced<Materialized = Self>,
-    Backend: EventBackend,
-{
-    type Output = MaterializedView<Entity, Backend>;
-}
-
-/// Startup schema reconciliation for entities with materialization `Marker`.
-pub trait Reconcile<Marker>: EventBackend {
-    /// Reconciles schema state and recovers any materialized view for `Entity`.
-    fn reconcile<Entity>(
+    /// Reconciles the schema of an entity without a materialized view.
+    fn reconcile<Entity: EventSourced<Materialized = Nil> + 'static>(
         &self,
-    ) -> impl Future<Output = Result<Marker::Output, ReconcileError>> + Send
-    where
-        Entity: EventSourced<Materialized = Marker> + 'static,
-        Marker: ReconcileOutput<Entity, Self>;
+    ) -> impl Future<Output = Result<(), ReconcileError>> + Send;
+
+    /// Reconciles the schema and recovers the view before exposing it to readers.
+    fn reconcile_view<Entity: EventSourced<Materialized = Table> + 'static>(
+        &self,
+    ) -> impl Future<Output = Result<MaterializedView<Entity, Self>, ReconcileError>> + Send;
 }
 
 /// Storage phase that failed during one live projection delivery.

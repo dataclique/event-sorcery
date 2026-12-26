@@ -949,10 +949,28 @@ mod tests {
         }
     }
 
+    macro_rules! view_only_backend {
+        () => {
+            async fn reconcile<Entity: EventSourced<Materialized = Nil> + 'static>(
+                &self,
+            ) -> Result<(), crate::ReconcileError> {
+                unreachable!("view tests do not open stores")
+            }
+
+            async fn reconcile_view<Entity: EventSourced<Materialized = Table> + 'static>(
+                &self,
+            ) -> Result<MaterializedView<Entity, Self>, crate::ReconcileError> {
+                unreachable!("view tests do not open stores")
+            }
+        };
+    }
+
     #[derive(Clone)]
     struct InMemoryViewBackend;
 
     impl EventBackend for InMemoryViewBackend {
+        view_only_backend!();
+
         type PersistenceRepo = StubEventRepo;
 
         type ViewRepo<ViewState, AggregateType>
@@ -1129,6 +1147,8 @@ mod tests {
     struct ConflictingViewBackend;
 
     impl EventBackend for ConflictingViewBackend {
+        view_only_backend!();
+
         type PersistenceRepo = StubEventRepo;
 
         type ViewRepo<ViewState, AggregateType>
@@ -1380,6 +1400,8 @@ mod tests {
     }
 
     impl EventBackend for BusyViewBackend {
+        view_only_backend!();
+
         type PersistenceRepo = StubEventRepo;
 
         type ViewRepo<ViewState, AggregateType>

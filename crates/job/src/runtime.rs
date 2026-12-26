@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use event_sorcery_core::{
-    MaterializedViewError, Never, Reconcile, ReconcileError, SendError, Store, StoreBuilder, Table,
+    MaterializedViewError, Never, ReconcileError, SendError, Store, StoreBuilder,
 };
 
 use crate::delivery::Recipients;
@@ -30,7 +30,7 @@ pub struct JobRuntime<Backend: PersistenceBackend> {
     pub(crate) recipients: Arc<Recipients>,
 }
 
-impl<Backend: PersistenceBackend + Reconcile<Table>> JobRuntime<Backend> {
+impl<Backend: PersistenceBackend> JobRuntime<Backend> {
     /// Opens the job store and recovers its queue projection on an already-migrated backend.
     /// The caller owns migrations.
     pub async fn build(backend: Backend) -> Result<Self, ReconcileError> {

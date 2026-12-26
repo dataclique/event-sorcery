@@ -8,8 +8,8 @@ use std::ops::ControlFlow;
 
 use event_sorcery::{
     Column, CompactionPolicy, EventBackend, EventPosition, EventSourced, MaterializedView,
-    MaterializedViewError, MaterializedViewRecoveryMode, Nil, Reconcile, ReconcileError,
-    ReconcileOutput, SchemaReconciliation, Table, ViewUpdateError,
+    MaterializedViewError, MaterializedViewRecoveryMode, Nil, ReconcileError, SchemaReconciliation,
+    Table, ViewUpdateError,
 };
 
 use crate::{
@@ -214,12 +214,8 @@ impl EventBackend for SqliteBackend {
 
         Ok(events)
     }
-}
 
-impl Reconcile<Nil> for SqliteBackend {
-    async fn reconcile<Entity>(
-        &self,
-    ) -> Result<<Nil as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
+    async fn reconcile<Entity>(&self) -> Result<(), ReconcileError>
     where
         Entity: EventSourced<Materialized = Nil> + 'static,
     {
@@ -227,12 +223,8 @@ impl Reconcile<Nil> for SqliteBackend {
         let _ = reconciler.reconcile::<Entity>().await?;
         reconciler.record_version::<Entity>().await
     }
-}
 
-impl Reconcile<Table> for SqliteBackend {
-    async fn reconcile<Entity>(
-        &self,
-    ) -> Result<<Table as ReconcileOutput<Entity, Self>>::Output, ReconcileError>
+    async fn reconcile_view<Entity>(&self) -> Result<MaterializedView<Entity, Self>, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {

@@ -51,8 +51,8 @@ pub use lifecycle::{LifecycleError, Never};
 #[doc(hidden)]
 pub use lifecycle::{decode_live_lifecycle, encode_live_lifecycle};
 pub use persistence::{
-    EventBackend, Reconcile, ReconcileOutput, SCHEMA_REGISTRY_ID, ViewUpdateError, guard_snapshot,
-    reconcile_schema, register_schema,
+    EventBackend, SCHEMA_REGISTRY_ID, ViewUpdateError, guard_snapshot, reconcile_schema,
+    register_schema,
 };
 pub use projection::{EventPosition, Projection, ProjectionId};
 pub use reactor::{
