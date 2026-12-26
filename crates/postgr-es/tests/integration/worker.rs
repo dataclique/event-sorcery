@@ -24,10 +24,6 @@ use event_sorcery::{
 };
 use postgr_es::PostgresBackend;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
-#[error("probe channel closed")]
-struct ChannelClosed;
-
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct WorkerProbe {
     value: Cell<u32>,
@@ -921,3 +917,6 @@ async fn event_types(pool: &PgPool, job_id: JobId) -> Result<Vec<String>, sqlx::
     .fetch_all(pool)
     .await
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[error("probe channel closed")]
+struct ChannelClosed;

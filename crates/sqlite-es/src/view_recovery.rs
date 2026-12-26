@@ -151,20 +151,20 @@ impl SqliteMaterializedViewRecovery<'_> {
              ) e LEFT JOIN {table} v ON v.view_id = e.aggregate_id
              WHERE {selection} ORDER BY e.aggregate_id"
         );
-        let mut query =
-            sqlx::query_as::<_, (String, Option<i64>, Option<String>, i64, Option<i64>)>(
-                AssertSqlSafe(sql),
-            )
-            .bind(aggregate_type);
-        if let CatchUpOne { aggregate_id } | RebuildOne { aggregate_id } = mode {
-            query = query.bind(aggregate_id);
+        let query = sqlx::query_as::<_, (String, Option<i64>, Option<String>, i64, Option<i64>)>(
+            AssertSqlSafe(sql),
+        )
+        .bind(aggregate_type);
+
+        match mode {
+            CatchUpOne { aggregate_id } | RebuildOne { aggregate_id } => query.bind(aggregate_id),
+            CatchUp | RebuildAll => query,
         }
-        query
-            .fetch_all(&mut *self.connection)
-            .await?
-            .into_iter()
-            .map(MaterializedViewReplayRow::try_from)
-            .collect()
+        .fetch_all(&mut *self.connection)
+        .await?
+        .into_iter()
+        .map(MaterializedViewReplayRow::try_from)
+        .collect()
     }
 
     async fn events(

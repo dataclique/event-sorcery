@@ -7,47 +7,6 @@ use std::marker::PhantomData;
 
 use crate::sql_query::SqlQueryFactory;
 
-/// Errors that can occur during SQLite view repository operations
-#[derive(Debug, thiserror::Error)]
-pub enum SqliteViewError {
-    /// Optimistic locking conflict - the view was modified concurrently
-    #[error("Optimistic lock error: view has been modified concurrently")]
-    OptimisticLock,
-
-    /// Database connection or query error
-    #[error("Database connection error: {0}")]
-    Connection(#[from] sqlx::Error),
-
-    /// View serialization error
-    #[error("View serialization error: {0}")]
-    Serialization(#[source] serde_json::Error),
-
-    /// View deserialization error
-    #[error("View deserialization error: {0}")]
-    Deserialization(#[source] serde_json::Error),
-
-    /// The stored version cannot be incremented.
-    #[error("view version is exhausted")]
-    VersionExhausted,
-
-    /// Integer conversion error (e.g., version number overflow)
-    #[error("Integer conversion error: {0}")]
-    TryFromInt(#[from] std::num::TryFromIntError),
-}
-
-impl From<SqliteViewError> for PersistenceError {
-    fn from(err: SqliteViewError) -> Self {
-        match err {
-            SqliteViewError::OptimisticLock => Self::OptimisticLockError,
-            SqliteViewError::Connection(e) => Self::ConnectionError(Box::new(e)),
-            SqliteViewError::Serialization(e) => Self::UnknownError(Box::new(e)),
-            SqliteViewError::Deserialization(e) => Self::DeserializationError(Box::new(e)),
-            SqliteViewError::TryFromInt(e) => Self::UnknownError(Box::new(e)),
-            SqliteViewError::VersionExhausted => Self::UnknownError(Box::new(err)),
-        }
-    }
-}
-
 /// SQLite implementation of the `ViewRepository` trait
 ///
 /// Provides view persistence backed by SQLite for use with the `GenericQuery`
@@ -250,6 +209,47 @@ where
     async fn update_view(&self, view: V, context: ViewContext) -> Result<(), PersistenceError> {
         self.write_view(view, context, None).await?;
         Ok(())
+    }
+}
+
+/// Errors that can occur during SQLite view repository operations
+#[derive(Debug, thiserror::Error)]
+pub enum SqliteViewError {
+    /// Optimistic locking conflict - the view was modified concurrently
+    #[error("Optimistic lock error: view has been modified concurrently")]
+    OptimisticLock,
+
+    /// Database connection or query error
+    #[error("Database connection error: {0}")]
+    Connection(#[from] sqlx::Error),
+
+    /// View serialization error
+    #[error("View serialization error: {0}")]
+    Serialization(#[source] serde_json::Error),
+
+    /// View deserialization error
+    #[error("View deserialization error: {0}")]
+    Deserialization(#[source] serde_json::Error),
+
+    /// The stored version cannot be incremented.
+    #[error("view version is exhausted")]
+    VersionExhausted,
+
+    /// Integer conversion error (e.g., version number overflow)
+    #[error("Integer conversion error: {0}")]
+    TryFromInt(#[from] std::num::TryFromIntError),
+}
+
+impl From<SqliteViewError> for PersistenceError {
+    fn from(err: SqliteViewError) -> Self {
+        match err {
+            SqliteViewError::OptimisticLock => Self::OptimisticLockError,
+            SqliteViewError::Connection(e) => Self::ConnectionError(Box::new(e)),
+            SqliteViewError::Serialization(e) => Self::UnknownError(Box::new(e)),
+            SqliteViewError::Deserialization(e) => Self::DeserializationError(Box::new(e)),
+            SqliteViewError::TryFromInt(e) => Self::UnknownError(Box::new(e)),
+            SqliteViewError::VersionExhausted => Self::UnknownError(Box::new(err)),
+        }
     }
 }
 

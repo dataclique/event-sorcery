@@ -15,10 +15,6 @@ use event_sorcery::{
 };
 use postgr_es::PostgresBackend;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
-#[error("probe channel closed")]
-struct ChannelClosed;
-
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct ClaimClockProbe;
 
@@ -250,3 +246,6 @@ async fn verify_claim_clock(
     }
     Ok(())
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[error("probe channel closed")]
+struct ChannelClosed;

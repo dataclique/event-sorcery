@@ -67,6 +67,38 @@ mod tests {
     use crate::testing::create_test_pool;
 
     #[tokio::test]
+    async fn unavailable_storage_is_not_an_empty_poll_or_a_lost_claim() {
+        let backend = SqliteBackend {
+            pool: create_test_pool().await.unwrap(),
+        };
+
+        backend.pool.close().await;
+
+        let poll = backend
+            .poll_due_jobs(&JobKind::new("index"), 5, JobPollOrder::Oldest, 1)
+            .await;
+
+        let claim = backend
+            .claim::<_, ()>("job", |_| panic!("no claim was read"))
+            .await;
+
+        let renewal = backend.renew("job", 1, 10).await;
+
+        assert!(matches!(
+            poll,
+            Err(SqliteJobError::Sql(sqlx::Error::PoolClosed))
+        ));
+        assert!(matches!(
+            claim,
+            Err(SqliteJobError::Sql(sqlx::Error::PoolClosed))
+        ));
+        assert!(matches!(
+            renewal,
+            Err(SqliteJobError::Sql(sqlx::Error::PoolClosed))
+        ));
+    }
+
+    #[tokio::test]
     async fn by_id_polls_resume_after_the_last_job_even_when_due_times_tie() {
         use JobPollOrder::ById;
 

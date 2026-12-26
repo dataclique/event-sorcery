@@ -59,19 +59,19 @@ pub use event_sorcery_core::{
 };
 
 #[cfg(not(feature = "jobs"))]
-pub use event_sorcery_core::{Fx, fx, fx_marker};
+pub use event_sorcery_core::{Fx, fx};
 
 #[cfg(feature = "jobs")]
 pub use event_sorcery_job::{
-    __worker, Backoff, ClaimDecision, ClaimOutcome, ClaimRead, ClaimedJob, Clock, DeadReason,
-    DeliveryPolicy, Dispatch, DispatchError, DispatchEvent, DispatchFailure, DispatchOutcome,
-    DispatchRefused, DispatchReplay, DispatchResult, DispatchStatus, DispatchedJob, FailureDetail,
-    Fx, JOB_AGGREGATE_TYPE, Job, JobClaimHandle, JobClaimResult, JobContext, JobEnqueueError,
+    Backoff, ClaimDecision, ClaimOutcome, ClaimRead, ClaimedJob, Clock, DeadReason, DeliveryPolicy,
+    Dispatch, DispatchError, DispatchEvent, DispatchFailure, DispatchOutcome, DispatchRefused,
+    DispatchReplay, DispatchResult, DispatchStatus, DispatchedJob, FailureDetail, Fx,
+    JOB_AGGREGATE_TYPE, Job, JobClaimHandle, JobClaimResult, JobContext, JobEnqueueError,
     JobFailure, JobId, JobKind, JobLeaseResult, JobOutcome, JobPollOrder, JobRuntime,
     JobRuntimeError, JobScheduleError, JobSettlement, JobSettlementFoldError, JobSettlementResult,
     JobStatus, JobStoreError, LeaseRenewal, LoadError, OriginDeliveryError, PersistenceBackend,
     PreparedJobRenewal, Settled, SettledFailure, WorkerConfig, WorkerName, WorkerSettlementError,
-    fx, fx_marker, jobs, kickoff, pending_job, plan_job_renewal, worker,
+    fx, jobs, kickoff, pending_job, plan_job_renewal, worker,
 };
 
 #[cfg(all(feature = "jobs", feature = "test-support"))]

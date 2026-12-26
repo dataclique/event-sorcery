@@ -12,9 +12,10 @@ use event_sorcery::{
     Table, ViewUpdateError,
 };
 
+use crate::view_queries::ViewFilterError;
 use crate::{
-    MIGRATOR, NativeRepository, Reconciler, SqliteBackend, SqliteJobError,
-    SqliteProjectionFilterError, SqliteViewError, SqliteViewRepository,
+    MIGRATOR, NativeRepository, Reconciler, SqliteBackend, SqliteJobError, SqliteViewError,
+    SqliteViewRepository,
 };
 
 impl EventBackend for SqliteBackend {
@@ -61,10 +62,10 @@ impl EventBackend for SqliteBackend {
         Value: sqlx::Type<Sqlite> + Send + Sync,
     {
         let Column(column_name) = column;
-        crate::view_queries::filter_projection(&self.pool, table, column_name, value)
+        crate::view_queries::filter_view(&self.pool, table, column_name, value)
             .await
             .map_err(|error| {
-                use SqliteProjectionFilterError::{ColumnNotFound, Sql, StaleColumn};
+                use ViewFilterError::{ColumnNotFound, Sql, StaleColumn};
 
                 match error {
                     ColumnNotFound => MaterializedViewError::ColumnNotFound {

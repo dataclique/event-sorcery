@@ -1,4 +1,4 @@
-//! SQLite reads and column diagnostics for materialized projections.
+//! SQLite reads and column diagnostics for materialized views.
 
 use sqlx::{AssertSqlSafe, Sqlite, SqlitePool};
 use tracing::warn;
@@ -24,12 +24,12 @@ pub async fn projection_rows(
 /// The table must be a trusted SQL identifier from application code. The
 /// column is the literal name as stored in the table schema.
 /// The filter value is bound as a query parameter.
-pub(super) async fn filter_projection<Value>(
+pub(super) async fn filter_view<Value>(
     pool: &SqlitePool,
     table: &'static str,
     column: &'static str,
     value: &Value,
-) -> Result<Vec<(String, String)>, SqliteProjectionFilterError>
+) -> Result<Vec<(String, String)>, ViewFilterError>
 where
     for<'query> &'query Value: sqlx::Encode<'query, Sqlite>,
     Value: sqlx::Type<Sqlite> + Send + Sync,
@@ -40,7 +40,7 @@ where
         .await?;
     if !columns.iter().any(|name| name == column) {
         warn!(%column, %table, "Column does not exist in table schema");
-        return Err(SqliteProjectionFilterError::ColumnNotFound);
+        return Err(ViewFilterError::ColumnNotFound);
     }
 
     let quoted_column = format!("\"{}\"", column.replace('"', "\"\""));
@@ -51,7 +51,7 @@ where
     .await?;
     if row_count > 0 && non_null_count == 0 {
         warn!(%column, %table, row_count, "Generated column has all NULL values, likely stale JSON path");
-        return Err(SqliteProjectionFilterError::StaleColumn { row_count });
+        return Err(ViewFilterError::StaleColumn { row_count });
     }
 
     Ok(sqlx::query_as(AssertSqlSafe(format!(
@@ -62,9 +62,9 @@ where
     .await?)
 }
 
-/// A SQLite projection filter could not validate or query its column.
+/// A SQLite view filter could not validate or query its column.
 #[derive(Debug, thiserror::Error)]
-pub enum SqliteProjectionFilterError {
+pub(super) enum ViewFilterError {
     /// The column does not exist in the declared table.
     #[error("projection filter column does not exist")]
     ColumnNotFound,
@@ -81,7 +81,7 @@ pub enum SqliteProjectionFilterError {
 
 #[cfg(test)]
 mod tests {
-    use super::{SqliteProjectionFilterError, filter_projection, projection_rows};
+    use super::{ViewFilterError, filter_view, projection_rows};
     use crate::testing::create_test_pool;
 
     #[tokio::test]
@@ -90,13 +90,13 @@ mod tests {
         sqlx::query(r#"CREATE TABLE note_projection AS SELECT 'n' AS view_id, '{}' AS payload, 'ok' AS "a.b""c""#)
             .execute(&pool).await.unwrap();
 
-        let rows = filter_projection(&pool, "note_projection", "a.b\"c", &"ok")
+        let rows = filter_view(&pool, "note_projection", "a.b\"c", &"ok")
             .await
             .unwrap();
         assert_eq!(rows, [("n".to_owned(), "{}".to_owned())]);
         assert!(matches!(
-            filter_projection(&pool, "note_projection", "a.b", &"ok").await,
-            Err(SqliteProjectionFilterError::ColumnNotFound)
+            filter_view(&pool, "note_projection", "a.b", &"ok").await,
+            Err(ViewFilterError::ColumnNotFound)
         ));
     }
 
@@ -118,7 +118,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = filter_projection(&pool, "note_projection", "select", &"wanted")
+        let rows = filter_view(&pool, "note_projection", "select", &"wanted")
             .await
             .unwrap();
         assert_eq!(rows, [("note".to_owned(), "{}".to_owned())]);
@@ -134,15 +134,12 @@ mod tests {
         .await
         .unwrap();
 
-        let missing = filter_projection(&pool, "note_projection", "missing", &"wanted")
+        let missing = filter_view(&pool, "note_projection", "missing", &"wanted")
             .await
             .unwrap_err();
-        assert!(matches!(
-            missing,
-            SqliteProjectionFilterError::ColumnNotFound
-        ));
+        assert!(matches!(missing, ViewFilterError::ColumnNotFound));
         assert_eq!(
-            filter_projection(&pool, "note_projection", "label", &"wanted")
+            filter_view(&pool, "note_projection", "label", &"wanted")
                 .await
                 .unwrap(),
             [],
@@ -151,12 +148,12 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let stale = filter_projection(&pool, "note_projection", "label", &"wanted")
+        let stale = filter_view(&pool, "note_projection", "label", &"wanted")
             .await
             .unwrap_err();
         assert!(matches!(
             stale,
-            SqliteProjectionFilterError::StaleColumn { row_count: 1 }
+            ViewFilterError::StaleColumn { row_count: 1 }
         ));
 
         sqlx::query(
@@ -165,7 +162,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let matches = filter_projection(&pool, "note_projection", "label", &"wanted")
+        let matches = filter_view(&pool, "note_projection", "label", &"wanted")
             .await
             .unwrap();
         assert_eq!(
