@@ -25,7 +25,7 @@ tracing.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
-proptest = "1.11.0"
+proptest.workspace = true
 sqlx = { workspace = true, features = ["any"] }
 tokio = { workspace = true, features = ["test-util"] }
-tracing-test = "0.2.6"
+tracing-test.workspace = true

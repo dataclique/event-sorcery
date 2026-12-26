@@ -50,6 +50,7 @@ cqrs-es = { git = "https://github.com/dataclique/cqrs", rev = "c2bdadc483f7b54b1
 futures-util = "0.3.34"
 getrandom = "0.3.4"
 postgres-es = { git = "https://github.com/dataclique/cqrs", rev = "c2bdadc483f7b54b1820a9a2a265781fe050c298", version = "0.5.0" }
+proptest = "1.11.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sqlx = { version = "0.9.0", features = [
@@ -60,6 +61,7 @@ sqlx = { version = "0.9.0", features = [
 thiserror = "2.0.18"
 tokio = { version = "1.52.3", features = ["full"] }
 tracing = "0.1.44"
+tracing-test = "0.2.6"
 ulid = { version = "1.2.1", features = ["serde"] }
 url = "2.5.8"
 

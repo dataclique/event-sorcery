@@ -47,6 +47,8 @@ pub(crate) async fn snapshot_histories(
 }
 
 impl PostgresMaterializedViewRecovery<'_> {
+    /// Catches up or rebuilds one or all streams in the caller's transaction.
+    /// Rebuilds clear the selected rows before replay. Roll back on error.
     pub(crate) async fn recover<Entity: EventSourced<Materialized = Table>>(
         &mut self,
         mode: &MaterializedViewRecoveryMode,

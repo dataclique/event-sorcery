@@ -26,7 +26,7 @@ workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
-proptest = "1.11.0"
+proptest.workspace = true
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
 
 event-sorcery = { workspace = true, features = ["test-support"] }
