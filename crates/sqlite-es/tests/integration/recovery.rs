@@ -2,16 +2,17 @@
 
 use Client::{Recover, Submit};
 use apalis_core::worker::event::Event;
+use cqrs_es::persist::PersistenceError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::{sync::Notify, time::timeout};
 
 use event_sorcery::{
-    Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus,
-    EventBackend, Job, JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome,
-    JobRuntime, JobStatus, JobWorkerConfig, LoadError, SchemaTarget, WorkerName,
-    WorkerSettlementError, build_supervised_worker, plan_test_claim,
+    Clock, CompactionPolicy, DeadReason, DispatchError, DispatchResult, DispatchStatus, Job,
+    JobClaimResult, JobContext, JobFailure, JobId, JobKind, JobOutcome, JobRuntime, JobStatus,
+    LoadError, PersistenceBackend, SchemaTarget, WorkerConfig, WorkerName, WorkerSettlementError,
+    plan_test_claim, worker,
 };
 use sqlite_es::{SqliteBackend, testing::create_test_pool};
 
@@ -71,12 +72,12 @@ impl Job for Receipt {
 async fn run_claim<J: Job>(runtime: JobRuntime<SqliteBackend>, input: J::Input, now: SystemTime) {
     let finished = Arc::new(Notify::new());
     let acknowledged = Arc::clone(&finished);
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         scan_limit: 1,
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
-    let monitor = build_supervised_worker!(runtime, config, Clock::from_fn(move || now.into()), {
+    let monitor = worker!(runtime, config, Clock::from_fn(move || now.into()), {
         J => input
     })
     .on_event(move |_, event| {
@@ -190,6 +191,22 @@ async fn malformed_retained_values_identify_job_sequence_and_codec() {
 }
 
 #[tokio::test]
+async fn dispatch_cannot_infer_a_conflict_when_retained_history_is_unavailable() {
+    let pool = create_test_pool().await.unwrap();
+    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+        .await
+        .unwrap();
+
+    runtime.dispatch(9, receipt()).await.unwrap();
+    pool.close().await;
+
+    let result = runtime.dispatch(9, Receipt(JobId::new())).await;
+    assert!(matches!(result,
+        Err(DispatchError::Load(LoadError::Storage(PersistenceError::ConnectionError(source))))
+        if matches!(source.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::PoolClosed))));
+}
+
+#[tokio::test]
 async fn missing_claim_identifies_the_gap_in_retained_history() {
     let pool = create_test_pool().await.unwrap();
     let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
@@ -217,7 +234,7 @@ async fn missing_claim_identifies_the_gap_in_retained_history() {
 
 #[tokio::test]
 async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
-    use DispatchStatus::{Rejected, Succeeded};
+    use DispatchStatus::{Pending, Rejected, Succeeded};
 
     for (verdict, expected) in [
         (Ok(42), Succeeded(42)),
@@ -231,6 +248,13 @@ async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
         let Created(original) = runtime.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
             panic!("expected a new job");
         };
+
+        let unclaimed = runtime
+            .load::<Receipt>(&original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unclaimed.status, Pending);
 
         let now = SystemTime::now();
         run_claim::<Receipt>(runtime, Submit, now).await;
@@ -250,6 +274,16 @@ async fn replacement_handler_recovers_the_result_after_queue_cleanup() {
             .unwrap();
 
         assert_eq!(removed.rows_affected(), 1);
+
+        let loaded = restarted
+            .load::<Receipt>(&original.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(loaded.id, original.id);
+        assert_eq!(loaded.job, original.job);
+        assert_eq!(loaded.status, expected);
 
         let Existing(replay) = restarted.dispatch::<Receipt>(9, receipt()).await.unwrap() else {
             panic!("queue cleanup must not release the dispatch ID");
@@ -341,9 +375,9 @@ async fn check_settlement(
     };
 
     let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    let monitor = build_supervised_worker!(
+    let monitor = worker!(
         runtime.clone(),
-        JobWorkerConfig::default(),
+        WorkerConfig::default(),
         Clock::system(),
         { Candidate => value }
     )

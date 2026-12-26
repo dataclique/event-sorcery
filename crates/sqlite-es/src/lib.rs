@@ -53,10 +53,7 @@ mod engine;
 mod event_page;
 mod event_repository;
 mod job_queue;
-mod native_projection;
 mod native_repository;
-mod projection_queries;
-mod projection_recovery;
 mod reactor;
 mod reconciler;
 mod schema_registry;
@@ -66,6 +63,8 @@ mod startup;
 mod stream_version;
 pub mod testing;
 mod vacuum;
+mod view_queries;
+mod view_recovery;
 mod view_repository;
 
 /// The canonical event-store schema (events, snapshots, job queue,
@@ -94,9 +93,7 @@ pub use event_repository::{
 };
 pub use job_queue::{SqliteJobError, claim_job, enqueue_job, renew_job};
 pub use native_repository::NativeRepository;
-pub use projection_queries::{SqliteProjectionFilterError, filter_projection, projection_rows};
-pub use projection_recovery::{SqliteMaterializedViewRecovery, recover_materialized_view};
-pub use reactor::{IdempotentReactor, RetryOnBusy};
+pub use reactor::RetryOnBusy;
 pub use reconciler::Reconciler;
 pub use schema_registry::load_schema_registry_payloads;
 pub use snapshot::{
@@ -105,10 +102,8 @@ pub use snapshot::{
 };
 pub use stream_version::committed_stream_version;
 pub use vacuum::{incremental_vacuum, vacuum};
-pub use view_repository::{
-    Cmp, IndexedView, Order, Predicate, SqliteViewBackend, SqliteViewError, SqliteViewRepository,
-    Term, Value,
-};
+pub use view_queries::view_rows;
+pub use view_repository::{SqliteViewError, SqliteViewRepository};
 
 #[cfg(test)]
 mod tests {

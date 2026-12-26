@@ -10,20 +10,22 @@ use event_sorcery::{
 
 use crate::is_retryable_sqlite_busy;
 
-/// Marks a [`Reactor`] whose `react_with_context()` is safe to retry in
-/// full after a transient SQLite busy error.
+/// Wraps a [`Reactor`] to retry `react_with_context()` with exponential backoff
+/// when it fails with a transient SQLite busy error (`SQLITE_BUSY` /
+/// `SQLITE_BUSY_SNAPSHOT`).
 ///
 /// # Safety contract
 ///
-/// Implement this only if the whole delivery, including any `react_with_context()`
-/// override, performs exclusively SQLite writes, with no side effect preceding the write that would double-
-/// fire on retry: no HTTP/RPC calls, no `Store::send()` to another aggregate,
-/// no message-queue publish. `MaterializedView` does not need this -- it has its
-/// own internal retry already, covering both optimistic-lock conflicts and
-/// transient SQLite busy errors (see `MaterializedView::react`). Reactors that
-/// orchestrate across aggregates (e.g. the `RebalancingTrigger` example in
-/// `docs/cqrs.md`) must NOT implement this unless the downstream command
-/// handler is independently confirmed idempotent under re-invocation.
+/// Wrap a reactor in `RetryOnBusy` only if the whole delivery, including any
+/// `react_with_context()` override, performs exclusively SQLite writes, with no
+/// side effect preceding the write that would double-fire on retry: no HTTP/RPC
+/// calls, no `Store::send()` to another aggregate, no message-queue publish.
+/// `MaterializedView` does not need this -- it has its own internal retry
+/// already, covering both optimistic-lock conflicts and transient SQLite busy
+/// errors (see `MaterializedView::react`). Reactors that orchestrate across
+/// aggregates (e.g. the `RebalancingTrigger` example in `docs/cqrs.md`) must
+/// NOT be wrapped unless the downstream command handler is independently
+/// confirmed idempotent under re-invocation.
 ///
 /// If the first of several non-transactional statements commits and a later
 /// one hits `SQLITE_BUSY`, retrying repeats the already-committed statement.
@@ -31,14 +33,7 @@ use crate::is_retryable_sqlite_busy;
 /// or safe to replay. This applies to `react()` when using the default
 /// `react_with_context()` implementation.
 ///
-/// This is a marker trait: implementing it is a declaration, not a
-/// capability check the compiler can verify -- the burden of proof is on the
-/// implementor, the same as an `unsafe impl Send`. Unlike `Send`, though,
-/// this trait is not `unsafe`: implementors write a plain
-/// `impl IdempotentReactor for MyReactor {}` (see `docs/cqrs.md`), so treat
-/// the analogy as a discipline reminder, not a compiler guarantee.
-///
-/// # Latency tradeoff of wrapping this in `RetryOnBusy`
+/// # Latency tradeoff
 ///
 /// `CqrsFramework::execute_with_metadata` awaits every registered reactor's
 /// `dispatch()` synchronously before returning to the command caller, once per
@@ -46,13 +41,6 @@ use crate::is_retryable_sqlite_busy;
 /// SQLite's own busy wait, plus up to 4,270 ms of retry sleeps per event.
 /// The sleep budget is not a command timeout. Even writes to other streams
 /// in the same SQLite file can cause contention.
-pub trait IdempotentReactor: Reactor {}
-
-/// Wraps an [`IdempotentReactor`] to retry on transient SQLite busy errors.
-///
-/// Retries `react_with_context()` with exponential backoff when it fails with
-/// `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`. See [`IdempotentReactor`] for the
-/// safety contract that gates this, including the caller-latency tradeoff.
 pub struct RetryOnBusy<R> {
     /// Reactor whose complete, idempotent delivery is retried on SQLite busy errors.
     pub inner: R,
@@ -65,7 +53,7 @@ impl<R: Dependent> Dependent for RetryOnBusy<R> {
 #[async_trait]
 impl<R> Reactor for RetryOnBusy<R>
 where
-    R: IdempotentReactor,
+    R: Reactor,
     R::Error: 'static,
     <R::Dependencies as EntityList>::Event: Clone,
 {
@@ -320,13 +308,13 @@ mod tests {
     /// message, which makes thiserror return the wrapped field itself from
     /// `source()` so the existing walk can reach it.
     #[test]
-    fn is_retryable_sqlite_busy_true_for_projection_error_sqlx_variant() {
+    fn is_retryable_sqlite_busy_true_for_view_error_sqlx_variant() {
         let error = MaterializedViewError::<TestEntity>::Sqlx(sqlx_error_with_code("5"));
         assert!(is_retryable_sqlite_busy(&error));
     }
 
     #[test]
-    fn is_retryable_sqlite_busy_true_for_projection_error_persistence_variant() {
+    fn is_retryable_sqlite_busy_true_for_view_error_persistence_variant() {
         let boxed_sqlx_error: Box<dyn std::error::Error + Send + Sync + 'static> =
             Box::new(sqlx_error_with_code("517"));
         let error = MaterializedViewError::<TestEntity>::Persistence(
@@ -414,7 +402,7 @@ mod tests {
     /// Test reactor whose `react()` outcome is fully controlled: it can be
     /// configured to fail with a busy-classified error a fixed number of
     /// times before succeeding, or to always fail with a non-busy error.
-    /// Mirrors `ConflictingRepo`'s pattern in `projection.rs`.
+    /// Mirrors `ConflictingRepo`'s pattern in `view.rs`.
     struct FlakyReactor {
         remaining_busy_failures: AtomicU32,
         permanent_failure: bool,
@@ -450,8 +438,6 @@ mod tests {
             Ok(())
         }
     }
-
-    impl IdempotentReactor for FlakyReactor {}
 
     #[tokio::test]
     async fn retry_on_busy_retries_busy_classified_error_then_succeeds() {
@@ -502,8 +488,6 @@ mod tests {
             self.inner.react(event).await
         }
     }
-
-    impl IdempotentReactor for SequencedReactor {}
 
     #[tokio::test(start_paused = true)]
     async fn arc_and_busy_retries_preserve_persisted_delivery_context() {

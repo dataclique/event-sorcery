@@ -5,16 +5,17 @@ use cqrs_es::persist::{
     PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent, SerializedSnapshot,
 };
 use serde_json::Value;
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, Row};
+use std::num::NonZeroUsize;
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, JobSeed, JobSettlement,
-    JobSettlementFoldError, LeaseRenewal, PreparedJobRenewal, SnapshotUpdate, StreamIdentity,
-    plan_job_renewal, validate_expected_version,
+    ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError, EventPosition, JobId,
+    JobKind, JobPollOrder, JobSettlement, JobSettlementFoldError, LeaseRenewal, PendingJob,
+    PreparedJobRenewal, SnapshotUpdate, StreamIdentity, plan_job_renewal,
+    validate_expected_version,
 };
 
-use crate::UnknownCommitOutcome;
-use crate::committed_feed::{FeedAppend, storage_schema};
+use crate::{UnknownCommitOutcome, quote_identifier, storage_schema};
 
 /// Pool-backed PostgreSQL repository for the CQRS persistence contract.
 ///
@@ -37,7 +38,7 @@ pub(crate) fn storage_table(schema: &str, table: &str) -> String {
     if schema == "public" {
         return format!("public.{table}");
     }
-    let schema = indexed_query::quote_identifier(schema);
+    let schema = quote_identifier(schema);
     format!("{schema}.{table}")
 }
 
@@ -145,6 +146,179 @@ impl PostgresEventRepository {
         )
     }
 
+    /// Returns the highest globally visible event position below `pg_snapshot_xmin`.
+    pub async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
+        let mut connection = self.pool.acquire().await?;
+        let schema = storage_schema(&mut connection).await?;
+        let events_table = storage_table(&schema, "events");
+        let row: Option<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT txid::text, id FROM {events_table}
+             WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+             ORDER BY txid DESC, id DESC
+             LIMIT 1"
+        )))
+        .fetch_optional(&mut *connection)
+        .await?;
+
+        row.map(|(tx_text, id)| {
+            let tx: i64 = tx_text
+                .parse()
+                .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
+
+            EventPosition::from_storage(tx, id).ok_or_else(|| {
+                sqlx::Error::Protocol(format!("invalid event position ({tx}, {id})"))
+            })
+        })
+        .transpose()
+    }
+
+    /// Reads up to `limit` globally ordered events in `(after, through]` below `pg_snapshot_xmin`.
+    pub async fn read_events(
+        &self,
+        after: Option<EventPosition>,
+        through: EventPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
+        let storage = |position: EventPosition| {
+            position.into_storage().ok_or_else(|| {
+                sqlx::Error::Protocol(format!("invalid PostgreSQL event position {position:?}"))
+            })
+        };
+
+        let (after_tx, after_id) = after.map(storage).transpose()?.unwrap_or_default();
+        let (through_tx, through_id) = storage(through)?;
+        let bound =
+            i64::try_from(limit.get()).map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
+        let mut connection = self.pool.acquire().await?;
+        let schema = storage_schema(&mut connection).await?;
+        let events_table = storage_table(&schema, "events");
+
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT txid::text AS txid_text, id, aggregate_id, sequence, aggregate_type,
+                    event_type, event_version, payload, metadata
+             FROM {events_table}
+             WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+               AND (txid, id) > ($1::text::xid8, $2)
+               AND (txid, id) <= ($3::text::xid8, $4)
+             ORDER BY txid ASC, id ASC
+             LIMIT $5"
+        )))
+        .bind(after_tx.to_string())
+        .bind(after_id)
+        .bind(through_tx.to_string())
+        .bind(through_id)
+        .bind(bound)
+        .fetch_all(&mut *connection)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                let tx_text: String = row.try_get("txid_text")?;
+                let tx: i64 = tx_text
+                    .parse()
+                    .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
+
+                let id: i64 = row.try_get("id")?;
+                let position = EventPosition::from_storage(tx, id).ok_or_else(|| {
+                    sqlx::Error::Protocol(format!("invalid event position ({tx}, {id})"))
+                })?;
+
+                let sequence: i64 = row.try_get("sequence")?;
+                let sequence = usize::try_from(sequence)
+                    .map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
+
+                Ok((
+                    position,
+                    SerializedEvent::new(
+                        row.try_get("aggregate_id")?,
+                        sequence,
+                        row.try_get("aggregate_type")?,
+                        row.try_get("event_type")?,
+                        row.try_get("event_version")?,
+                        row.try_get("payload")?,
+                        row.try_get("metadata")?,
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) async fn poll_due_jobs(
+        &self,
+        kind: &JobKind,
+        now_ms: i64,
+        order: JobPollOrder<'_>,
+        limit: i64,
+    ) -> Result<Vec<JobId>, PostgresBackendError> {
+        use JobPollOrder::{ById, Oldest};
+
+        if limit <= 0 {
+            return Ok(vec![]);
+        }
+
+        let mut connection = self.pool.acquire().await?;
+        let schema = storage_schema(&mut connection).await?;
+        let queue = storage_table(&schema, "job_queue_projection");
+        let kind = kind.as_str();
+
+        let rows = match order {
+            Oldest => {
+                sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                    "SELECT view_id FROM {queue}
+                     WHERE kind = $1
+                       AND ((status = 'pending' AND run_at <= $2)
+                         OR (status = 'claimed' AND lease_until < $2))
+                     ORDER BY run_at ASC, view_id ASC
+                     LIMIT $3"
+                )))
+                .bind(kind)
+                .bind(now_ms)
+                .bind(limit)
+                .fetch_all(&mut *connection)
+                .await?
+            }
+            ById { after: None } => {
+                sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                    "SELECT view_id FROM {queue}
+                     WHERE kind = $1
+                       AND ((status = 'pending' AND run_at <= $2)
+                         OR (status = 'claimed' AND lease_until < $2))
+                     ORDER BY view_id ASC
+                     LIMIT $3"
+                )))
+                .bind(kind)
+                .bind(now_ms)
+                .bind(limit)
+                .fetch_all(&mut *connection)
+                .await?
+            }
+            ById {
+                after: Some(cursor),
+            } => {
+                sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                    "SELECT view_id FROM {queue}
+                     WHERE kind = $1
+                       AND view_id > $2
+                       AND ((status = 'pending' AND run_at <= $3)
+                         OR (status = 'claimed' AND lease_until < $3))
+                     ORDER BY view_id ASC
+                     LIMIT $4"
+                )))
+                .bind(kind)
+                .bind(cursor.to_string())
+                .bind(now_ms)
+                .bind(limit)
+                .fetch_all(&mut *connection)
+                .await?
+            }
+        };
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|view_id| JobId::from_stream_key(&view_id).ok())
+            .collect())
+    }
+
     pub(crate) async fn claim_job<Decide, Won>(
         &self,
         job_id: &str,
@@ -155,10 +329,7 @@ impl PostgresEventRepository {
         Won: Send,
     {
         let mut transaction = self.pool.begin().await?;
-        // Match settlement and recovery: feed fence, then queue table, then queue row.
         let schema = Box::pin(storage_schema(&mut transaction)).await?;
-        let mut feed =
-            FeedAppend::lock_in(&mut transaction, &schema, WriteContext::Ordinary).await?;
         let queue = storage_table(&schema, "job_queue_projection");
         // Rebuild takes its table lock before touching rows. Avoid a lock upgrade
         // after acquiring a row that rebuild may need to delete.
@@ -206,7 +377,6 @@ impl PostgresEventRepository {
         let append = append_events(
             &self.repository_for(&schema),
             &mut transaction,
-            feed.as_mut(),
             "job",
             std::slice::from_ref(&event),
         )
@@ -250,8 +420,6 @@ impl PostgresEventRepository {
         let mut transaction = self.pool.begin().await?;
 
         let schema = Box::pin(storage_schema(&mut transaction)).await?;
-        let mut feed =
-            FeedAppend::lock_in(&mut transaction, &schema, WriteContext::Ordinary).await?;
         let row = match lock_settlement_checkpoint(&mut transaction, &schema, job_id).await {
             Ok(row) => row,
             Err(error) => return Err(PersistenceError::from(error).into()),
@@ -295,7 +463,6 @@ impl PostgresEventRepository {
         append_events(
             &self.repository_for(&schema),
             &mut transaction,
-            feed.as_mut(),
             "job",
             std::slice::from_ref(&event),
         )
@@ -331,7 +498,7 @@ impl PostgresEventRepository {
     ///
     /// Returns typed persistence errors for invalid jobs, duplicate identities,
     /// and storage failures without committing a partial enqueue.
-    pub async fn enqueue(&self, job: JobSeed) -> Result<(), PersistenceError> {
+    pub async fn enqueue(&self, job: PendingJob) -> Result<(), PersistenceError> {
         Box::pin(self.commit(CommitRequest::for_job(job))).await?;
         Ok(())
     }
@@ -345,13 +512,10 @@ impl PostgresEventRepository {
         let schema = Box::pin(storage_schema(&mut transaction))
             .await
             .map_err(write_error)?;
-        let mut feed =
-            FeedAppend::lock_in(&mut transaction, &schema, WriteContext::Ordinary).await?;
         append_and_seed_job(
             &self.repository_for(&schema),
             &schema,
             &mut transaction,
-            feed.as_mut(),
             &event,
             || Ok(payload),
         )
@@ -386,8 +550,7 @@ impl PostgresEventRepository {
         } else {
             WriteContext::Ordinary
         };
-        let (mut transaction, schema, mut feed) =
-            Box::pin(begin_fenced_write(&self.pool, write_context)).await?;
+        let (mut transaction, schema) = Box::pin(begin_write(&self.pool, write_context)).await?;
         let events_table = storage_table(&schema, "events");
         let snapshots = storage_table(&schema, "snapshots");
         let locked_settlement = if let Some(settlement) = settlement {
@@ -444,15 +607,9 @@ impl PostgresEventRepository {
         };
 
         let repository = self.repository_for(&schema);
-        append_events(
-            &repository,
-            &mut transaction,
-            feed.as_mut(),
-            &aggregate_type,
-            events,
-        )
-        .await
-        .map_err(|error| write_context.adapter_error(error))?;
+        append_events(&repository, &mut transaction, &aggregate_type, events)
+            .await
+            .map_err(|error| write_context.adapter_error(error))?;
         if let Some(snapshot) = snapshot {
             let snapshot = snapshot.prepare(events)?;
             let previous = repository
@@ -472,7 +629,6 @@ impl PostgresEventRepository {
                 &repository,
                 &snapshots,
                 &mut transaction,
-                feed.as_ref(),
                 &aggregate_type,
                 &snapshot,
             )
@@ -485,15 +641,10 @@ impl PostgresEventRepository {
         }
 
         for job in jobs {
-            let event = job.event().map_err(EngineError::from)?;
-            append_and_seed_job(
-                &repository,
-                &schema,
-                &mut transaction,
-                feed.as_mut(),
-                &event,
-                || Ok(job.queue_payload().map_err(EngineError::from)?),
-            )
+            let event = job.event()?;
+            append_and_seed_job(&repository, &schema, &mut transaction, &event, move || {
+                Ok(job.queue_payload()?)
+            })
             .await?;
         }
 
@@ -506,34 +657,10 @@ impl PostgresEventRepository {
     }
 }
 
-async fn begin_fenced_write(
+async fn begin_write(
     pool: &sqlx::PgPool,
     context: WriteContext,
-) -> Result<
-    (
-        sqlx::Transaction<'static, sqlx::Postgres>,
-        String,
-        Option<FeedAppend>,
-    ),
-    PersistenceError,
-> {
-    // The anchor serializes active writers. A snapshot taken before waiting for it
-    // would be stale as soon as the preceding writer commits.
-    let mut transaction = pool.begin().await.map_err(EngineError::from)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *transaction)
-        .await
-        .map_err(EngineError::from)?;
-    let schema = Box::pin(storage_schema(&mut transaction))
-        .await
-        .map_err(|error| context.persistence_error(error))?;
-    if let Some(feed) = FeedAppend::lock_in(&mut transaction, &schema, context).await? {
-        return Ok((transaction, schema, Some(feed)));
-    }
-
-    // Unmarked stores have no anchor. Start over before any domain writes and
-    // resolve both schema and feed state again in the serializable transaction.
-    transaction.rollback().await.map_err(EngineError::from)?;
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, String), PersistenceError> {
     let mut transaction = pool.begin().await.map_err(EngineError::from)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         .execute(&mut *transaction)
@@ -542,51 +669,31 @@ async fn begin_fenced_write(
     let schema = Box::pin(storage_schema(&mut transaction))
         .await
         .map_err(|error| context.persistence_error(error))?;
-    let feed = FeedAppend::lock_in(&mut transaction, &schema, context).await?;
-    Ok((transaction, schema, feed))
+    Ok((transaction, schema))
 }
 
 async fn persist_snapshot(
     repository: &postgres_es::PostgresEventRepository,
     snapshots: &str,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    feed: Option<&FeedAppend>,
     aggregate_type: &str,
     snapshot: &SerializedSnapshot,
 ) -> Result<(), PersistenceError> {
-    if feed.is_some() {
-        let sequence = i64::try_from(snapshot.current_sequence).map_err(EngineError::from)?;
-        let version = i64::try_from(snapshot.current_snapshot).map_err(EngineError::from)?;
-        let rows: i64 =
-            sqlx::query_scalar("SELECT public.write_committed_snapshot($1, $2, $3, $4, $5)")
-                .bind(aggregate_type)
-                .bind(&snapshot.aggregate_id)
-                .bind(sequence)
-                .bind(version)
-                .bind(&snapshot.aggregate)
-                .fetch_one(&mut **transaction)
-                .await
-                .map_err(|error| PersistenceError::UnknownError(Box::new(error)))?;
-        if rows != 1 {
-            return Err(EngineError::OptimisticLock.into());
-        }
-    } else {
-        let rows = repository
-            .persist_snapshot_in(transaction, aggregate_type, snapshot)
-            .await?;
-        if rows != 1 {
-            return Err(EngineError::OptimisticLock.into());
-        }
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {snapshots} SET timestamp = CURRENT_TIMESTAMP \
-                WHERE aggregate_type = $1 AND aggregate_id = $2",
-        )))
-        .bind(aggregate_type)
-        .bind(&snapshot.aggregate_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(|error| PersistenceError::UnknownError(Box::new(error)))?;
+    let rows = repository
+        .persist_snapshot_in(transaction, aggregate_type, snapshot)
+        .await?;
+    if rows != 1 {
+        return Err(EngineError::OptimisticLock.into());
     }
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {snapshots} SET timestamp = CURRENT_TIMESTAMP \
+            WHERE aggregate_type = $1 AND aggregate_id = $2",
+    )))
+    .bind(aggregate_type)
+    .bind(&snapshot.aggregate_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| PersistenceError::UnknownError(Box::new(error)))?;
     Ok(())
 }
 
@@ -684,19 +791,12 @@ struct QueueSeedRowCount(u64);
 pub(crate) async fn append_events(
     repository: &postgres_es::PostgresEventRepository,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    feed: Option<&mut FeedAppend>,
     aggregate_type: &str,
     events: &[SerializedEvent],
 ) -> Result<(), PersistenceError> {
-    if let Some(feed) = feed {
-        for event in events {
-            feed.append(transaction, event).await?;
-        }
-    } else {
-        repository
-            .append_serialized_events_in(transaction, aggregate_type, events)
-            .await?;
-    }
+    repository
+        .append_serialized_events_in(transaction, aggregate_type, events)
+        .await?;
     Ok(())
 }
 
@@ -704,14 +804,12 @@ async fn append_and_seed_job(
     repository: &postgres_es::PostgresEventRepository,
     schema: &str,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    feed: Option<&mut FeedAppend>,
     event: &SerializedEvent,
     encode_queue_payload: impl FnOnce() -> Result<String, PersistenceError> + Send,
 ) -> Result<(), PersistenceError> {
     append_events(
         repository,
         transaction,
-        feed,
         &event.aggregate_type,
         std::slice::from_ref(event),
     )
@@ -766,12 +864,12 @@ pub(crate) fn adapter_error(error: PersistenceError) -> PersistenceError {
     WriteContext::Ordinary.adapter_error(error)
 }
 
-pub(crate) fn write_error(error: sqlx::Error) -> EngineError {
+fn write_error(error: sqlx::Error) -> EngineError {
     WriteContext::Ordinary.sql_error(error)
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum WriteContext {
+enum WriteContext {
     Ordinary,
     Settlement,
 }
@@ -787,7 +885,7 @@ impl WriteContext {
         }
     }
 
-    pub(crate) fn persistence_error(self, error: sqlx::Error) -> PersistenceError {
+    fn persistence_error(self, error: sqlx::Error) -> PersistenceError {
         use WriteContext::{Ordinary, Settlement};
 
         match (self, self.sql_error(error)) {
@@ -843,19 +941,99 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use std::collections::HashMap;
     use std::convert::Infallible;
+    use std::num::NonZeroUsize;
     use std::time::Duration;
     use tokio::time::timeout;
 
     use event_sorcery::{
         CompactionPolicy, Effect, EventBackend, EventSourced, JobClaimResult, JobId, JobKind,
-        JobLeaseResult, JobRuntime, JobSeed, JobSettlementResult, Never, Nil, PersistenceBackend,
+        JobLeaseResult, JobRuntime, JobSettlementResult, Never, Nil, PersistenceBackend,
         SchemaRegistryWriter, SchemaTarget, StoreBuilder, WorkerName, buffer_pending_job,
-        find_recovered_jobs, plan_test_claim, recover_job_queue_row, with_pending_jobs,
+        pending_job, plan_test_claim, recover_job_queue_row, with_pending_jobs,
     };
-    use indexed_query::{Cmp, Predicate, Term, Value as IndexedValue};
 
     use super::{MIGRATOR, PostgresEventRepository};
     use crate::PostgresBackend;
+
+    #[sqlx::test(migrations = false)]
+    async fn an_older_open_transaction_holds_back_the_visible_event_head(pool: PgPool) {
+        apply_migrations(&pool).await;
+        let repository = PostgresEventRepository { pool: pool.clone() };
+        let mut older = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *older)
+            .await
+            .unwrap();
+
+        let id = JobId::new();
+        repository
+            .enqueue(pending_job(id.clone(), "note", json!({}), 0))
+            .await
+            .unwrap();
+        assert_eq!(repository.event_head().await.unwrap(), None);
+
+        older.rollback().await.unwrap();
+        let head = repository.event_head().await.unwrap().unwrap();
+        let page = repository
+            .read_events(None, head, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0, head);
+        assert_eq!(page[0].1.aggregate_id, id.to_string());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn event_pages_exclude_later_commits_and_the_resume_position(pool: PgPool) {
+        apply_migrations(&pool).await;
+        let repository = PostgresEventRepository { pool };
+        assert_eq!(repository.event_head().await.unwrap(), None);
+        let first = JobId::new();
+        let second = JobId::new();
+        for id in [first.clone(), second.clone()] {
+            repository
+                .enqueue(pending_job(id, "note", json!({}), 0))
+                .await
+                .unwrap();
+        }
+
+        let head = repository.event_head().await.unwrap().unwrap();
+        repository
+            .enqueue(pending_job(JobId::new(), "later", json!({}), 0))
+            .await
+            .unwrap();
+        let page = repository
+            .read_events(None, head, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].1.aggregate_id, first.to_string());
+
+        let rest = repository
+            .read_events(Some(page[0].0), head, NonZeroUsize::new(4).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].0, head);
+        assert_eq!(rest[0].1.aggregate_id, second.to_string());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn invalid_position_is_not_a_missing_checkpoint(pool: PgPool) {
+        apply_migrations(&pool).await;
+        let repository = PostgresEventRepository { pool };
+        let head = event_sorcery::EventPosition::from_storage(1, 1).unwrap();
+        let cursor = event_sorcery::EventPosition {
+            tx: u64::MAX,
+            ..head
+        };
+
+        let result = repository
+            .read_events(Some(cursor), head, NonZeroUsize::MIN)
+            .await;
+        assert!(matches!(result, Err(sqlx::Error::Protocol(_))));
+    }
 
     #[derive(Default, Debug, Clone, Serialize, Deserialize)]
     struct RecordedValues {
@@ -1075,15 +1253,6 @@ mod tests {
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>()
         );
-        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let mut activation = pool.begin().await.unwrap();
-        crate::committed_feed::activate_fresh_feed(&mut activation)
-            .await
-            .unwrap();
-        activation.commit().await.unwrap();
         let store = StoreBuilder::<RecordedValues, PostgresBackend>::with_backend(backend)
             .build()
             .await
@@ -1110,7 +1279,7 @@ mod tests {
         };
         let job = JobId::new();
         repository
-            .enqueue(JobSeed::new(job.clone(), "tenant-job", json!({}), 0))
+            .enqueue(pending_job(job.clone(), "tenant-job", json!({}), 0))
             .await
             .unwrap();
         let version: i64 = sqlx::query_scalar(
@@ -1121,12 +1290,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(version, 1);
-        let public_entries: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM public.committed_events")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(public_entries, 0);
         tenant.close().await;
     }
 
@@ -1708,14 +1871,6 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn snapshot_mid_batch_reloads_every_committed_event(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
-        sqlx::raw_sql(
-            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
-             INSERT INTO committed_feed_anchor (generation)
-                 SELECT generation FROM committed_feed_lifecycle;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(repository, 2);
         let context = store.load_aggregate("stream").await.unwrap();
@@ -1726,13 +1881,6 @@ mod tests {
             })
             .collect();
         store.commit(events, context, HashMap::new()).await.unwrap();
-        let references: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT sequence, position, predecessor FROM committed_events ORDER BY position",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(references, [(1, 1, None), (2, 2, Some(1)), (3, 3, Some(2))]);
         let repository = PostgresEventRepository { pool };
         let persisted = repository
             .get_events::<RecordedValues>("stream")
@@ -1848,14 +1996,6 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn dispatched_job_and_snapshot_commit_with_the_domain_event(pool: PgPool) {
         MIGRATOR.run(&pool).await.unwrap();
-        sqlx::raw_sql(
-            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
-             INSERT INTO committed_feed_anchor (generation)
-                 SELECT generation FROM committed_feed_lifecycle;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let store = PersistedEventStore::<_, RecordedValues>::new_snapshot_store(repository, 1);
@@ -1923,19 +2063,17 @@ mod tests {
             payload["Live"]["Pending"]["run_at"]
         );
 
-        let references: Vec<(String, String, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT aggregate_type, aggregate_id, position, predecessor
-             FROM committed_events ORDER BY position",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+        let ordered: Vec<(String, String)> =
+            sqlx::query_as("SELECT aggregate_type, aggregate_id FROM events ORDER BY txid, id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
 
         assert_eq!(
-            references,
+            ordered,
             [
-                ("RecordedValues".into(), "stream".into(), 1, None),
-                ("job".into(), job_id.to_string(), 2, Some(1)),
+                ("RecordedValues".into(), "stream".into()),
+                ("job".into(), job_id.to_string()),
             ]
         );
     }
@@ -2108,7 +2246,7 @@ mod tests {
         let pending = tokio::spawn(async move {
             let repository = PostgresEventRepository { pool: writer_pool };
             repository
-                .enqueue(JobSeed::new(
+                .enqueue(pending_job(
                     pending_id,
                     "cancel-probe",
                     json!({"value": "work"}),
@@ -2172,7 +2310,7 @@ mod tests {
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let error = repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "rollback-probe",
                 json!({"value": "work"}),
@@ -2210,7 +2348,7 @@ mod tests {
         let job_id = JobId::new();
         let job_key = job_id.to_string();
         let run_at = 1_700_000_000_000;
-        let seed = JobSeed::new(job_id.clone(), "standalone", json!({}), run_at);
+        let seed = pending_job(job_id.clone(), "standalone", json!({}), run_at);
         backend
             .enqueue(seed.event().unwrap(), seed.queue_payload().unwrap())
             .await
@@ -2432,24 +2570,16 @@ mod tests {
         );
     }
 
-    async fn provision_feed_fixture(pool: &PgPool) {
+    async fn apply_migrations(pool: &PgPool) {
         MIGRATOR.run(pool).await.unwrap();
-        sqlx::raw_sql(
-            "INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
-             INSERT INTO committed_feed_anchor (generation)
-                 SELECT generation FROM committed_feed_lifecycle;",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
     }
 
     #[sqlx::test(migrations = false)]
     async fn encoded_enqueue_commits_event_and_seed_together(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job_id = JobId::new();
-        let seed = JobSeed::new(
+        let seed = pending_job(
             job_id.clone(),
             "standalone",
             json!({"value": 1}),
@@ -2482,10 +2612,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 0);
-        assert!(matches!(
-            repository.committed_head().await.unwrap(),
-            event_sorcery::CommittedHead::Empty { .. }
-        ));
         sqlx::query("ALTER TABLE job_queue_projection DROP CONSTRAINT reject_encoded_seed")
             .execute(&pool)
             .await
@@ -2514,95 +2640,33 @@ mod tests {
         repository: &PostgresEventRepository,
         job_key: &str,
     ) -> Vec<(usize, String)> {
-        let event_sorcery::CommittedHead::At(head) = repository.committed_head().await.unwrap()
-        else {
-            panic!("expected a nonempty committed feed");
-        };
-        let references = repository
-            .read_committed(None, head, std::num::NonZeroUsize::new(8).unwrap())
-            .await
-            .unwrap();
-        let mut events = Vec::new();
-        for reference in references {
-            assert_eq!(reference.stream.aggregate_type, "job");
-            assert_eq!(reference.stream.aggregate_id, job_key);
-            let envelope = repository.load_committed(&reference).await.unwrap();
-            events.push((envelope.sequence, envelope.event_type));
-        }
-        events
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn claim_waits_for_the_feed_before_locking_the_queue(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
-        let claimant = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(pool.connect_options().as_ref().clone())
-            .await
-            .unwrap();
-        let claimant_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&claimant)
-            .await
-            .unwrap();
-        let repository = PostgresEventRepository { pool: claimant };
-        let job = JobId::new();
-        repository
-            .enqueue(JobSeed::new(job.clone(), "fixture", json!({}), 0))
-            .await
-            .unwrap();
-        let job_key = job.to_string();
-        let mut holder = pool.begin().await.unwrap();
-        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *holder)
-            .await
-            .unwrap();
-        sqlx::query("SELECT singleton FROM committed_feed_lifecycle FOR UPDATE")
-            .execute(&mut *holder)
-            .await
-            .unwrap();
-
-        let (outcome, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                Box::pin(repository.claim_job(&job_key, |read| {
-                    plan_test_claim(&job, read, 0, 1_000, 2)
-                })),
-                async {
-                    wait_for_blocker(
-                        &pool,
-                        claimant_pid,
-                        holder_pid,
-                        "%public.lock_committed_feed()%",
-                    )
-                    .await;
-                    // A queue lock acquired before waiting for the feed would block this.
-                    sqlx::query(
-                        "LOCK TABLE job_queue_projection IN SHARE ROW EXCLUSIVE MODE NOWAIT",
-                    )
-                    .execute(&mut *holder)
-                    .await
-                    .unwrap();
-                    holder.rollback().await.unwrap();
-                }
-            )
-        })
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT sequence, event_type
+             FROM events
+             WHERE aggregate_type = 'job' AND aggregate_id = $1
+             ORDER BY txid ASC, id ASC",
+        )
+        .bind(job_key)
+        .fetch_all(&repository.pool)
         .await
         .unwrap();
-        assert!(matches!(
-            outcome.unwrap(),
-            event_sorcery::ClaimOutcome::Won(2)
-        ));
+
+        rows.into_iter()
+            .map(|(sequence, event_type)| (usize::try_from(sequence).unwrap(), event_type))
+            .collect()
     }
 
     #[sqlx::test(migrations = false)]
     async fn direct_job_commits_distinguish_rejection_from_disconnect(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job = JobId::new();
         let job_key = job.to_string();
         let run_at = 1_700_000_000_000;
-        let seed = JobSeed::new(job.clone(), "fixture", json!({}), run_at);
-        let enqueue =
-            || repository.enqueue_encoded(seed.event().unwrap(), seed.queue_payload().unwrap());
+        let seed = pending_job(job.clone(), "fixture", json!({}), run_at);
+        let event = seed.event().unwrap();
+        let queue_payload = seed.queue_payload().unwrap();
+        let enqueue = || repository.enqueue_encoded(event.clone(), queue_payload.clone());
         let claim = || {
             repository.claim_job(&job_key, |read| {
                 plan_test_claim(&job, read, run_at, 1_000, 2)
@@ -2662,15 +2726,15 @@ mod tests {
                     }
                 };
                 assert_eq!(unknown, disconnect);
-                let counts: (i64, i64, i64) = sqlx::query_as(
-                    "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM committed_events),
+                let counts: (i64, i64) = sqlx::query_as(
+                    "SELECT (SELECT count(*) FROM events),
                             (SELECT COALESCE(max(version), 0) FROM job_queue_projection)",
                 )
                 .fetch_one(&pool)
                 .await
                 .unwrap();
                 let original = i64::from(claiming);
-                assert_eq!(counts, (original, original, original));
+                assert_eq!(counts, (original, original));
                 sqlx::query("DROP TRIGGER fail_job_commit ON events")
                     .execute(&pool)
                     .await
@@ -2704,8 +2768,8 @@ mod tests {
         .await
         .unwrap();
         let repository = PostgresEventRepository { pool: pool.clone() };
-        let encoded = JobSeed::new(JobId::new(), "fixture", json!({}), 0);
-        let standalone = JobSeed::new(JobId::new(), "fixture", json!({}), 0);
+        let encoded = pending_job(JobId::new(), "fixture", json!({}), 0);
+        let standalone = pending_job(JobId::new(), "fixture", json!({}), 0);
         for result in [
             repository
                 .enqueue_encoded(encoded.event().unwrap(), encoded.queue_payload().unwrap())
@@ -2735,7 +2799,7 @@ mod tests {
         let repository = PostgresEventRepository { pool: pool.clone() };
         let backend = PostgresBackend { pool: pool.clone() };
         repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "standalone",
                 json!({"value": "first"}),
@@ -2855,7 +2919,7 @@ mod tests {
         let run_at = 1_700_000_000_000_i64;
         let lease_until_ms = run_at + 10_000;
         PostgresEventRepository { pool: pool.clone() }
-            .enqueue(JobSeed::new(job_id, "standalone", json!({}), run_at))
+            .enqueue(pending_job(job_id, "standalone", json!({}), run_at))
             .await
             .unwrap();
 
@@ -2995,7 +3059,7 @@ mod tests {
         let job_id = JobId::new();
         let job_key = job_id.to_string();
         repository
-            .enqueue(JobSeed::new(job_id, "standalone", json!({}), run_at))
+            .enqueue(pending_job(job_id, "standalone", json!({}), run_at))
             .await
             .unwrap();
 
@@ -3300,7 +3364,7 @@ mod tests {
         use event_sorcery::ClaimOutcome::{Abandoned, Skip, Won};
         use event_sorcery::LeaseRenewal::{Held, Lost};
 
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let repository = PostgresEventRepository { pool: pool.clone() };
         let job_id = JobId::new();
         let job_key = job_id.to_string();
@@ -3308,12 +3372,7 @@ mod tests {
         let lease_ms = 1_000;
         let max_claims = 2;
         repository
-            .enqueue(JobSeed::new(
-                job_id.clone(),
-                "standalone",
-                json!({}),
-                run_at,
-            ))
+            .enqueue(pending_job(job_id.clone(), "standalone", json!({}), run_at))
             .await
             .unwrap();
 
@@ -3414,7 +3473,7 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn staged_queue_rebuild_restores_the_renewed_lease(pool: PgPool) {
-        provision_feed_fixture(&pool).await;
+        apply_migrations(&pool).await;
         let backend = PostgresBackend { pool: pool.clone() };
         let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let job = JobId::new();
@@ -3434,7 +3493,7 @@ mod tests {
             JobLeaseResult::Held
         );
 
-        SchemaRegistryWriter::new(backend.event_repo(CompactionPolicy::Retain))
+        SchemaRegistryWriter::new(backend.persistence_repo(CompactionPolicy::Retain))
             .record(&SchemaTarget::new("job", 2, CompactionPolicy::Retain))
             .await
             .unwrap();
@@ -3472,7 +3531,7 @@ mod tests {
 
         drop(runtime);
 
-        SchemaRegistryWriter::new(backend.event_repo(CompactionPolicy::Retain))
+        SchemaRegistryWriter::new(backend.persistence_repo(CompactionPolicy::Retain))
             .record(&SchemaTarget::new("job", 2, CompactionPolicy::Retain))
             .await
             .unwrap();
@@ -3522,7 +3581,7 @@ mod tests {
         let renewed_deadline = run_at + 20_000;
         let payload = json!({"value": "first"});
         repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "standalone",
                 payload.clone(),
@@ -3606,7 +3665,7 @@ mod tests {
         ] {
             let decoy = JobId::new();
             repository
-                .enqueue(JobSeed::new(
+                .enqueue(pending_job(
                     decoy.clone(),
                     "standalone",
                     payload.clone(),
@@ -3644,29 +3703,18 @@ mod tests {
             }
         }
 
-        let predicate = Predicate {
-            any_of: vec![vec![
-                Term {
-                    column: "status".to_string(),
-                    cmp: Cmp::Eq,
-                    value: Some(IndexedValue::Text("claimed".to_string())),
-                },
-                Term {
-                    column: "run_at".to_string(),
-                    cmp: Cmp::Eq,
-                    value: Some(IndexedValue::Int(run_at)),
-                },
-                Term {
-                    column: "lease_until".to_string(),
-                    cmp: Cmp::Eq,
-                    value: Some(IndexedValue::Int(audit_deadline)),
-                },
-            ]],
-        };
-        assert_eq!(
-            find_recovered_jobs(&backend, &predicate).await.unwrap(),
-            [job_id.to_string()]
-        );
+        let recovered: Vec<String> = sqlx::query_scalar(
+            "SELECT view_id FROM job_queue_projection
+             WHERE status = 'claimed' AND run_at = $1 AND lease_until = $2
+             ORDER BY view_id",
+        )
+        .bind(run_at)
+        .bind(audit_deadline)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(recovered, [job_id.to_string()]);
     }
 
     #[sqlx::test(migrations = false)]
@@ -3716,7 +3764,7 @@ mod tests {
         ] {
             let job_id = JobId::new();
             repository
-                .enqueue(JobSeed::new(
+                .enqueue(pending_job(
                     job_id.clone(),
                     "standalone",
                     json!({"value": "original"}),
@@ -3792,12 +3840,7 @@ mod tests {
         let run_at = 1_700_000_000_000_i64;
         let lease_ms = 1_000;
         repository
-            .enqueue(JobSeed::new(
-                job_id.clone(),
-                "standalone",
-                json!({}),
-                run_at,
-            ))
+            .enqueue(pending_job(job_id.clone(), "standalone", json!({}), run_at))
             .await
             .unwrap();
         assert_eq!(
@@ -3872,7 +3915,7 @@ mod tests {
         let job_id = JobId::new();
         let run_at = 1_700_000_000_000_i64;
         repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "standalone",
                 json!({"value": 1}),
@@ -3908,7 +3951,7 @@ mod tests {
         assert!(matches!(
             error,
             event_sorcery::RecoveredJobQueryError::Reconcile(
-                event_sorcery::ReconcileError::Aggregate(_)
+                event_sorcery::ReconcileError::Aggregate { .. }
             )
         ));
         assert!(
@@ -3945,7 +3988,7 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let job_id = JobId::new();
         PostgresEventRepository { pool: pool.clone() }
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "standalone",
                 json!({"value": 1}),
@@ -4051,7 +4094,7 @@ mod tests {
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
         repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "standalone",
                 json!({"value": "first"}),
@@ -4060,7 +4103,7 @@ mod tests {
             .await
             .unwrap();
         let error = repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "standalone",
                 json!({"value": "replacement"}),
@@ -4237,9 +4280,6 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         sqlx::raw_sql(
             r"
-            INSERT INTO committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
-            INSERT INTO committed_feed_anchor (generation)
-                SELECT generation FROM committed_feed_lifecycle;
             CREATE SEQUENCE commit_attempts;
             CREATE FUNCTION disconnect_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -4277,11 +4317,12 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(attempts, (1, true));
-        let reader = PostgresEventRepository { pool: pool.clone() };
-        assert!(matches!(
-            reader.committed_head().await.unwrap(),
-            event_sorcery::CommittedHead::Empty { .. }
-        ));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(count, 0);
 
         sqlx::query("DROP TRIGGER disconnect_commit ON events")
             .execute(&pool)
@@ -4292,21 +4333,21 @@ mod tests {
         let competing = CqrsFramework::new(store, vec![], None);
         competing.execute("stream", "value".into()).await.unwrap();
 
-        let event_sorcery::CommittedHead::At(head) = reader.committed_head().await.unwrap() else {
-            panic!("expected the competing writer to advance the feed");
-        };
-        let page = reader
-            .read_committed(None, head, std::num::NonZeroUsize::new(2).unwrap())
-            .await
-            .unwrap();
-        let [reference] = page.as_slice() else {
-            panic!("expected only the competing writer's reference");
-        };
-        assert_eq!(reference.position, head);
-        let envelope = reader.load_committed(reference).await.unwrap();
-        assert_eq!(envelope.aggregate_id, "stream");
-        assert_eq!(envelope.sequence, 1);
-        assert_eq!(envelope.payload, json!({"Recorded": {"value": "value"}}));
+        let rows: Vec<(String, i64, Value)> = sqlx::query_as(
+            "SELECT aggregate_id, sequence, payload FROM events ORDER BY txid ASC, id ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rows,
+            [(
+                "stream".to_owned(),
+                1,
+                json!({"Recorded": {"value": "value"}})
+            )]
+        );
 
         let repository = PostgresEventRepository { pool };
         let events = repository
@@ -4360,7 +4401,7 @@ mod tests {
         let retained = JobId::new();
         let rejected = JobId::new();
         repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 retained.clone(),
                 "unique-kind",
                 json!({"value": "retained"}),
@@ -4374,7 +4415,7 @@ mod tests {
             .unwrap();
 
         let error = repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 rejected.clone(),
                 "unique-kind",
                 json!({"value": "rejected"}),
@@ -4426,7 +4467,7 @@ mod tests {
         let job_id = JobId::new();
         let repository = PostgresEventRepository { pool: pool.clone() };
         let error = repository
-            .enqueue(JobSeed::new(
+            .enqueue(pending_job(
                 job_id.clone(),
                 "standalone",
                 json!({"value": "work"}),

@@ -4,6 +4,7 @@ CREATE TABLE public.projection_configuration (
     inputs JSONB NOT NULL
 );
 
+-- Trigger function that aborts any attempt to modify or remove saved projection configurations.
 CREATE FUNCTION public.reject_projection_configuration_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -12,6 +13,7 @@ BEGIN
 END;
 $$;
 
+-- Enforces immutability of recorded projection configuration revisions across all mutations.
 CREATE TRIGGER projection_configuration_immutable
 BEFORE UPDATE OR DELETE OR TRUNCATE ON public.projection_configuration
 FOR EACH STATEMENT EXECUTE FUNCTION public.reject_projection_configuration_mutation();

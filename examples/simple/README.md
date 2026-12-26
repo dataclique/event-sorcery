@@ -29,7 +29,7 @@ without changing the example's domain code.
 | Domain error with `thiserror`                             | `SupportTicketError`                       |
 | `type Materialized = Table` + `MATERIALIZED_VIEW = Table` | trait consts                               |
 | Typed durable jobs: `type Jobs = jobs![...]`              | `NotifyClosed`, the `Close` handler        |
-| `impl Job` + a supervised worker via the macro            | `NotifyClosed`, `build_supervised_worker!` |
+| `impl Job` + a supervised worker via the macro            | `NotifyClosed`, `worker!` |
 | View-table SQL with a generated column                    | `migrations/*_support_ticket_view.sql`     |
 | `StoreBuilder::build()` returning a tuple                 | `main.rs`                                  |
 | `MaterializedView::load` and `filter`                     | `main.rs`                                  |

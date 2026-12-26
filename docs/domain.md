@@ -31,8 +31,8 @@ storage and execution guarantees.
 - **Event store**: the authoritative history in the SQLite or PostgreSQL
   `events` table. The sequence orders events within one stream. Comparing
   sequence numbers from different streams does not establish commit order.
-- **Persistence backend**: `PersistenceBackend` supplies repository access and
-  explicit library storage setup. `EventBackend` also supports durable jobs. The
+- **Persistence backend**: `EventBackend` supplies repository access and
+  explicit library storage setup. `PersistenceBackend` extends it with durable jobs. The
   native adapters are `sqlite-es` and `postgr-es`.
 - **Store**: `Store<Entity, Backend>` sends commands to typed IDs.
   `StoreBuilder` connects the backend, materialized view and reactors at
@@ -55,7 +55,7 @@ storage and execution guarantees.
   the separate multi-aggregate design.
 - **Materialized view**: `MaterializedView<Entity, Backend>` stores one entity's
   state per ID. Native Rust stores support this on SQLite and PostgreSQL. The C
-  ABI uses SQLite. `ViewBackend` supplies the underlying view repository.
+  ABI uses SQLite. `EventBackend` supplies the underlying view repository.
 - **View table**: an application-owned table for derived state. Use snake case
   and the `_projection` suffix, or `_view` for a simple materialized view.
   Declare it with `type Materialized = Table` and, for example,

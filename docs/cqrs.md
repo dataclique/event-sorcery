@@ -66,7 +66,7 @@ const COMPACTION_POLICY: CompactionPolicy = CompactionPolicy::Retain;
 Choose `sqlite_es::SqliteBackend` or `postgr_es::PostgresBackend` and supply its
 SQLx pool. For file-backed SQLite, use
 [WAL, full synchronous writes and a busy timeout of at least five seconds](../crates/sqlite-es/README.md#storage-setup).
-Prepare library storage with `PersistenceBackend::bootstrap_persistence` or the
+Prepare library storage with `EventBackend::bootstrap_persistence` or the
 adapter's complete migration set. Applications supply their own view tables.
 Build one store per entity type at startup and share it. Only the reactors
 attached to the store handling a command see that dispatch.
@@ -229,7 +229,7 @@ before building each participating store. The
 committed events; its effects are not part of the originating commit.
 
 A retry can repeat a successful earlier effect. Use `sqlite_es::RetryOnBusy`
-only for an `IdempotentReactor`. The
+only for an idempotent reactor. The
 [SQLite busy-retry notes](sqlx.md#sqlite_busy-vs-sqlite_busy_snapshot) explain
 which errors qualify. If a command and a job must commit together, use dispatch
 rather than enqueueing from a reactor.
@@ -314,10 +314,9 @@ field so materialized views rebuild with the new shape.
 When an event structure changes incompatibly and a default would be misleading,
 use `cqrs_es::persist::EventUpcaster` (such as `SemanticVersionEventUpcaster`)
 to transform old payloads at load time and bump `DomainEvent::event_version()`
-for newly emitted events. `StoreBuilder` does not register `EventUpcaster`s
-directly: register them via `DependencyDecoder::new` with
-`ScopedUpcaster::for_entity` for deterministic multi-aggregate projections, or
-directly on `cqrs_es::persist::PersistedEventStore::with_upcasters`.
+for newly emitted events. `StoreBuilder` does not register `EventUpcaster`s directly: pass ordered
+`Box<dyn EventUpcaster>` values to deterministic multi-aggregate projections, or
+register them on `cqrs_es::persist::PersistedEventStore::with_upcasters`.
 
 ## Testing
 

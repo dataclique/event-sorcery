@@ -188,30 +188,34 @@ reconstructible from durable inputs: required observations, adjustments and
 configuration must be recorded, and required history must survive compaction.
 Ordinary effectful reactors MUST NOT be replayed during reconstruction.
 
-### Committed-event reader
+### Committed event feed
 
-#### Reader interface
+#### Feed read contract
+
+The following signatures specify the required committed-feed contract, not
+methods available in the current release. `EventBackend` currently exposes
+`event_head` and `read_events` over `EventPosition`. Those methods do not
+provide generation-scoped references or detect missing history.
 
 ```rust,ignore
-pub trait CommittedEventReader {
-    /// Backend-specific storage failure, preserved as a source error.
-    type Error: std::error::Error + Send + Sync + 'static;
+pub trait PersistenceBackend: Clone + Send + Sync + 'static {
+    // ... repository, bootstrap, and reconciliation methods ...
 
     fn committed_head(
         &self,
-    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<Self::Error>>> + Send;
+    ) -> impl Future<Output = Result<CommittedHead, CommittedReadError<sqlx::Error>>> + Send;
 
     fn read_committed(
         &self,
         after: Option<CommittedPosition>,
         through: CommittedPosition,
         limit: NonZeroUsize,
-    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<Self::Error>>> + Send;
+    ) -> impl Future<Output = Result<Vec<CommittedEventRef>, CommittedReadError<sqlx::Error>>> + Send;
 
     fn load_committed(
         &self,
         reference: &CommittedEventRef,
-    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<Self::Error>>> + Send;
+    ) -> impl Future<Output = Result<SerializedEvent, CommittedReadError<sqlx::Error>>> + Send;
 }
 
 #[non_exhaustive]
@@ -267,8 +271,7 @@ pub enum HistoryFault {
 }
 ```
 
-The types and signatures above are the Rust contract, not new backend code in
-this delivery. `FeedGeneration` is an opaque, durably stored UUID. A position is
+`FeedGeneration` is an opaque, durably stored UUID. A position is
 generation-scoped, persistable and comparable for equality; callers cannot
 construct one from an offset or use arithmetic to infer coverage. Its storage
 number is positive and bounded by `i64::MAX` on both backends. Check all numeric
@@ -276,6 +279,8 @@ conversions, including the page limit; reject out-of-range values without
 truncation. Use the existing `StreamIdentity` and `SerializedEvent`. Typed
 history faults identify the location of the failed check. `EnvelopeDecodeError`
 is a typed wrapper for the validation or decoding cause, not a string message.
+Backends that have not activated a committed feed return
+`CommittedReadError::Inactive`.
 
 #### Persistence and writer contract
 
@@ -624,6 +629,16 @@ a higher schema version, a different configuration revision, or both.
 
 #### Caller and storage contracts
 
+The shared sans-I/O `ReplayDriver` in `event_sorcery::projection`
+owns boundary validation, page monotonicity checks, envelope decoding, folding,
+JSON round-trip validation, and row-fence progression. Each concrete backend
+projection adapter binds a registered instance, verifies registration and
+configuration inputs, and drives `ReplayDriver` against its feed and checkpoint
+storage without separate adapter or registry-reader traits.
+`postgr_es::projection_checkpoint::PostgresProjectionAdapter` currently exposes `load`, `catch_up`, and
+`rebuild`; `rebuild_with` and store-scoped `inspect_instance` remain
+specification requirements awaiting concrete adapter implementation.
+
 ```rust,ignore
 pub struct ProjectionDefinition<Model: Projection> {
     /// Stable kind that must match the instance's registered kind.
@@ -634,19 +649,8 @@ pub struct ProjectionDefinition<Model: Projection> {
     pub configuration: ProjectionConfigRevision,
     /// Deterministic fold for this definition.
     pub model: Model,
-    /// Framework dependency decoder configured for this model's declared events.
-    pub decoder: DependencyDecoder<Model::Dependencies>,
-}
-
-/// Store-scoped recovery read; does not require a typed projection handle.
-pub trait ProjectionRegistryReader {
-    /// Registration, storage or persisted-state read failures.
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    fn inspect_instance(
-        &self,
-        key: &ProjectionRoutingKey,
-    ) -> impl Future<Output = Result<PublishedProjection, Self::Error>> + Send;
+    /// Ordered event upcasters configured for this model's declared events.
+    pub upcasters: Vec<Box<dyn EventUpcaster>>,
 }
 
 pub struct PublishedProjection {
@@ -654,26 +658,6 @@ pub struct PublishedProjection {
     pub registration: ActiveProjectionRegistration,
     /// Published row with a JSON payload, or None if not yet published.
     pub state: Option<ProjectionState<serde_json::Value>>,
-}
-
-pub trait ProjectionAdapter<Model: Projection> {
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    fn load(
-        &self,
-    ) -> impl Future<Output = Result<Option<ProjectionState<Model::Payload>>, Self::Error>> + Send;
-    fn catch_up(
-        &self,
-    ) -> impl Future<Output = Result<ProjectionState<Model::Payload>, Self::Error>> + Send;
-    fn rebuild(
-        &self,
-    ) -> impl Future<Output = Result<ProjectionState<Model::Payload>, Self::Error>> + Send;
-
-    /// Rebuild from genesis and atomically publish the replacement registration and row.
-    fn rebuild_with<Replacement: Projection>(
-        &self,
-        replacement: ProjectionDefinition<Replacement>,
-    ) -> impl Future<Output = Result<ProjectionState<Replacement::Payload>, Self::Error>> + Send;
 }
 
 pub struct ProjectionState<Payload> {
@@ -695,8 +679,7 @@ pub struct ProjectionState<Payload> {
 }
 ```
 
-The shared processor owns decoding, folding, page iteration and operation
-semantics. Storage reads a published row and atomically publishes a candidate
+Storage reads a published row and atomically publishes a candidate
 using the handle's registration token from open and either `Absent` or the
 observed `ProjectionWriteVersion`. Read registration and row consistently; check
 both preconditions atomically with publication, including first insert and
@@ -934,7 +917,7 @@ compacted prefix.
 
 ### Durable jobs and Apalis
 
-The current `JobEvent`, `JobState`, `plan_claim`, `JobBackend`, `JobContext`,
+The current `JobEvent`, `JobState`, `plan_claim`, `PersistenceBackend`, `JobContext`,
 lease renewal, acknowledgement, retry, defer, and dead-letter paths define the
 job protocol.
 
@@ -1046,7 +1029,7 @@ a claim or abandoning the job.
 
 **Deferred binding parity.** Non-Rust bindings, including Haskell, do not yet
 support routed jobs. `OpaqueCommitRequest::with_job` commits a binding's
-`JobSeed` atomically with its events but records no route. These jobs use
+`PendingJob` atomically with its events but records no route. These jobs use
 ordinary settlement without a durable verdict separate from origin delivery.
 Lightweight standalone enqueues and historical jobs without a route also
 remain eligible for ordinary claims.
@@ -1107,7 +1090,7 @@ decision based on the native engine first.
 | Domain event and command types                     | MUST NOT           | MUST             |
 | Domain payload codecs                              | MUST NOT           | MUST             |
 | Pure aggregate folds and handlers                  | MUST NOT           | MUST             |
-| Job `perform` and `check` bodies    | MUST NOT           | MUST             |
+| Job `perform` and `check` bodies                   | MUST NOT           | MUST             |
 | Language-native iteration and supervision adapters | MUST NOT           | MAY              |
 
 Calling an engine operation and interpreting its typed result is binding work.
@@ -1454,4 +1437,3 @@ regressions. Benchmark results are release evidence, not git hooks.
 - ABI version and deterministic codec conformance pass in both languages;
 - Rust and Haskell behavioral, integration, Nix, and benchmark suites pass; and
 - all open pull-request feedback is addressed.
-

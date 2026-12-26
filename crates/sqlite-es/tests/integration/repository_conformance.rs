@@ -19,8 +19,8 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use event_sorcery::{
-    CompactionPolicy, Effect, EngineError, EventBackend, EventSourced, JobId, JobSeed, Never, Nil,
-    StreamIdentity, buffer_pending_job, with_pending_jobs,
+    CompactionPolicy, Effect, EngineError, EventBackend, EventSourced, JobId, Never, Nil,
+    PersistenceBackend, StreamIdentity, buffer_pending_job, pending_job, with_pending_jobs,
 };
 use sqlite_es::testing::create_test_pool;
 use sqlite_es::{Engine, NativeRepository, SqliteBackend, StoredEventRow, compact_events};
@@ -31,7 +31,7 @@ fn creating_native_replay_futures_does_not_start_background_io() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let pool = runtime.block_on(create_test_pool()).unwrap();
     let backend = SqliteBackend { pool: pool.clone() };
-    let repository = backend.event_repo(CompactionPolicy::Retain);
+    let repository = backend.persistence_repo(CompactionPolicy::Retain);
 
     drop(repository.stream_events::<TestAggregate>("unpolled"));
     drop(repository.stream_all_events::<TestAggregate>());
@@ -537,7 +537,7 @@ async fn empty_snapshot_update_propagates_without_writing() {
 async fn job_identity_conflict_rolls_back_the_aggregate_event() {
     let pool = create_test_pool().await.unwrap();
     let job_id = JobId::new();
-    let seed = JobSeed::new(
+    let seed = pending_job(
         job_id.clone(),
         "existing-job",
         serde_json::json!({"payload": "existing"}),

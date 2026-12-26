@@ -49,7 +49,7 @@ mod tests {
 
     use sqlx::PgPool;
 
-    use event_sorcery::{PersistenceBackend, SpyReactor, StoreBuilder};
+    use event_sorcery::{EventBackend, SpyReactor, StoreBuilder};
     use postgr_es::PostgresBackend;
 
     use super::*;

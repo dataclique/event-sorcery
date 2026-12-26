@@ -73,4 +73,4 @@ CREATE TABLE IF NOT EXISTS snapshots (
 SQLite serializes writers at the database level, uses `?` parameter placeholders,
 and defaults to `SERIALIZABLE` isolation. See
 [SQLite busy-retry notes](../../docs/sqlx.md#sqlite_busy-vs-sqlite_busy_snapshot)
-before wrapping an `IdempotentReactor` in `sqlite_es::RetryOnBusy`.
+before wrapping an idempotent reactor in `sqlite_es::RetryOnBusy`.

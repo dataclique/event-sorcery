@@ -192,17 +192,17 @@ async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
 
     origin.send(&7, DeskCommand::Place(place())).await.unwrap();
     let now = SystemTime::now();
-    let config = JobWorkerConfig {
+    let config = WorkerConfig {
         max_attempts: 1,
         max_claims: 1,
         execution_timeout: Duration::from_millis(100),
-        ..JobWorkerConfig::default()
+        ..WorkerConfig::default()
     };
 
     HANG_ONCE.set(true);
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    let worker = build_supervised_worker!(
+    let worker = worker!(
         runtime,
         config.clone(),
         Clock::from_fn(move || now.into()),
@@ -220,7 +220,7 @@ async fn delivery_timeout_preserves_the_sealed_result_and_attempt_count() {
     let later = now + config.delivery.retry_delay;
     let runtime = JobRuntime::build(backend).await.unwrap();
     runtime.store::<Desk>().build().await.unwrap();
-    let worker = build_supervised_worker!(
+    let worker = worker!(
         runtime,
         config,
         Clock::from_fn(move || later.into()),
@@ -259,10 +259,10 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
             .unwrap();
 
         let now = SystemTime::now();
-        let config = JobWorkerConfig {
+        let config = WorkerConfig {
             max_attempts: 1,
             max_claims: 1,
-            ..JobWorkerConfig::default()
+            ..WorkerConfig::default()
         };
 
         sqlx::query(
@@ -274,7 +274,7 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
         .await
         .unwrap();
 
-        let worker = build_supervised_worker!(
+        let worker = worker!(
             runtime,
             config.clone(),
             Clock::from_fn(move || now.into()),
@@ -297,7 +297,7 @@ async fn interrupted_failure_delivery_retries_only_the_recorded_failure() {
         let runtime = JobRuntime::build(backend).await.unwrap();
         let later = now + config.delivery.retry_delay;
         runtime.store::<Desk>().build().await.unwrap();
-        let worker = build_supervised_worker!(
+        let worker = worker!(
             runtime,
             config,
             Clock::from_fn(move || later.into()),
@@ -408,8 +408,8 @@ async fn dispatched_job_settles_through_a_real_store() {
             runtime.store::<Desk>().build().await.unwrap();
         }
         let at = now + Duration::from_secs(stage * 10);
-        let monitor = build_supervised_worker!(
-            runtime, JobWorkerConfig::default(), Clock::from_fn(move || at.into()),
+        let monitor = worker!(
+            runtime, WorkerConfig::default(), Clock::from_fn(move || at.into()),
             {PlaceOrder => Arc::default()}
         )
         .on_event(move |_context, event| {

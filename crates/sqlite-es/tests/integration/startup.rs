@@ -267,9 +267,7 @@ async fn startup_rebuild_failure_restores_views_and_leaves_registry_unchanged() 
         .execute(&pool)
         .await
         .unwrap();
-    let before = sqlite_es::projection_rows(&pool, "tally_view")
-        .await
-        .unwrap();
+    let before = sqlite_es::view_rows(&pool, "tally_view").await.unwrap();
     let registry = sqlite_es::load_schema_registry_payloads(&pool)
         .await
         .unwrap();
@@ -287,14 +285,16 @@ async fn startup_rebuild_failure_restores_views_and_leaves_registry_unchanged() 
         .build()
         .await;
 
-    let Err(event_sorcery::ReconcileError::Sqlx(sqlx::Error::Database(error))) = result else {
-        panic!("expected the second rebuild write to fail");
+    let Err(event_sorcery::ReconcileError::Sqlx {
+        aggregate_type: Some("Tally"),
+        source: sqlx::Error::Database(error),
+    }) = result
+    else {
+        panic!("expected the second rebuild write to fail with aggregate context");
     };
     assert_eq!(error.message(), "second stream rejected");
     assert_eq!(
-        sqlite_es::projection_rows(&pool, "tally_view")
-            .await
-            .unwrap(),
+        sqlite_es::view_rows(&pool, "tally_view").await.unwrap(),
         before
     );
     assert_eq!(
@@ -462,4 +462,48 @@ async fn schema_version_bump_repairs_legacy_revision_before_live_delivery() {
         .await
         .unwrap();
     assert_eq!(version, 3);
+}
+
+#[tokio::test]
+async fn store_builder_reconcile_errors_include_aggregate_type_and_source() {
+    let pool = SqlitePool::connect(":memory:").await.unwrap();
+    pool.close().await;
+    let backend = SqliteBackend { pool };
+
+    let unmaterialized =
+        StoreBuilder::<event_sorcery::SchemaRegistry, _>::with_backend(backend.clone())
+            .build()
+            .await
+            .err()
+            .expect("closed pool must fail unmaterialized startup");
+
+    assert!(
+        unmaterialized
+            .to_string()
+            .contains(event_sorcery::SchemaRegistry::AGGREGATE_TYPE),
+        "unexpected display: {unmaterialized}"
+    );
+    assert!(
+        std::error::Error::source(&unmaterialized)
+            .and_then(|source| source.downcast_ref::<sqlx::Error>())
+            .is_some()
+    );
+
+    let materialized = StoreBuilder::<Tally<1>, _>::with_backend(backend)
+        .build()
+        .await
+        .err()
+        .expect("closed pool must fail materialized startup");
+
+    assert!(
+        materialized
+            .to_string()
+            .contains(Tally::<1>::AGGREGATE_TYPE),
+        "unexpected display: {materialized}"
+    );
+    assert!(
+        std::error::Error::source(&materialized)
+            .and_then(|source| source.downcast_ref::<sqlx::Error>())
+            .is_some()
+    );
 }

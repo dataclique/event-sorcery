@@ -107,7 +107,7 @@ fallthrough. Single-entity reactors get the dual `event.into_inner()` shorthand
 (see `AuditLog`).
 
 **Custom reactor + auto-projection.** `Materialized = Table` auto-wires a
-`MaterializedView<Inventory, PostgresViewBackend>` reactor; you can still
+`MaterializedView<Inventory, PostgresBackend>` reactor; you can still
 register arbitrary additional reactors via `.with()`. Here `StockAlert` runs
 alongside the `Inventory` projection.
 

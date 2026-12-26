@@ -1,23 +1,32 @@
 //! Native PostgreSQL persistence capabilities over the shared repository.
 
-use cqrs_es::Aggregate;
 use cqrs_es::persist::{
     PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent, SerializedSnapshot,
+    ViewContext,
 };
+use cqrs_es::{Aggregate, View};
 use serde_json::Value;
-use sqlx::PgPool;
 use sqlx::migrate::MigrateError;
+use sqlx::{PgPool, Postgres};
+use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 
 use event_sorcery::{
-    ClaimDecision, ClaimOutcome, ClaimRead, CompactionPolicy, EventBackend, EventSourced,
-    LeaseRenewal, MaterializedStoreBackend, MaterializedView, Nil, ReconcileError, Table,
-    UnmaterializedStoreBackend, guard_snapshot,
+    ClaimDecision, ClaimOutcome, ClaimRead, Column, CompactionPolicy, EventBackend, EventPosition,
+    EventSourced, JobId, JobKind, JobPollOrder, LeaseRenewal, MaterializedView,
+    MaterializedViewError, MaterializedViewRecoveryMode, Nil, PersistenceBackend, ReconcileError,
+    Table, ViewUpdateError, guard_snapshot,
 };
 
-use crate::committed_feed::{MissingStorageSchema, application_schema};
 use crate::event_repository::LEGACY_BOOTSTRAP_VERSION;
 use crate::recovery::PostgresRecovery;
-use crate::{MIGRATOR, PostgresBackendError, PostgresEventRepository, PostgresViewBackend};
+use crate::view_repository::{
+    filter_view, is_retryable_view_error, recover_view, try_update_view, view_rows,
+};
+use crate::{
+    MIGRATOR, PostgresBackendError, PostgresEventRepository, PostgresViewRepository,
+    quote_identifier, storage_schema,
+};
 
 /// Native persistence capability over an application-provisioned pool.
 #[derive(Clone)]
@@ -26,96 +35,31 @@ pub struct PostgresBackend {
     pub pool: PgPool,
 }
 
-impl PostgresBackend {
-    /// Open an active feed using a pool configured with one restricted runtime login.
-    ///
-    /// This verifies the feed before constructing stores. It never runs migrations.
-    /// The caller must dedicate the pool to the same database and login on every connection.
-    ///
-    /// # Errors
-    ///
-    /// Refuses an incompatible role, missing migrations or invalid feed metadata.
-    pub async fn open_committed_feed(pool: PgPool) -> Result<Self, crate::OpenFeedError> {
-        crate::committed_feed::verify_runtime_feed(&pool).await?;
-        Ok(Self { pool })
-    }
-
-    /// Read the active feed head after verifying installed migration checksums.
-    ///
-    /// This does not migrate storage, grant permissions, or activate a feed.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed error for incompatible migrations or invalid feed metadata.
-    pub async fn verify_committed_feed(
-        &self,
-    ) -> Result<event_sorcery::CommittedHead, crate::OpenFeedError> {
-        crate::committed_feed::verify_open_feed(&self.pool).await
-    }
-}
-
-impl PostgresBackend {
-    /// Verify that the connection role has restricted access to feed storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the connection role can mutate protected relations
-    /// directly or lacks access to the protected writer routines.
-    pub async fn verify_committed_feed_writer(&self) -> Result<(), crate::OpenFeedError> {
-        crate::committed_feed::verify_runtime_feed_access(&self.pool).await
-    }
-}
-
 /// Policy-aware repository constructed by [`PostgresBackend`].
 pub struct PostgresStoreRepository {
     repository: PostgresEventRepository,
     compaction_policy: CompactionPolicy,
 }
 
-impl EventBackend for PostgresBackend {
-    type EventRepo = PostgresStoreRepository;
+impl PersistenceBackend for PostgresBackend {
     type Error = PostgresBackendError;
 
     fn settlement_outcome_unknown(source: &(dyn std::error::Error + 'static)) -> bool {
         source.is::<crate::UnknownCommitOutcome>()
     }
 
-    fn event_repo(&self, policy: CompactionPolicy) -> Self::EventRepo {
-        PostgresStoreRepository {
-            repository: PostgresEventRepository {
-                pool: self.pool.clone(),
-            },
-            compaction_policy: policy,
+    async fn poll_due_jobs(
+        &self,
+        kind: &JobKind,
+        now_ms: i64,
+        order: JobPollOrder<'_>,
+        limit: i64,
+    ) -> Result<Vec<JobId>, Self::Error> {
+        PostgresEventRepository {
+            pool: self.pool.clone(),
         }
-    }
-
-    async fn migrate(&self) -> Result<(), Self::Error> {
-        let mut connection = match self.pool.acquire().await {
-            Ok(connection) => connection,
-            Err(error) => return Err(MigrateError::from(error).into()),
-        };
-        connection.close_on_drop();
-        let schema = application_schema(&mut connection)
-            .await
-            .map_err(MigrateError::from)?
-            .ok_or_else(|| {
-                MigrateError::from(sqlx::Error::Configuration(Box::new(MissingStorageSchema)))
-            })?;
-        let path = indexed_query::quote_identifier(&schema);
-        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
-            .bind(path)
-            .execute(&mut *connection)
-            .await
-            .map_err(MigrateError::from)?;
-        // Only public stores install committed-feed routines. Keep the original
-        // bootstrap migration and its checksum for ordinary tenant schemas.
-        let target = if schema == "public" {
-            None
-        } else {
-            Some(LEGACY_BOOTSTRAP_VERSION)
-        };
-        MIGRATOR.run_direct(target, &mut *connection, false).await?;
-        Ok(())
+        .poll_due_jobs(kind, now_ms, order, limit)
+        .await
     }
 
     async fn claim<Decide, Won>(
@@ -156,35 +100,154 @@ impl EventBackend for PostgresBackend {
     }
 }
 
-impl UnmaterializedStoreBackend for PostgresBackend {
-    async fn reconcile_unmaterialized<Entity: EventSourced<Materialized = Nil>>(
+impl EventBackend for PostgresBackend {
+    type PersistenceRepo = PostgresStoreRepository;
+
+    type ViewRepo<ViewState, AggregateType>
+        = PostgresViewRepository<ViewState, AggregateType>
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static;
+
+    type Database = Postgres;
+
+    type BootstrapError = PostgresBackendError;
+
+    fn persistence_repo(&self, policy: CompactionPolicy) -> Self::PersistenceRepo {
+        PostgresStoreRepository {
+            repository: PostgresEventRepository {
+                pool: self.pool.clone(),
+            },
+            compaction_policy: policy,
+        }
+    }
+
+    fn view_repo<ViewState, AggregateType>(
         &self,
-    ) -> Result<(), ReconcileError> {
+        Table(table): Table,
+    ) -> Self::ViewRepo<ViewState, AggregateType>
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static,
+    {
+        PostgresViewRepository::new(self.pool.clone(), table)
+    }
+
+    async fn view_rows(&self, table: Table) -> Result<Vec<(String, String)>, sqlx::Error> {
+        view_rows(&self.pool, table).await
+    }
+
+    async fn filter_view<Entity, FilterValue>(
+        &self,
+        table: Table,
+        column: Column,
+        value: &FilterValue,
+    ) -> Result<Vec<(String, String)>, MaterializedViewError<Entity>>
+    where
+        Entity: EventSourced,
+        for<'query> &'query FilterValue: sqlx::Encode<'query, Self::Database>,
+        FilterValue: sqlx::Type<Self::Database> + Send + Sync,
+    {
+        filter_view(&self.pool, table, column, value).await
+    }
+
+    async fn recover_view<Entity>(
+        &self,
+        mode: &MaterializedViewRecoveryMode,
+    ) -> Result<(), MaterializedViewError<Entity>>
+    where
+        Entity: EventSourced<Materialized = Table>,
+    {
+        recover_view(&self.pool, mode).await
+    }
+
+    async fn try_update_view<ViewState, AggregateType, Skip>(
+        repository: &Self::ViewRepo<ViewState, AggregateType>,
+        view_id: &str,
+        apply: impl FnOnce(Option<ViewState>, &ViewContext) -> ControlFlow<Skip, ViewState> + Send,
+    ) -> Result<Option<Skip>, ViewUpdateError>
+    where
+        ViewState: View<AggregateType> + Clone + 'static,
+        AggregateType: Aggregate + 'static,
+        Skip: Send,
+    {
+        try_update_view(repository, view_id, apply).await
+    }
+
+    fn is_retryable_view_error(error: &(dyn std::error::Error + 'static)) -> bool {
+        is_retryable_view_error(error)
+    }
+
+    async fn bootstrap_persistence(&self) -> Result<(), Self::BootstrapError> {
+        let mut connection = match self.pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => return Err(MigrateError::from(error).into()),
+        };
+        connection.close_on_drop();
+        let schema = storage_schema(&mut connection)
+            .await
+            .map_err(MigrateError::from)?;
+        let path = quote_identifier(&schema);
+        sqlx::query("SELECT pg_catalog.set_config('search_path', $1, false)")
+            .bind(path)
+            .execute(&mut *connection)
+            .await
+            .map_err(MigrateError::from)?;
+        // Only public stores install projection registry migrations. Keep the original
+        // bootstrap migration for ordinary tenant schemas.
+        let target = if schema == "public" {
+            None
+        } else {
+            Some(LEGACY_BOOTSTRAP_VERSION)
+        };
+        MIGRATOR.run_direct(target, &mut *connection, false).await?;
+        Ok(())
+    }
+
+    async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
+        PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .event_head()
+        .await
+    }
+
+    async fn read_events(
+        &self,
+        after: Option<EventPosition>,
+        through: EventPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
+        PostgresEventRepository {
+            pool: self.pool.clone(),
+        }
+        .read_events(after, through, limit)
+        .await
+    }
+
+    async fn reconcile<Entity>(&self) -> Result<(), ReconcileError>
+    where
+        Entity: EventSourced<Materialized = Nil> + 'static,
+    {
         let (recovery, _) = PostgresRecovery::<Entity>::begin(&self.pool).await?;
         recovery.finish().await
     }
-}
 
-impl MaterializedStoreBackend for PostgresBackend {
-    type ViewBackend = PostgresViewBackend;
-
-    async fn reconcile_materialized<Entity>(
-        &self,
-    ) -> Result<MaterializedView<Entity, PostgresViewBackend>, ReconcileError>
+    async fn reconcile_view<Entity>(&self) -> Result<MaterializedView<Entity, Self>, ReconcileError>
     where
         Entity: EventSourced<Materialized = Table> + 'static,
     {
         match Entity::COMPACTION_POLICY {
             CompactionPolicy::Retain => {}
             CompactionPolicy::CompactAfterSnapshot | CompactionPolicy::RetainLast { .. } => {
-                return Err(ReconcileError::ProjectionRequiresRetainedHistory {
+                return Err(ReconcileError::ViewRequiresRetainedHistory {
                     aggregate_type: Entity::AGGREGATE_TYPE,
                 });
             }
         }
 
         Box::pin(PostgresRecovery::<Entity>::start_materialized(&self.pool)).await?;
-        Ok(MaterializedView::with_backend(self.pool.clone()))
+        Ok(MaterializedView::with_backend(self.clone()))
     }
 }
 
@@ -282,14 +345,13 @@ pub(crate) mod tests {
     use tokio::time::timeout;
 
     use event_sorcery::{
-        Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventSourced,
-        MaterializedStoreBackend, MaterializedView, MaterializedViewError, Never, Nil, OneOf,
-        PersistenceBackend, Reactor, ReactorContext, ReconcileError, Store, StoreBuilder, Table,
-        WorkerName,
+        Column, CompactionPolicy, Cons, Dependent, DomainEvent, Effect, EntityList, EventBackend,
+        EventSourced, MaterializedView, MaterializedViewError, Never, Nil, OneOf, Reactor,
+        ReactorContext, ReconcileError, Store, StoreBuilder, Table, WorkerName,
     };
 
     use crate::view_repository::tests::{RegisteredSchemaEvent, RegisteredSchemaView};
-    use crate::{MIGRATOR, PostgresBackend, PostgresBackendError, PostgresViewBackend};
+    use crate::{MIGRATOR, PostgresBackend, PostgresBackendError};
 
     async fn command_events(aggregate_id: &str, versions: &[u64]) -> Vec<SerializedEvent> {
         let memory = MemStore::<RegisteredSchemaView>::default();
@@ -391,7 +453,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct ProjectedNote<const VERSION: u64, const COMPACT: bool = false> {
+    pub(crate) struct ProjectedNote<const VERSION: u64, const COMPACT: bool = false> {
         text: String,
         history: Vec<String>,
     }
@@ -469,7 +531,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn projected_pool(pool: PgPool) -> PgPool {
+    pub(crate) async fn projected_pool(pool: PgPool) -> PgPool {
         MIGRATOR.run(&pool).await.unwrap();
         let pool = PgPoolOptions::new()
             .max_connections(1)
@@ -549,13 +611,11 @@ pub(crate) mod tests {
         let pool = projected_pool(pool).await;
         let backend = PostgresBackend { pool: pool.clone() };
 
-        let result = backend
-            .reconcile_materialized::<ProjectedNote<1, true>>()
-            .await;
+        let result = backend.reconcile_view::<ProjectedNote<1, true>>().await;
 
         assert!(matches!(
             result,
-            Err(ReconcileError::ProjectionRequiresRetainedHistory { .. })
+            Err(ReconcileError::ViewRequiresRetainedHistory { .. })
         ));
         let registry: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM events WHERE aggregate_type = 'SchemaRegistry'",
@@ -578,8 +638,9 @@ pub(crate) mod tests {
         let id = "projected".to_string();
         store.send(&id, "before".to_string()).await.unwrap();
         let before = projection.load(&id).await.unwrap().unwrap();
-        let compactable =
-            MaterializedView::<ProjectedNote<1, true>, PostgresViewBackend>::with_backend(pool);
+        let compactable = MaterializedView::<ProjectedNote<1, true>, PostgresBackend>::with_backend(
+            PostgresBackend { pool },
+        );
 
         let result = compactable.rebuild_all().await;
 
@@ -714,7 +775,10 @@ pub(crate) mod tests {
         let restarted = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
             .build()
             .await;
-        let Err(ReconcileError::Persistence(PersistenceError::UnknownError(source))) = restarted
+        let Err(ReconcileError::Persistence {
+            source: PersistenceError::UnknownError(source),
+            ..
+        }) = restarted
         else {
             panic!("startup must reject missing history for a snapshot-only stream");
         };
@@ -1028,7 +1092,7 @@ pub(crate) mod tests {
 
     struct PendingProjection {
         store: Arc<Store<ProjectedNote<1>, PostgresBackend>>,
-        projection: Arc<MaterializedView<ProjectedNote<1>, PostgresViewBackend>>,
+        projection: Arc<MaterializedView<ProjectedNote<1>, PostgresBackend>>,
         gate: Arc<PausedDelivery>,
         writing: tokio::task::JoinHandle<()>,
         event: NoteEvent,
@@ -1110,16 +1174,8 @@ pub(crate) mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn unchanged_projected_startup_does_not_block_unrelated_feed_writes(pool: PgPool) {
+    async fn unchanged_view_startup_does_not_block_unrelated_event_writes(pool: PgPool) {
         let control = projected_pool(pool.clone()).await;
-        sqlx::raw_sql(
-            "INSERT INTO public.committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
-             INSERT INTO public.committed_feed_anchor (generation)
-                 SELECT generation FROM public.committed_feed_lifecycle;",
-        )
-        .execute(&control)
-        .await
-        .unwrap();
         seed_projected(&control).await;
 
         let mut blocker = control.begin().await.unwrap();
@@ -1129,12 +1185,11 @@ pub(crate) mod tests {
             .unwrap();
         let backend = PostgresBackend { pool: pool.clone() };
         let startup =
-            tokio::spawn(async move { backend.reconcile_materialized::<ProjectedNote<1>>().await });
+            tokio::spawn(async move { backend.reconcile_view::<ProjectedNote<1>>().await });
         wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
 
         let repository = crate::PostgresEventRepository { pool };
-        let seed =
-            event_sorcery::JobSeed::new(event_sorcery::JobId::new(), "fixture", json!({}), 0);
+        let seed = event_sorcery::pending_job(event_sorcery::JobId::new(), "fixture", json!({}), 0);
         let published = timeout(Duration::from_secs(5), repository.enqueue(seed)).await;
         blocker.rollback().await.unwrap();
         timeout(Duration::from_secs(10), startup)
@@ -1143,12 +1198,12 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         published
-            .expect("an unrelated feed writer must finish while unchanged startup waits")
+            .expect("an unrelated event writer must finish while unchanged startup waits")
             .unwrap();
     }
 
     #[sqlx::test(migrations = false)]
-    async fn unmarked_projection_startup_needs_no_feed_table_grants(pool: PgPool) {
+    async fn view_startup_uses_only_event_snapshot_registry_and_view_grants(pool: PgPool) {
         let control = projected_pool(pool).await;
         sqlx::raw_sql(
             "GRANT USAGE ON SCHEMA public TO event_sorcery_feed_test;
@@ -1171,7 +1226,7 @@ pub(crate) mod tests {
             .unwrap();
         seed_projected(&writer).await;
         let rebuilt = PostgresBackend { pool: writer }
-            .reconcile_materialized::<ProjectedNote<2>>()
+            .reconcile_view::<ProjectedNote<2>>()
             .await
             .unwrap();
         assert_eq!(
@@ -1198,50 +1253,34 @@ pub(crate) mod tests {
         let backend = PostgresBackend {
             pool: control.clone(),
         };
-        for active in [false, true] {
-            if active {
-                sqlx::raw_sql("INSERT INTO public.committed_feed_lifecycle (generation) VALUES (gen_random_uuid());
-                    INSERT INTO public.committed_feed_anchor (generation) SELECT generation FROM public.committed_feed_lifecycle;")
-                    .execute(&control).await.unwrap();
-            }
-            let error = backend
-                .reconcile_materialized::<ProjectedNote<2>>()
-                .await
-                .err()
-                .unwrap();
-            assert!(
-                matches!(
-                    error,
-                    ReconcileError::UnprovenSnapshotHistory {
-                        covered_sequence: 2,
-                        retained_events: 1,
-                        ..
-                    }
-                ),
-                "active={active}: {error:?}"
-            );
-        }
+        let error = backend
+            .reconcile_view::<ProjectedNote<2>>()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                ReconcileError::UnprovenSnapshotHistory {
+                    covered_sequence: 2,
+                    retained_events: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     #[sqlx::test(migrations = false)]
     async fn changed_projection_startup_does_not_block_unrelated_job_settlement(pool: PgPool) {
         let control = projected_pool(pool.clone()).await;
-        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
-            .execute(&control)
-            .await
-            .unwrap();
-        let mut activation = control.begin().await.unwrap();
-        crate::committed_feed::activate_fresh_feed(&mut activation)
-            .await
-            .unwrap();
-        activation.commit().await.unwrap();
         seed_projected(&control).await;
         let backend = PostgresBackend { pool: pool.clone() };
         let jobs = event_sorcery::JobRuntime::build(backend.clone())
             .await
             .unwrap();
         let job = event_sorcery::JobId::new();
-        let seed = event_sorcery::JobSeed::new(job.clone(), "fixture", json!({}), 0);
+        let seed = event_sorcery::pending_job(job.clone(), "fixture", json!({}), 0);
         crate::PostgresEventRepository { pool: pool.clone() }
             .enqueue(seed)
             .await
@@ -1260,7 +1299,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let startup =
-            tokio::spawn(async move { backend.reconcile_materialized::<ProjectedNote<2>>().await });
+            tokio::spawn(async move { backend.reconcile_view::<ProjectedNote<2>>().await });
         wait_for_projection_locks(&pool, "ShareRowExclusiveLock", 1).await;
         let settlement = timeout(
             Duration::from_secs(5),
@@ -1278,150 +1317,6 @@ pub(crate) mod tests {
                 .expect("projection startup must not stall unrelated settlement")
                 .unwrap(),
             event_sorcery::JobSettlementResult::Applied
-        );
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn staged_rebuild_publishes_to_a_table_named_like_the_spool(pool: PgPool) {
-        let control = projected_pool(pool).await;
-        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
-            .execute(&control)
-            .await
-            .unwrap();
-        let mut activation = control.begin().await.unwrap();
-        crate::committed_feed::activate_fresh_feed(&mut activation)
-            .await
-            .unwrap();
-        activation.commit().await.unwrap();
-        seed_projected(&control).await;
-        sqlx::raw_sql(
-            "ALTER TABLE note_projection RENAME TO es_staged_projection;
-                       DELETE FROM public.es_staged_projection;",
-        )
-        .execute(&control)
-        .await
-        .unwrap();
-        let rebuilt = PostgresBackend {
-            pool: control.clone(),
-        }
-        .reconcile_materialized::<ProjectedNote<3>>()
-        .await
-        .unwrap();
-        assert_eq!(
-            rebuilt
-                .load(&"projected".to_owned())
-                .await
-                .unwrap()
-                .unwrap()
-                .history,
-            ["first", "second"]
-        );
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn staged_rows_are_spooled_before_replacing_the_live_projection(pool: PgPool) {
-        let control = projected_pool(pool).await;
-        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
-            .execute(&control)
-            .await
-            .unwrap();
-        let mut activation = control.begin().await.unwrap();
-        crate::committed_feed::activate_fresh_feed(&mut activation)
-            .await
-            .unwrap();
-        activation.commit().await.unwrap();
-        seed_projected(&control).await;
-        sqlx::raw_sql(
-            "CREATE FUNCTION check_spool() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN
-                IF NOT EXISTS (SELECT FROM pg_temp.es_staged_projection
-                               WHERE view_id = OLD.view_id AND version = OLD.version
-                                 AND payload = OLD.payload) THEN
-                    RAISE EXCEPTION 'replacement was not staged';
-                END IF;
-                RETURN OLD;
-            END; $$;
-            CREATE TRIGGER check_spool BEFORE DELETE ON note_projection
-                FOR EACH ROW EXECUTE FUNCTION check_spool();",
-        )
-        .execute(&control)
-        .await
-        .unwrap();
-        let rebuilt = PostgresBackend {
-            pool: control.clone(),
-        }
-        .reconcile_materialized::<ProjectedNote<2>>()
-        .await
-        .unwrap();
-        assert_eq!(
-            rebuilt
-                .load(&"projected".to_owned())
-                .await
-                .unwrap()
-                .unwrap()
-                .history,
-            ["first", "second"]
-        );
-        let leaked: bool =
-            sqlx::query_scalar("SELECT to_regclass('pg_temp.es_staged_projection') IS NOT NULL")
-                .fetch_one(&control)
-                .await
-                .unwrap();
-        assert!(!leaked);
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn changed_projection_replay_allows_append_and_restages_from_the_new_head(pool: PgPool) {
-        let control = projected_pool(pool.clone()).await;
-        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
-            .execute(&control)
-            .await
-            .unwrap();
-        let mut activation = control.begin().await.unwrap();
-        crate::committed_feed::activate_fresh_feed(&mut activation)
-            .await
-            .unwrap();
-        activation.commit().await.unwrap();
-        let backend = PostgresBackend { pool: pool.clone() };
-        let (store, _) = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend.clone())
-            .build()
-            .await
-            .unwrap();
-        let id = "paused-rebuild".to_owned();
-        store
-            .send(&id, "paused-rebuild-first".to_owned())
-            .await
-            .unwrap();
-        let (entered, wait_for_replay) = tokio::sync::oneshot::channel();
-        let (resume, wait_for_append) = mpsc::channel();
-        *REPLAY_GATE.lock().unwrap() = Some(ReplayGate {
-            entered,
-            resume: wait_for_append,
-        });
-        let startup = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(backend.reconcile_materialized::<ProjectedNote<2>>())
-        });
-        timeout(Duration::from_secs(10), wait_for_replay)
-            .await
-            .unwrap()
-            .unwrap();
-        let append = timeout(Duration::from_secs(5), store.send(&id, "second".to_owned())).await;
-        resume.send(()).unwrap();
-        let rebuilt = timeout(Duration::from_secs(10), startup)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        append
-            .expect("an append must commit while the replacement is folding")
-            .unwrap();
-        assert_eq!(
-            rebuilt.load(&id).await.unwrap().unwrap().history,
-            ["paused-rebuild-first", "second"]
         );
     }
 
@@ -1567,15 +1462,15 @@ pub(crate) mod tests {
             .unwrap();
 
         let mut recovery = control.begin().await.unwrap();
-        event_sorcery::recover_materialized_view::<ProjectedNote<1>>(
-            &mut crate::projection_recovery::PostgresMaterializedViewRecovery {
-                connection: &mut recovery,
-                schema: "public",
-            },
-            &event_sorcery::MaterializedViewRecoveryMode::RebuildAll,
-        )
-        .await
-        .unwrap();
+        let mut storage = crate::view_recovery::PostgresMaterializedViewRecovery {
+            connection: &mut recovery,
+            schema: "public",
+        };
+
+        storage
+            .recover::<ProjectedNote<1>>(&event_sorcery::MaterializedViewRecoveryMode::RebuildAll)
+            .await
+            .unwrap();
 
         let writing_id = id.clone();
         let writing = tokio::spawn(async move {
@@ -1749,7 +1644,11 @@ pub(crate) mod tests {
             })
             .build()
             .await;
-        let Err(ReconcileError::Sqlx(sqlx::Error::Database(source))) = result else {
+        let Err(ReconcileError::Sqlx {
+            source: sqlx::Error::Database(source),
+            ..
+        }) = result
+        else {
             panic!("recovery write rejection must preserve its SQL failure");
         };
         assert_eq!(source.code().as_deref(), Some("23514"));
@@ -1802,7 +1701,7 @@ pub(crate) mod tests {
         let Err(error) = result else {
             panic!("registry rejection must prevent projected startup");
         };
-        assert!(matches!(error, ReconcileError::Aggregate(_)));
+        assert!(matches!(error, ReconcileError::Aggregate { .. }));
         assert_eq!(projected_state(&pool).await, before);
         sqlx::query("ALTER TABLE events DROP CONSTRAINT reject_projected_registration")
             .execute(&pool)
@@ -1841,8 +1740,53 @@ pub(crate) mod tests {
 
         assert!(matches!(
             error,
-            ReconcileError::Sqlx(sqlx::Error::PoolClosed)
+            ReconcileError::Sqlx {
+                aggregate_type: Some("NativeNote"),
+                source: sqlx::Error::PoolClosed,
+            }
         ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn store_builder_reconcile_errors_include_aggregate_type_and_source(pool: PgPool) {
+        pool.close().await;
+        let backend = PostgresBackend { pool };
+
+        let unmaterialized = StoreBuilder::<Note<1>, _>::with_backend(backend.clone())
+            .build()
+            .await
+            .err()
+            .expect("closed pool must fail unmaterialized startup");
+
+        assert!(
+            unmaterialized
+                .to_string()
+                .contains(Note::<1>::AGGREGATE_TYPE),
+            "unexpected display: {unmaterialized}"
+        );
+        assert!(
+            std::error::Error::source(&unmaterialized)
+                .and_then(|source| source.downcast_ref::<sqlx::Error>())
+                .is_some()
+        );
+
+        let materialized = StoreBuilder::<ProjectedNote<1>, _>::with_backend(backend)
+            .build()
+            .await
+            .err()
+            .expect("closed pool must fail materialized startup");
+
+        assert!(
+            materialized
+                .to_string()
+                .contains(ProjectedNote::<1>::AGGREGATE_TYPE),
+            "unexpected display: {materialized}"
+        );
+        assert!(
+            std::error::Error::source(&materialized)
+                .and_then(|source| source.downcast_ref::<sqlx::Error>())
+                .is_some()
+        );
     }
 
     #[sqlx::test(migrations = false)]
@@ -2007,7 +1951,7 @@ pub(crate) mod tests {
         let Err(error) = result else {
             panic!("registry rejection must prevent startup");
         };
-        assert!(matches!(error, ReconcileError::Aggregate(_)));
+        assert!(matches!(error, ReconcileError::Aggregate { .. }));
 
         let after: (i64, i64, serde_json::Value) =
             sqlx::query_as(snapshot_sql).fetch_one(&pool).await.unwrap();

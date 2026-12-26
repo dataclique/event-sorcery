@@ -17,30 +17,16 @@ native Rust worker API is shared with SQLite.
 | `PostgresStoreRepository` | Policy-aware repository supplied by the native backend.                  |
 | `PostgresEventRepository` | Events, snapshots, and replay through the `cqrs-es` repository contract. |
 | `PostgresViewRepository`  | Application-owned materialized-view storage and optimistic updates.      |
-| `PostgresViewBackend`     | Native view queries and retained-history projection recovery.            |
 | `MIGRATOR`                | Canonical PostgreSQL library-storage migrations.                         |
 
-## Committed feed
+## Global event order
 
-Use the feed only on a freshly provisioned database. A trusted database owner
-calls `provision_committed_feed` with a maintenance pool, a new database name,
-and an existing non-owner runtime login. The maintenance pool must connect as a
-trusted role with `CREATEDB` or as a superuser. The runtime login needs neither
-privilege. The function installs the framework schema and grants the runtime
-login read access, access to the protected writer routines, and `TEMPORARY` for
-transaction-local projection staging. Running `MIGRATOR` alone does not mark a
-store as fresh. If provisioning returns `ProvisionFeedError::UnknownCommit`, the
-marker and runtime `CONNECT` grant may already be in place. Inspect the store as
-its owner before proceeding.
-
-The owner calls `activate_committed_feed` on the provisioned database before
-starting the application. This creates the feed generation and its empty anchor
-in one transaction. On startup and reopen, construct the backend with
-`PostgresBackend::open_committed_feed` before building stores. Use a dedicated
-runtime pool that connects to the same database under the same restricted login
-on every connection. Do not run migrations from that pool. A failed reopen does
-not create another generation. Applications grant additional privileges for
-their own projection tables separately.
+The `events` table carries a monotonic `id` identity column and `txid`
+(`xid8`, defaulting to `pg_current_xact_id()`), indexed on `(txid, id)`.
+`PostgresEventRepository::event_head` and `read_events` scan rows with
+`txid < pg_snapshot_xmin(pg_current_snapshot())` ordered by `(txid, id)`,
+providing a lock-free, immutable global event order for multi-aggregate
+projections without separate feed tables.
 
 ## Native stores
 
@@ -50,7 +36,7 @@ connection pool and shares it with the backend:
 ```rust
 use sqlx::PgPool;
 
-use event_sorcery::PersistenceBackend;
+use event_sorcery::EventBackend;
 use postgr_es::{PostgresBackend, PostgresBackendError};
 
 async fn bootstrap(pool: PgPool) -> Result<PostgresBackend, PostgresBackendError> {
@@ -110,11 +96,10 @@ Recovered checkpoints record the captured event maximum, not an update count. A
 replay or registry-write failure rolls back the projection and snapshot changes
 and does not register the new schema version.
 
-The returned projection supports `load`, `load_all`, typed `filter`, indexed
-`find`, `catch_up`, `rebuild`, and `rebuild_all`. Explicit recovery uses its own
-transaction. Quiesce command writers during schema upgrades and explicit
-rebuilds: the registry lock serializes startup reconciliation, not live
-commands.
+The returned projection supports `load`, `load_all`, typed `filter`, `catch_up`,
+`rebuild`, and `rebuild_all`. Explicit recovery uses its own transaction.
+Quiesce command writers during schema upgrades and explicit rebuilds: the
+registry lock serializes startup reconciliation, not live commands.
 
 ## Materialized-view storage
 
@@ -144,12 +129,6 @@ It implements `cqrs_es::persist::ViewRepository`: reads expose the stored view
 and optimistic version; updates fence stale writers and preserve additional
 columns.
 
-Indexed reads use `indexed_query::IndexedView` with its shared `Predicate`,
-`Term`, `Cmp`, `Value`, and `Order` query types. PostgreSQL retains native
-argument encoding and quotes table and column names as complete, literal
-identifiers. Invalid query inputs and versions are reported through
-`ProjectionQueryError` and `ProjectionVersionError`.
-
 Native view versions are aggregate-local event checkpoints. Framework delivery
 carries the persisted sequence so an event already included by recovery is not
 applied again. Out-of-order delivery retries without advancing past missing
@@ -164,7 +143,7 @@ library migrations first. The repository commits the enqueue event and initial
 queue row in one transaction.
 
 The routing key identifies which job implementation should handle the payload.
-For a Rust `StandaloneJob`, it must match that implementation's `KIND` (for
+For a Rust `Job`, it must match that implementation's `KIND` (for
 example, `"send-email"`). It is persisted in job history and used by workers to
 select jobs. It is not the job instance's `JobId` or a worker name. This erased
 entry point cannot check that the payload matches the job implementation or that
@@ -174,18 +153,18 @@ a worker is registered for the key.
 use cqrs_es::persist::PersistenceError;
 use sqlx::PgPool;
 
-use event_sorcery::{JobId, JobSeed, StandaloneJob};
+use event_sorcery::{Job, JobId, pending_job};
 use postgr_es::PostgresEventRepository;
 
-async fn enqueue_job<Job: StandaloneJob>(
+async fn enqueue_job<J: Job>(
     pool: PgPool,
     job_id: JobId,
-    job: Job,
+    job: J,
     run_at_ms: i64,
 ) -> Result<(), PersistenceError> {
     let payload = serde_json::to_value(job)?;
     PostgresEventRepository { pool }
-        .enqueue(JobSeed::new(job_id, Job::KIND, payload, run_at_ms))
+        .enqueue(pending_job(job_id, J::KIND, payload, run_at_ms))
         .await
 }
 ```
@@ -198,11 +177,9 @@ not execute the job's external effects.
 ### Queue recovery contract
 
 The `job` event stream is authoritative; `job_queue_projection` is derived
-state. The adapter's PostgreSQL conformance tests exercise the library-owned job
-fold through native projection recovery and indexed reads, without starting a
-worker. The tests use the same indexed `find` contract as other native
-projections: they locate a recovered claim by `status`, `run_at`, and the
-recorded `lease_until` deadline. Both time fields use Unix milliseconds.
+state. The PostgreSQL conformance tests recover missing queue rows from retained
+job events without starting a worker. They load the recovered state by job ID
+and verify that replay restores the recorded lease deadline.
 
 When catch-up or rebuild replays a claimed job, it restores `lease_until` from
 `JobClaimed` and any subsequent `JobLeaseRenewed` events for that claim. This
@@ -212,7 +189,7 @@ a partial queue or advance the schema registry.
 
 ### Job ownership
 
-`PostgresBackend` implements `EventBackend`. A claim locks the job's queue row,
+`PostgresBackend` implements `PersistenceBackend` (which extends `EventBackend`). A claim locks the job's queue row,
 reads its current lease, and lets the library decide whether to claim, skip, or
 abandon the job. The claim event, queue version, and lease commit in one
 transaction. An abandoned job records a terminal event and clears the lease. The
@@ -227,15 +204,15 @@ recorded deadline; an expired claim can be reclaimed.
 ### Run a worker
 
 After applying the library and application migrations, build one job runtime and
-share it across workers. For example, if `SendEmail` implements `StandaloneJob`
+share it across workers. For example, if `SendEmail` implements `Job`
 and `email_client` is its input:
 
 ```rust,ignore
-use event_sorcery::{Clock, JobRuntime, JobWorkerConfig, build_supervised_worker};
+use event_sorcery::{Clock, JobRuntime, WorkerConfig, worker};
 use postgr_es::PostgresBackend;
 
 let runtime = JobRuntime::build(PostgresBackend { pool }).await?;
-let monitor = build_supervised_worker!(runtime, JobWorkerConfig::default(), Clock::system(), {
+let monitor = worker!(runtime, WorkerConfig::default(), Clock::system(), {
     SendEmail => email_client,
 });
 monitor.run().await?;
@@ -247,7 +224,7 @@ cannot settle a reclaimed job. For dispatched jobs, a replacement worker checks
 whether an earlier submission reached the external system; an indeterminate
 result defers the job without resubmitting it or consuming a retry attempt.
 
-`JobWorkerConfig::settlement_timeout` bounds the total time spent recording the
+`WorkerConfig::settlement_timeout` bounds the total time spent recording the
 native worker's outcome, including transient retries and their backoff. It
 defaults to five seconds and does not rerun the handler or change the lease.
 
@@ -266,10 +243,10 @@ holding the migration advisory lock to the pool.
 
 Existing bootstrap error handlers should match `PostgresBackendError::Migration`
 instead of `sqlx::Error::Migrate`. The inner `sqlx::migrate::MigrateError` is
-unchanged. Import `PersistenceBackend` to call the method:
+unchanged. Import `EventBackend` to call the method:
 
 ```rust,ignore
-use event_sorcery::PersistenceBackend;
+use event_sorcery::EventBackend;
 use postgr_es::PostgresBackendError;
 
 match backend.bootstrap_persistence().await {
@@ -282,20 +259,13 @@ Use one storage schema consistently across all connections in a pool. Bootstrap
 and runtime use the first schema on the application search path containing
 `events`, or the first usable application schema for a new store. To initialize
 an independent tenant, omit existing stores from its initial search path.
-Ordinary non-feed stores can use a nonpublic schema: `bootstrap_persistence`
-installs the original framework bootstrap migration there and keeps its
-migration ledger separate from `public`, even if the database also contains a
-public feed. Run tenant application migrations separately. Do not copy the feed
-migrations into a tenant migrator: they install routines in `public`.
+Ordinary nonpublic stores can use a dedicated schema: `bootstrap_persistence`
+installs the bootstrap migration there and keeps its migration ledger separate
+from `public`. Run tenant application migrations separately.
 
-Provision committed feeds with `provision_committed_feed`. A feed runtime uses
-`public` and must not select another usable application schema first.
-
-Public storage requires PostgreSQL 15 or later. `bootstrap_persistence` applies
-all feed migrations in `public`, including a `NULLS NOT DISTINCT` constraint,
-even when the feed is inactive. For ordinary `public` storage, an application
-migrator that includes the complete set from this crate's `migrations/`
-directory can replace library bootstrap.
+Public storage requires PostgreSQL 15 or later. For ordinary `public` storage,
+an application migrator that includes the complete set from this crate's
+`migrations/` directory can replace library bootstrap.
 
 If the library and application run separate migrators in the same schema, give
 them distinct migration history tables from the first run. For example, leave

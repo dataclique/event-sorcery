@@ -8,28 +8,12 @@ use std::sync::Arc;
 
 use event_sorcery::{
     CheckedCommit, ClaimDecision, ClaimOutcome, ClaimRead, CommitRequest, EngineError,
-    LeaseRenewal, OpaqueCommitRequest, OpaqueStoredEvent, SchemaReconciliation, SchemaTarget,
-    StreamIdentity,
+    LeaseRenewal, OpaqueCommitRequest, OpaqueStoredEvent, PendingJob, SchemaReconciliation,
+    SchemaTarget, StreamIdentity,
 };
 
 use crate::commit::{Commit, commit_atomic};
 use crate::{Reconciler, SqliteJobError, StoredEventRow};
-
-/// Snapshot state stored independently after replaying through a known sequence.
-pub struct SnapshotWrite {
-    aggregate: Value,
-    last_sequence: usize,
-}
-
-impl SnapshotWrite {
-    /// Creates a snapshot write covering events through `last_sequence`.
-    pub fn new(aggregate: Value, last_sequence: usize) -> Self {
-        Self {
-            aggregate,
-            last_sequence,
-        }
-    }
-}
 
 /// Shared serialized SQLite persistence engine.
 #[derive(Clone)]
@@ -269,10 +253,26 @@ pub(crate) async fn commit_serialized(
                 current_snapshot: snapshot.snapshot_version,
             })
         },
-        |job| Ok(job.event()?),
-        |job| Ok(job.queue_payload()?),
+        PendingJob::event,
+        |job| job.queue_payload(),
     )
     .await
+}
+
+/// Snapshot state stored independently after replaying through a known sequence.
+pub struct SnapshotWrite {
+    aggregate: Value,
+    last_sequence: usize,
+}
+
+impl SnapshotWrite {
+    /// Creates a snapshot write covering events through `last_sequence`.
+    pub fn new(aggregate: Value, last_sequence: usize) -> Self {
+        Self {
+            aggregate,
+            last_sequence,
+        }
+    }
 }
 
 impl From<crate::StoreSnapshotError> for EngineError {
@@ -327,8 +327,8 @@ mod tests {
 
     use super::*;
     use event_sorcery::{
-        CompactionPolicy, JobClaimResult, JobId, JobRuntime, JobSeed, JobStoreError,
-        ReconcileError, SnapshotUpdate, WorkerName,
+        CompactionPolicy, JobClaimResult, JobId, JobRuntime, JobStoreError, ReconcileError,
+        SnapshotUpdate, WorkerName, pending_job,
     };
 
     use crate::SqliteBackend;
@@ -909,7 +909,7 @@ mod tests {
     async fn job_operations_preserve_the_existing_claim_protocol() {
         let engine = Engine::new(create_test_pool().await.unwrap());
         let id = JobId::new();
-        let seed = JobSeed::new(
+        let seed = pending_job(
             id.clone(),
             "engine-test",
             serde_json::json!({"value": 42}),
@@ -974,7 +974,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn language_neutral_job_seed_commits_with_domain_events() {
+    async fn language_neutral_pending_job_commits_with_domain_events() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool);
         let stream = StreamIdentity::new("engine-test", "one");
@@ -988,14 +988,13 @@ mod tests {
             metadata: serde_json::json!({}),
         };
         let job_id = JobId::new();
-        let request = CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(
-            JobSeed::new(
+        let request =
+            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(pending_job(
                 job_id.clone(),
                 "haskell-test",
                 serde_json::json!([0, 1, 255]),
                 1_000,
-            ),
-        );
+            ));
 
         engine.commit(request).await.unwrap();
 
@@ -1015,7 +1014,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_job_seed_instant_rolls_back_the_domain_event() {
+    async fn later_job_encoding_failure_rolls_back_the_first_job_and_its_queue_row() {
+        let engine = Engine::new(create_test_pool().await.unwrap());
+        let first = JobId::new();
+        let second = JobId::new();
+        let request =
+            CommitRequest::for_job(pending_job(first.clone(), "mail", serde_json::json!({}), 0))
+                .with_job(pending_job(
+                    second.clone(),
+                    "mail",
+                    serde_json::json!({}),
+                    i64::MAX,
+                ));
+
+        let error = engine.commit(request).await.unwrap_err();
+        assert!(matches!(error, EngineError::JobFlush(source)
+            if matches!(source.downcast_ref::<JobStoreError>(), Some(JobStoreError::InvalidInstant(i64::MAX)))));
+
+        for id in [first, second] {
+            let stream = StreamIdentity::new("job", id.to_string());
+            assert_eq!(
+                engine.load_events(&stream, None).await.unwrap(),
+                Vec::<SerializedEvent>::new()
+            );
+            assert_eq!(queue_row_count(&engine, &id).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_pending_job_instant_rolls_back_the_domain_event() {
         let pool = create_test_pool().await.unwrap();
         let engine = Engine::new(pool);
         let stream = StreamIdentity::new("engine-test", "invalid-job-instant");
@@ -1029,20 +1056,23 @@ mod tests {
             metadata: serde_json::json!({}),
         };
         let job_id = JobId::new();
-        let request = CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(
-            JobSeed::new(
+        let request =
+            CommitRequest::new(stream.clone(), std::slice::from_ref(&event)).with_job(pending_job(
                 job_id.clone(),
                 "haskell-test",
                 serde_json::json!([]),
                 i64::MAX,
-            ),
-        );
+            ));
 
         let error = engine.commit(request).await.unwrap_err();
 
         assert!(matches!(
             error,
-            EngineError::JobFlush(JobStoreError::InvalidInstant(i64::MAX))
+            EngineError::JobFlush(ref source)
+                if matches!(
+                    source.downcast_ref::<JobStoreError>(),
+                    Some(JobStoreError::InvalidInstant(i64::MAX))
+                )
         ));
         assert_eq!(
             engine.load_events(&stream, None).await.unwrap(),

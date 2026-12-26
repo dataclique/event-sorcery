@@ -6,23 +6,23 @@ license.workspace = true
 homepage.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+chrono = "0.4.45"
 cqrs-es.workspace = true
-indexed-query.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
 sqlx = { workspace = true, features = [
   "sqlite",
   "runtime-tokio",
   "tls-rustls",
 ] }
-chrono = "0.4.45"
+thiserror.workspace = true
 tokio = { version = "1.52.3", features = ["rt", "sync"] }
-event-sorcery-core.workspace = true
-futures-util.workspace = true
+tracing.workspace = true
+
 event-sorcery.workspace = true
-async-trait.workspace = true
+event-sorcery-core.workspace = true
 
 [lints]
 workspace = true
@@ -31,12 +31,13 @@ workspace = true
 apalis-core.workspace = true
 chrono = "0.4.45"
 criterion = { version = "0.8.2", features = ["async_tokio"] }
-event-sorcery = { workspace = true, features = ["test-support"] }
 tokio = { version = "1.52.3", features = [
   "macros",
   "rt-multi-thread",
   "test-util",
 ] }
+
+event-sorcery = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "store"

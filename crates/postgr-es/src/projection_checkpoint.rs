@@ -11,8 +11,8 @@
 //!     schema_version BIGINT NOT NULL,
 //!     configuration_revision TEXT NOT NULL,
 //!     write_version BIGINT NOT NULL,
-//!     feed_generation UUID NOT NULL,
-//!     checkpoint_position BIGINT,
+//!     checkpoint_tx BIGINT,
+//!     checkpoint_id BIGINT,
 //!     payload JSONB NOT NULL
 //! );
 //! ```
@@ -23,7 +23,7 @@
 //! for an active registration. Deferred triggers must not change checkpoint rows
 //! after the adapter validates them before commit.
 //!
-//! In addition to database connection and committed-feed access, grant the runtime role:
+//! In addition to database connection and read access to `events`, grant the runtime role:
 //!
 //! ```sql
 //! GRANT USAGE ON SCHEMA public TO projection_runtime;
@@ -46,20 +46,242 @@
 //! binding, and checkpoint reset or replacement in the same transaction. Rebind with
 //! the fresh token after commit. Never reuse a token or reset its write-version sequence.
 
+use cqrs_es::persist::{EventUpcaster, SerializedEvent};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Row};
 use std::num::{NonZeroU64, NonZeroUsize};
 use thiserror::Error;
 
-use event_sorcery::projection_processor::{
-    self, Candidate, CatchUpError, CatchUpStorage, DecodeDependencies, ProjectionId,
-    PublishedCheckpoint, PublishedRow, RegistrationToken, RowFence, WriteVersion,
+use event_sorcery::Projection;
+use event_sorcery::projection::{
+    Candidate, CatchUpError, EventPosition, ProjectionId, PublishedCheckpoint, PublishedRow,
+    RegistrationToken, ReplayDriver, ReplayError, ReplayStep, RowFence, WriteVersion,
 };
-use event_sorcery::{
-    CommittedEventReader, CommittedPosition, DependencyDecoder, FeedGeneration, HistoryFault,
-    Projection,
-};
+
+use crate::quote_identifier;
+
+/// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
+pub struct PostgresProjectionAdapter<Model: Projection> {
+    store: CheckpointStore,
+    token: RegistrationToken,
+    reader: FeedReader,
+    model: Model,
+    upcasters: Vec<Box<dyn EventUpcaster>>,
+    limit: NonZeroUsize,
+}
+
+impl<Model: Projection> PostgresProjectionAdapter<Model> {
+    /// Bind a registered projection to the feed and checkpoints in the same database.
+    ///
+    /// See the [provisioning contract](crate::projection_checkpoint#provisioning)
+    /// for the checkpoint table, runtime grants, and atomic replacement procedure.
+    /// Expected inputs are matched
+    /// using PostgreSQL JSONB equality; recovery receives the stored inputs.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid registrations, incompatible configuration and unreadable state.
+    pub async fn bind_to_store(
+        pool: PgPool,
+        projection_id: ProjectionId,
+        token: RegistrationToken,
+        limit: NonZeroUsize,
+        configuration: ProjectionConfiguration,
+        definition: VersionedDefinition<Model>,
+    ) -> Result<Self, PublishError> {
+        let MatchedDefinition {
+            configuration,
+            recover,
+        } = definition.match_configuration(configuration)?;
+
+        let reader = FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() });
+        Self::bind(
+            pool,
+            projection_id,
+            token,
+            reader,
+            limit,
+            configuration,
+            recover,
+        )
+        .await
+    }
+
+    /// Rebuild the checkpoint in this store from retained committed history.
+    ///
+    /// Unlike normal binding, this operation does not decode the old derived payload.
+    /// Its checkpoint and write version still fence the replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns registration, replay, or publication failures. If commit is unacknowledged
+    /// or this future is dropped during commit, use [`load_checkpoint_for_recovery`]
+    /// before deciding whether to retry. The row does not identify which attempt wrote it.
+    /// An unchanged row does not prove rollback while the original commit can still finish.
+    pub async fn rebuild_in_store(
+        pool: PgPool,
+        projection_id: ProjectionId,
+        token: RegistrationToken,
+        limit: NonZeroUsize,
+        configuration: ProjectionConfiguration,
+        definition: VersionedDefinition<Model>,
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
+        let reader = FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() });
+        let (store, RecoveredDefinition { model, upcasters }) = async {
+            let MatchedDefinition {
+                configuration,
+                recover,
+            } = definition.match_configuration(configuration)?;
+
+            let store = CheckpointStore {
+                pool,
+                projection_id,
+                configuration,
+            };
+
+            let inputs = store.load_inputs(token).await?;
+            let recovered = recover(inputs)?;
+            Ok((store, recovered))
+        }
+        .await
+        .map_err(CatchUpError::Load)?;
+
+        let original = store
+            .load_checkpoint(token)
+            .await
+            .map_err(CatchUpError::Load)?;
+
+        let head = reader.event_head().await.map_err(CatchUpError::Head)?;
+        let driver = ReplayDriver::rebuild(original, head, &model, &upcasters, limit)?;
+        drive_replay(driver, &reader, &store, token).await
+    }
+
+    /// Bind an existing registration and recover its executable definition.
+    ///
+    /// Apply [`crate::MIGRATOR`], record immutable inputs in `projection_configuration`,
+    /// and register the qualified application table in `projection_registry` before binding.
+    /// Use a fresh token when replacing an instance or its persisted state. Do not
+    /// reuse a token or write version after a reset. Grant runtime access to the registry,
+    /// configuration, and application checkpoint table alongside read access to `events`.
+    ///
+    /// The noncapturing constructor must derive the model and ordered decoder
+    /// from the verified durable inputs, not ambient settings. The reader must
+    /// refer to the same event store as `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid registration, incompatible or missing inputs, invalid
+    /// saved state, and construction failures before replay or publication.
+    async fn bind(
+        pool: PgPool,
+        projection_id: ProjectionId,
+        token: RegistrationToken,
+        reader: FeedReader,
+        limit: NonZeroUsize,
+        configuration: ProjectionConfiguration,
+        recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
+    ) -> Result<Self, PublishError> {
+        let store = CheckpointStore {
+            pool,
+            projection_id,
+            configuration,
+        };
+
+        let (inputs, row) = store.load_with_inputs(token).await?;
+        if let Some(row) = row {
+            serde_json::from_value::<Model::Payload>(row.state.payload)
+                .map_err(PublishError::SavedPayload)?;
+        }
+        let RecoveredDefinition { model, upcasters } = recover(inputs)?;
+        Ok(Self {
+            store,
+            token,
+            reader,
+            model,
+            upcasters,
+            limit,
+        })
+    }
+
+    /// Read the published state without capturing a feed boundary.
+    pub async fn load(&self) -> Result<Option<PublishedRow>, PublishError> {
+        self.store.load(self.token).await
+    }
+
+    /// Rebuild from retained history and publish once, without exposing partial replay.
+    ///
+    /// If commit is unacknowledged or the future is dropped during commit, the
+    /// replacement may already be durable. Reread with [`Self::load`] before retrying.
+    /// An unchanged row does not prove rollback while the original commit can still finish.
+    pub async fn rebuild(
+        &self,
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
+        let original = self
+            .store
+            .load_checkpoint(self.token)
+            .await
+            .map_err(CatchUpError::Load)?;
+
+        let head = self.reader.event_head().await.map_err(CatchUpError::Head)?;
+        let driver =
+            ReplayDriver::rebuild(original, head, &self.model, &self.upcasters, self.limit)?;
+
+        drive_replay(driver, &self.reader, &self.store, self.token).await
+    }
+
+    /// Catch up through the committed feed boundary captured by the processor.
+    ///
+    /// Earlier confirmed pages remain durable if a later publication fails. If commit
+    /// is unacknowledged or the future is dropped during commit, reread durable state
+    /// before retrying. A matching row does not identify the attempt that wrote it.
+    pub async fn catch_up(
+        &self,
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    where
+        Model::Payload: PartialEq,
+    {
+        let row = self
+            .store
+            .load(self.token)
+            .await
+            .map_err(CatchUpError::Load)?;
+
+        let head = self.reader.event_head().await.map_err(CatchUpError::Head)?;
+        let driver = ReplayDriver::catch_up(row, head, &self.model, &self.upcasters, self.limit)?;
+        drive_replay(driver, &self.reader, &self.store, self.token).await
+    }
+}
+
+/// Read durable checkpoint metadata without selecting or decoding the payload.
+///
+/// This verifies the registration and configuration even when normal binding fails.
+/// A returned row describes durable state, not the outcome of a particular attempt.
+/// An unchanged row does not prove rollback while the original commit can still finish.
+///
+/// # Errors
+///
+/// Returns a registration, configuration, row validation, or storage failure.
+pub async fn load_checkpoint_for_recovery(
+    pool: PgPool,
+    projection_id: ProjectionId,
+    token: RegistrationToken,
+    configuration: ProjectionConfiguration,
+) -> Result<Option<PublishedCheckpoint>, PublishError> {
+    let store = CheckpointStore {
+        pool,
+        projection_id,
+        configuration,
+    };
+
+    store.load_checkpoint(token).await
+}
 
 /// Durable configuration the caller expects to recover.
 pub struct ProjectionConfiguration {
@@ -104,236 +326,94 @@ impl<Model: Projection> VersionedDefinition<Model> {
     }
 }
 
-/// Catch-up adapter bound to one PostgreSQL registration and deterministic definition.
-pub struct PostgresProjectionAdapter<Reader, Model: Projection> {
-    store: CheckpointStore,
-    token: RegistrationToken,
-    reader: Reader,
-    model: Model,
-    decoder: DependencyDecoder<Model::Dependencies>,
-    limit: NonZeroUsize,
-}
-
-impl<Model> PostgresProjectionAdapter<crate::PostgresEventRepository, Model>
-where
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-{
-    /// Bind a registered projection to the feed and checkpoints in the same database.
-    ///
-    /// See the [provisioning contract](crate::projection_checkpoint#provisioning)
-    /// for the checkpoint table, runtime grants, and atomic replacement procedure.
-    /// Expected inputs are matched
-    /// using PostgreSQL JSONB equality; recovery receives the stored inputs.
-    ///
-    /// # Errors
-    ///
-    /// Refuses invalid registrations, incompatible configuration and unreadable state.
-    pub async fn bind_to_store(
-        pool: PgPool,
-        projection_id: ProjectionId,
-        token: RegistrationToken,
-        limit: NonZeroUsize,
-        configuration: ProjectionConfiguration,
-        definition: VersionedDefinition<Model>,
-    ) -> Result<Self, PublishError> {
-        let MatchedDefinition {
-            configuration,
-            recover,
-        } = definition.match_configuration(configuration)?;
-
-        let reader = crate::PostgresEventRepository { pool: pool.clone() };
-        Self::bind(
-            pool,
-            projection_id,
-            token,
-            reader,
-            limit,
-            configuration,
-            recover,
-        )
-        .await
-    }
-
-    /// Rebuild the checkpoint in this store from retained committed history.
-    ///
-    /// Unlike normal binding, this operation does not decode the old derived payload.
-    /// Its checkpoint and write version still fence the replacement.
-    ///
-    /// # Errors
-    ///
-    /// Returns registration, replay, or publication failures. If commit is unacknowledged
-    /// or this future is dropped during commit, use [`load_checkpoint_for_recovery`]
-    /// before deciding whether to retry. The row does not identify which attempt wrote it.
-    /// An unchanged row does not prove rollback while the original commit can still finish.
-    pub async fn rebuild_in_store(
-        pool: PgPool,
-        projection_id: ProjectionId,
-        token: RegistrationToken,
-        limit: NonZeroUsize,
-        configuration: ProjectionConfiguration,
-        definition: VersionedDefinition<Model>,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
-    where
-        Model::Payload: PartialEq,
-    {
-        let reader = crate::PostgresEventRepository { pool: pool.clone() };
-        let (store, RecoveredDefinition { model, decoder }) = async {
-            let MatchedDefinition {
-                configuration,
-                recover,
-            } = definition.match_configuration(configuration)?;
-
-            let store = CheckpointStore {
-                pool,
-                projection_id,
-                configuration,
-            };
-
-            let inputs = store.load_inputs(token).await?;
-            let recovered = recover(inputs)?;
-            Ok((store, recovered))
-        }
-        .await
-        .map_err(CatchUpError::Load)?;
-
-        projection_processor::rebuild(&reader, &store, token, &model, &decoder, limit).await
-    }
-}
-
-impl<Reader, Model> PostgresProjectionAdapter<Reader, Model>
-where
-    Reader: CommittedEventReader + Sync,
-    Model: Projection,
-    Model::Dependencies: DecodeDependencies,
-{
-    /// Bind an existing registration and recover its executable definition.
-    ///
-    /// Apply [`crate::MIGRATOR`], record immutable inputs in `projection_configuration`,
-    /// and register the qualified application table in `projection_registry` before binding.
-    /// Use a fresh token when replacing an instance or its persisted state. Do not
-    /// reuse a token or write version after a reset. Grant runtime access to the registry,
-    /// configuration, and application checkpoint table separately from feed provisioning.
-    ///
-    /// The noncapturing constructor must derive the model and ordered decoder
-    /// from the verified durable inputs, not ambient settings. The reader must
-    /// refer to the same event store as `pool`.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid registration, incompatible or missing inputs, invalid
-    /// saved state, and construction failures before replay or publication.
-    async fn bind(
-        pool: PgPool,
-        projection_id: ProjectionId,
-        token: RegistrationToken,
-        reader: Reader,
-        limit: NonZeroUsize,
-        configuration: ProjectionConfiguration,
-        recover: fn(Value) -> Result<RecoveredDefinition<Model>, PublishError>,
-    ) -> Result<Self, PublishError> {
-        let store = CheckpointStore {
-            pool,
-            projection_id,
-            configuration,
-        };
-
-        let (inputs, row) = store.load_with_inputs(token).await?;
-        if let Some(row) = row {
-            serde_json::from_value::<Model::Payload>(row.state.payload)
-                .map_err(PublishError::SavedPayload)?;
-        }
-        let RecoveredDefinition { model, decoder } = recover(inputs)?;
-        Ok(Self {
-            store,
-            token,
-            reader,
-            model,
-            decoder,
-            limit,
-        })
-    }
-
-    /// Read the published state without capturing a feed boundary.
-    pub async fn load(&self) -> Result<Option<PublishedRow>, PublishError> {
-        self.store.load(self.token).await
-    }
-
-    /// Rebuild from retained history and publish once, without exposing partial replay.
-    ///
-    /// If commit is unacknowledged or the future is dropped during commit, the
-    /// replacement may already be durable. Reread with [`Self::load`] before retrying.
-    /// An unchanged row does not prove rollback while the original commit can still finish.
-    pub async fn rebuild(
-        &self,
-    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>>
-    where
-        Model::Payload: PartialEq,
-    {
-        projection_processor::rebuild(
-            &self.reader,
-            &self.store,
-            self.token,
-            &self.model,
-            &self.decoder,
-            self.limit,
-        )
-        .await
-    }
-
-    /// Catch up through the committed feed boundary captured by the processor.
-    ///
-    /// Earlier confirmed pages remain durable if a later publication fails. If commit
-    /// is unacknowledged or the future is dropped during commit, reread durable state
-    /// before retrying. A matching row does not identify the attempt that wrote it.
-    pub async fn catch_up(
-        &self,
-    ) -> Result<PublishedRow, CatchUpError<Reader::Error, PublishError, Model::Error>>
-    where
-        Model::Payload: PartialEq,
-    {
-        projection_processor::catch_up(
-            &self.reader,
-            &self.store,
-            self.token,
-            &self.model,
-            &self.decoder,
-            self.limit,
-        )
-        .await
-    }
-}
-
-/// Read durable checkpoint metadata without selecting or decoding the payload.
-///
-/// This verifies the registration and configuration even when normal binding fails.
-/// A returned row describes durable state, not the outcome of a particular attempt.
-/// An unchanged row does not prove rollback while the original commit can still finish.
-///
-/// # Errors
-///
-/// Returns a registration, configuration, row validation, or storage failure.
-pub async fn load_checkpoint_for_recovery(
-    pool: PgPool,
-    projection_id: ProjectionId,
-    token: RegistrationToken,
-    configuration: ProjectionConfiguration,
-) -> Result<Option<PublishedCheckpoint>, PublishError> {
-    let store = CheckpointStore {
-        pool,
-        projection_id,
-        configuration,
-    };
-
-    store.load_checkpoint(token).await
-}
-
-/// Executable projection and decoder built together from durable inputs.
+/// Executable projection and upcasters built together from durable inputs.
 pub struct RecoveredDefinition<Model: Projection> {
     /// Deterministic fold for the registered definition.
     pub model: Model,
-    /// Dependency decoder with the ordered upcasters for this definition.
-    pub decoder: DependencyDecoder<Model::Dependencies>,
+    /// Ordered event upcasters for this definition.
+    pub upcasters: Vec<Box<dyn EventUpcaster>>,
+}
+
+enum FeedReader {
+    Live(crate::PostgresEventRepository),
+    #[cfg(test)]
+    Paused(std::sync::Arc<tests::PausedReader>),
+    #[cfg(test)]
+    Empty,
+}
+
+impl FeedReader {
+    async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
+        match self {
+            Self::Live(reader) => reader.event_head().await,
+            #[cfg(test)]
+            Self::Paused(paused) => paused.reader.event_head().await,
+            #[cfg(test)]
+            Self::Empty => Ok(None),
+        }
+    }
+
+    async fn read_events(
+        &self,
+        after: Option<EventPosition>,
+        through: EventPosition,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<(EventPosition, SerializedEvent)>, sqlx::Error> {
+        match self {
+            Self::Live(reader) => reader.read_events(after, through, limit).await,
+            #[cfg(test)]
+            Self::Paused(paused) => {
+                let page = paused.reader.read_events(after, through, limit).await?;
+                if page
+                    .iter()
+                    .any(|(position, _)| *position == paused.pause_at)
+                {
+                    paused.waiting.notify_one();
+                    paused.resume.notified().await;
+                }
+                Ok(page)
+            }
+            #[cfg(test)]
+            Self::Empty => Ok(Vec::new()),
+        }
+    }
+}
+
+async fn drive_replay<Model: Projection>(
+    mut driver: ReplayDriver<'_, Model>,
+    reader: &FeedReader,
+    store: &CheckpointStore,
+    token: RegistrationToken,
+) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+where
+    Model::Payload: PartialEq,
+{
+    use ReplayStep::{Complete, Publish, ReadPage};
+
+    loop {
+        match driver.next_step()? {
+            ReadPage(request) => {
+                let page = reader
+                    .read_events(request.after, request.through, request.limit)
+                    .await
+                    .map_err(|source| ReplayError::Page {
+                        through: request.through,
+                        source,
+                    })?;
+
+                driver.apply_page(request, page)?;
+            }
+            Publish { fence, candidate } => {
+                let version = store
+                    .publish(token, fence, candidate)
+                    .await
+                    .map_err(CatchUpError::Publish)?;
+
+                driver.confirm_published(version);
+            }
+            Complete(row) => return Ok(row),
+        }
+    }
 }
 
 struct CheckpointStore {
@@ -372,9 +452,7 @@ impl CheckpointStore {
     }
 }
 
-impl CatchUpStorage for CheckpointStore {
-    type Error = PublishError;
-
+impl CheckpointStore {
     async fn load(&self, token: RegistrationToken) -> Result<Option<PublishedRow>, PublishError> {
         let mut transaction = self.pool.begin().await?;
         let binding = lock_registration(&mut transaction, self.projection_id)
@@ -413,7 +491,6 @@ impl CatchUpStorage for CheckpointStore {
         use RowFence::{Absent, At};
 
         let candidate = CheckpointCandidate {
-            generation: candidate.generation,
             position: candidate.checkpoint,
             payload: candidate.payload,
         };
@@ -461,8 +538,7 @@ fn parse_write_version(version: i64) -> Result<WriteVersion, PublishError> {
 }
 
 struct CheckpointCandidate {
-    generation: FeedGeneration,
-    position: Option<CommittedPosition>,
+    position: Option<EventPosition>,
     payload: Value,
 }
 
@@ -493,15 +569,6 @@ pub enum PublishError {
     /// The registered inputs could not be decoded for the executable definition.
     #[error("cannot decode durable projection configuration inputs")]
     ConfigurationInputs(#[source] serde_json::Error),
-    /// The registered definition's dependency decoder could not be constructed.
-    #[error("cannot construct the registered projection decoder")]
-    ConfigurationDecoder(#[from] event_sorcery::DependencyDecoderConfigError),
-    /// The candidate has a different generation from its cursor or the saved row.
-    #[error("checkpoint belongs to a different feed generation")]
-    ForeignCheckpoint,
-    /// The cursor cannot be represented in persisted storage.
-    #[error("checkpoint cannot be persisted")]
-    Position(#[from] HistoryFault),
     /// The saved payload cannot be read by the registered projection.
     #[error("cannot decode saved projection payload")]
     SavedPayload(#[source] serde_json::Error),
@@ -514,9 +581,6 @@ pub enum PublishError {
     /// No larger signed storage version can be allocated.
     #[error("projection write version is exhausted")]
     VersionExhausted,
-    /// Generation encoding or decoding failed.
-    #[error("cannot encode or decode the feed generation")]
-    Generation(#[from] serde_json::Error),
     /// A publication affected more than one row.
     #[error("projection publication affected {0} rows instead of one")]
     UnexpectedRowCount(u64),
@@ -546,15 +610,14 @@ async fn publish_first(
         .await?;
 
     let active = binding.active();
-    let position = storage_position(candidate)?;
-    let generation = serde_json::to_value(candidate.generation)?;
+    let (checkpoint_tx, checkpoint_id) = storage_position(candidate.position)?;
     let QualifiedProjectionTable(table) = &active.table;
 
     let statement = format!(
         "INSERT INTO {table} (
             projection_id, schema_version, configuration_revision, write_version,
-            feed_generation, checkpoint_position, payload
-         ) VALUES ($1, $2, $3, 1, ($4::jsonb #>> '{{}}')::uuid, $5, $6)
+            checkpoint_tx, checkpoint_id, payload
+         ) VALUES ($1, $2, $3, 1, $4, $5, $6)
          ON CONFLICT (projection_id) DO NOTHING",
     );
 
@@ -563,8 +626,8 @@ async fn publish_first(
         .bind(projection_id.to_string())
         .bind(active.schema_version.raw)
         .bind(&active.configuration_revision)
-        .bind(generation)
-        .bind(position)
+        .bind(checkpoint_tx)
+        .bind(checkpoint_id)
         .bind(&candidate.payload)
         .execute(&mut *transaction)
         .await?;
@@ -583,10 +646,7 @@ async fn publish_first(
     )
     .await?;
 
-    transaction
-        .commit()
-        .await
-        .map_err(classify_publication_commit)?;
+    commit_publication(transaction).await?;
     Ok(version)
 }
 
@@ -657,8 +717,8 @@ impl RegistrationRow {
         {
             return Err(PublishError::InvalidRegistration);
         }
-        let schema = indexed_query::quote_identifier(&self.table_schema);
-        let table = indexed_query::quote_identifier(&self.table_name);
+        let schema = quote_identifier(&self.table_schema);
+        let table = quote_identifier(&self.table_name);
         Ok(ActiveRegistration {
             table: QualifiedProjectionTable(format!("{schema}.{table}")),
             schema_version,
@@ -730,8 +790,7 @@ impl ActiveRegistration {
 #[derive(Debug, PartialEq)]
 struct SavedCheckpoint {
     version: WriteVersion,
-    generation: FeedGeneration,
-    position: Option<CommittedPosition>,
+    position: Option<EventPosition>,
     payload: Value,
 }
 
@@ -740,7 +799,6 @@ impl SavedCheckpoint {
         PublishedRow {
             version: self.version,
             state: Candidate {
-                generation: self.generation,
                 checkpoint: self.position,
                 payload: self.payload,
             },
@@ -769,6 +827,7 @@ async fn load_checkpoint(
 #[cfg(test)]
 tokio::task_local! {
     static PAUSE_CHECKPOINT_COMMIT: std::sync::Arc<tokio::sync::Notify>;
+    static LOSE_PUBLICATION_ACK: ();
 }
 
 async fn advance_checkpoint(
@@ -793,16 +852,8 @@ async fn advance_checkpoint(
         .filter(|row| row.version == observed)
         .ok_or(PublishError::Conflict)?;
 
-    if row.generation != candidate.generation {
-        return Err(PublishError::ForeignCheckpoint);
-    }
-    let position = storage_position(candidate)?;
-    let previous = row
-        .checkpoint
-        .map(CommittedPosition::into_storage)
-        .transpose()?;
-
-    if previous.map(|(_, position)| position) > position {
+    let (checkpoint_tx, checkpoint_id) = storage_position(candidate.position)?;
+    if row.checkpoint > candidate.position {
         return Err(PublishError::RegressedCheckpoint);
     }
     let next_storage = observed_storage
@@ -812,7 +863,8 @@ async fn advance_checkpoint(
     let next_version = parse_write_version(next_storage)?;
     let QualifiedProjectionTable(table) = &active.table;
     let statement = format!(
-        "UPDATE {table} SET write_version = $3, checkpoint_position = $4, payload = $5
+        "UPDATE {table}
+         SET write_version = $3, checkpoint_tx = $4, checkpoint_id = $5, payload = $6
          WHERE projection_id = $1 AND write_version = $2",
     );
 
@@ -820,7 +872,8 @@ async fn advance_checkpoint(
         .bind(projection_id.to_string())
         .bind(observed_storage)
         .bind(next_storage)
-        .bind(position)
+        .bind(checkpoint_tx)
+        .bind(checkpoint_id)
         .bind(&candidate.payload)
         .execute(&mut *transaction)
         .await?;
@@ -846,11 +899,26 @@ async fn advance_checkpoint(
     {
         std::future::pending::<()>().await;
     }
-    transaction
-        .commit()
-        .await
-        .map_err(classify_publication_commit)?;
+    commit_publication(transaction).await?;
     Ok(verified)
+}
+
+async fn commit_publication(
+    transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), PublishError> {
+    let result = transaction.commit().await;
+
+    // Simulate a missing driver acknowledgement only after a real durable commit.
+    #[cfg(test)]
+    let result = result.and_then(|()| {
+        if LOSE_PUBLICATION_ACK.try_with(|()| ()).is_ok() {
+            return Err(sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()));
+        }
+
+        Ok(())
+    });
+
+    result.map_err(classify_publication_commit)
 }
 
 async fn verify_stored_checkpoint(
@@ -864,10 +932,7 @@ async fn verify_stored_checkpoint(
         .await?
         .ok_or(PublishError::IncompatibleRow)?;
 
-    if stored.version != version
-        || stored.generation != candidate.generation
-        || stored.position != candidate.position
-    {
+    if stored.version != version || stored.position != candidate.position {
         return Err(PublishError::IncompatibleRow);
     }
     if stored.payload != candidate.payload {
@@ -902,8 +967,8 @@ struct StoredCheckpoint {
     schema_version: i64,
     configuration_revision: String,
     write_version: i64,
-    generation: Value,
-    checkpoint_position: Option<i64>,
+    checkpoint_tx: Option<i64>,
+    checkpoint_id: Option<i64>,
 }
 
 impl StoredCheckpoint {
@@ -917,15 +982,16 @@ impl StoredCheckpoint {
             return Err(PublishError::IncompatibleRow);
         }
         let version = parse_write_version(self.write_version)?;
-        let uuid = serde_json::from_value(self.generation)?;
-        let checkpoint = self
-            .checkpoint_position
-            .map(|position| CommittedPosition::from_storage(uuid, position))
-            .transpose()?;
+        let checkpoint = match (self.checkpoint_tx, self.checkpoint_id) {
+            (None, None) => None,
+            (Some(tx), Some(id)) => {
+                Some(EventPosition::from_storage(tx, id).ok_or(PublishError::IncompatibleRow)?)
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(PublishError::IncompatibleRow),
+        };
 
         Ok(PublishedCheckpoint {
             version,
-            generation: FeedGeneration::from_storage(uuid),
             checkpoint,
         })
     }
@@ -952,7 +1018,7 @@ async fn read_checkpoint_row(
 
     let statement = format!(
         "SELECT schema_version, configuration_revision, write_version,
-                to_jsonb(feed_generation) AS generation, checkpoint_position{payload}
+                checkpoint_tx, checkpoint_id{payload}
          FROM {table} WHERE projection_id = $1",
     );
 
@@ -994,7 +1060,6 @@ async fn read_row(
         let metadata = StoredCheckpoint::from_row(&row)?.into_published(active)?;
         Ok(SavedCheckpoint {
             version: metadata.version,
-            generation: metadata.generation,
             position: metadata.checkpoint,
             payload: row.try_get("payload")?,
         })
@@ -1002,19 +1067,17 @@ async fn read_row(
     .transpose()
 }
 
-fn storage_position(candidate: &CheckpointCandidate) -> Result<Option<i64>, PublishError> {
-    match candidate
-        .position
-        .map(CommittedPosition::into_storage)
-        .transpose()?
-    {
-        None => Ok(None),
-        Some((generation, position))
-            if FeedGeneration::from_storage(generation) == candidate.generation =>
-        {
-            Ok(Some(position))
+fn storage_position(
+    position: Option<EventPosition>,
+) -> Result<(Option<i64>, Option<i64>), PublishError> {
+    match position {
+        None => Ok((None, None)),
+        Some(position) => {
+            let (tx, id) = position
+                .into_storage()
+                .ok_or(PublishError::IncompatibleRow)?;
+            Ok((Some(tx), Some(id)))
         }
-        Some(_) => Err(PublishError::ForeignCheckpoint),
     }
 }
 
@@ -1024,15 +1087,18 @@ mod tests {
     use serde_json::{Value, json};
     use sqlx::PgPool;
 
-    use event_sorcery::projection_processor::{
-        CatchUpError, ProjectionId, RegistrationToken, ReplayError, WriteVersion,
+    use event_sorcery::projection::{
+        CatchUpError, EventPosition, ProjectionId, RegistrationToken, ReplayError, WriteVersion,
     };
-    use event_sorcery::{CommittedPosition, FeedGeneration};
 
     use super::{CheckpointCandidate, PublishError, SavedCheckpoint, load_checkpoint};
 
     fn version(value: u64) -> WriteVersion {
         WriteVersion(std::num::NonZeroU64::new(value).unwrap())
+    }
+
+    fn pos(id: i64) -> EventPosition {
+        EventPosition::from_storage(1, id).unwrap()
     }
 
     async fn publish_first(
@@ -1091,11 +1157,8 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn publication_refuses_payloads_that_jsonb_would_change(pool: PgPool) {
         provision(&pool).await;
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
         let normalized = CheckpointCandidate {
-            generation,
-            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"amount": 1e17_f64}),
         };
         let first_failure =
@@ -1113,7 +1176,6 @@ mod tests {
         );
 
         let initial = CheckpointCandidate {
-            generation,
             position: None,
             payload: json!({"amount": 7}),
         };
@@ -1140,37 +1202,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (
-                durable.version,
-                durable.generation,
-                durable.position,
-                durable.payload
-            ),
-            (version(1), generation, None, json!({"amount": 7}))
+            (durable.version, durable.position, durable.payload),
+            (version(1), None, json!({"amount": 7}))
         );
     }
 
     #[sqlx::test(migrations = false)]
     async fn publication_rolls_back_when_storage_rewrites_checkpoint_metadata(pool: PgPool) {
         provision(&pool).await;
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
         let candidate = CheckpointCandidate {
-            generation,
-            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"total": 8}),
         };
         sqlx::raw_sql(
             "CREATE FUNCTION rewrite_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
                  IF TG_OP = 'INSERT' THEN
-                     NEW.checkpoint_position := NULL;
+                     NEW.checkpoint_tx := NULL;
+                     NEW.checkpoint_id := NULL;
                  ELSE
-                     IF NEW.payload = '{\"total\": 9}'::jsonb THEN
-                         NEW.feed_generation := '98399a18-d753-4365-b41a-d36eacea4756';
-                     ELSE
-                         NEW.write_version := OLD.write_version;
-                     END IF;
+                     NEW.write_version := OLD.write_version;
                  END IF;
                  RETURN NEW;
              END;
@@ -1195,7 +1246,6 @@ mod tests {
         );
 
         let initial = CheckpointCandidate {
-            generation,
             position: None,
             payload: json!({"total": 3}),
         };
@@ -1205,36 +1255,28 @@ mod tests {
                 .unwrap(),
             version(1)
         );
-        let rewritten_generation = CheckpointCandidate {
-            position: None,
-            payload: json!({"total": 9}),
-            ..candidate
-        };
-        for (field, candidate) in [("version", candidate), ("generation", rewritten_generation)] {
-            let advance = advance_checkpoint(
-                &pool,
-                projection_id(),
-                registration_token(),
-                version(1),
-                &candidate,
-            )
-            .await;
-            assert!(
-                matches!(advance, Err(PublishError::IncompatibleRow)),
-                "rewritten {field}: {advance:?}"
-            );
-            assert_eq!(
-                load_checkpoint(&pool, projection_id(), registration_token())
-                    .await
-                    .unwrap(),
-                Some(SavedCheckpoint {
-                    version: version(1),
-                    generation,
-                    position: None,
-                    payload: initial.payload.clone(),
-                }),
-            );
-        }
+        let advance = advance_checkpoint(
+            &pool,
+            projection_id(),
+            registration_token(),
+            version(1),
+            &candidate,
+        )
+        .await;
+        assert!(
+            matches!(advance, Err(PublishError::IncompatibleRow)),
+            "rewritten version: {advance:?}"
+        );
+        assert_eq!(
+            load_checkpoint(&pool, projection_id(), registration_token())
+                .await
+                .unwrap(),
+            Some(SavedCheckpoint {
+                version: version(1),
+                position: None,
+                payload: initial.payload.clone(),
+            }),
+        );
     }
 
     #[sqlx::test(migrations = false)]
@@ -1258,11 +1300,8 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
         let rejected = CheckpointCandidate {
-            generation,
-            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"total": -1}),
         };
         let first = publish_first(&pool, projection_id(), registration_token(), &rejected)
@@ -1281,7 +1320,6 @@ mod tests {
         );
 
         let initial = CheckpointCandidate {
-            generation,
             position: None,
             payload: json!({"total": 3}),
         };
@@ -1311,7 +1349,6 @@ mod tests {
                 .unwrap(),
             Some(SavedCheckpoint {
                 version: version(1),
-                generation,
                 position: None,
                 payload: initial.payload
             }),
@@ -1341,7 +1378,7 @@ mod tests {
             ..store
         };
         assert!(matches!(
-            event_sorcery::projection_processor::CatchUpStorage::load(&different, token).await,
+            different.load(token).await,
             Err(PublishError::IncompatibleConfiguration)
         ));
     }
@@ -1366,8 +1403,7 @@ mod tests {
             },
         };
         let token = registration_token();
-        let verify_result =
-            event_sorcery::projection_processor::CatchUpStorage::load(&store, token).await;
+        let verify_result = store.load(token).await;
         assert!(
             matches!(verify_result, Err(PublishError::IncompatibleConfiguration)),
             "{verify_result:?}"
@@ -1410,21 +1446,9 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn documented_runtime_grants_allow_checkpoint_publication(pool: PgPool) {
         provision(&pool).await;
-        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
-        for statement in [
-            "INSERT INTO public.committed_feed_lifecycle (generation) VALUES ($1::text::uuid)",
-            "INSERT INTO public.committed_feed_anchor (generation) VALUES ($1::text::uuid)",
-        ] {
-            sqlx::query(statement)
-                .bind(generation)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
         sqlx::raw_sql(
             "GRANT USAGE ON SCHEMA public TO event_sorcery_feed_test;
-             GRANT SELECT ON public.committed_feed_lifecycle, public.committed_feed_anchor,
-                 public.committed_events TO event_sorcery_feed_test;
+             GRANT SELECT ON public.events TO event_sorcery_feed_test;
              GRANT SELECT ON public.projection_registry, public.projection_configuration
                  TO event_sorcery_feed_test;
              GRANT UPDATE (projection_id) ON public.projection_registry TO event_sorcery_feed_test;
@@ -1456,7 +1480,7 @@ mod tests {
             super::VersionedDefinition {
                 schema_version: std::num::NonZeroU64::MIN,
                 revision: "initial",
-                recover: |_| recover_without_upcasters(Totals),
+                recover: |_| Ok(recover_without_upcasters(Totals)),
             },
         )
         .await
@@ -1464,10 +1488,6 @@ mod tests {
         assert_eq!(adapter.load().await.unwrap(), None);
         let published = adapter.catch_up().await.unwrap();
         assert_eq!(published.version.0.get(), 1);
-        assert_eq!(
-            published.state.generation,
-            FeedGeneration::from_storage(generation.parse().unwrap())
-        );
         assert_eq!(published.state.checkpoint, None);
         assert_eq!(published.state.payload, json!(0));
         assert_eq!(adapter.load().await.unwrap(), Some(published));
@@ -1482,8 +1502,8 @@ mod tests {
                 schema_version BIGINT NOT NULL,
                 configuration_revision TEXT NOT NULL,
                 write_version BIGINT NOT NULL,
-                feed_generation UUID NOT NULL,
-                checkpoint_position BIGINT,
+                checkpoint_tx BIGINT,
+                checkpoint_id BIGINT,
                 payload JSONB NOT NULL
             );",
         )
@@ -1503,12 +1523,11 @@ mod tests {
 
     fn recover_without_upcasters<Model: event_sorcery::Projection>(
         model: Model,
-    ) -> Result<super::RecoveredDefinition<Model>, PublishError>
-    where
-        Model::Dependencies: event_sorcery::projection_processor::DecodeDependencies,
-    {
-        let decoder = event_sorcery::DependencyDecoder::new(vec![])?;
-        Ok(super::RecoveredDefinition { model, decoder })
+    ) -> super::RecoveredDefinition<Model> {
+        super::RecoveredDefinition {
+            model,
+            upcasters: Vec::new(),
+        }
     }
 
     #[derive(serde::Deserialize)]
@@ -1542,16 +1561,11 @@ mod tests {
             multiplier,
             legacy_prefix,
         } = serde_json::from_value(inputs).map_err(PublishError::ConfigurationInputs)?;
-        let decoder = event_sorcery::DependencyDecoder::new(vec![
-            event_sorcery::ScopedUpcaster::for_entity::<crate::backend::tests::Note<1>>(
-                LegacyNoteUpcaster {
-                    prefix: legacy_prefix,
-                },
-            ),
-        ])?;
         Ok(super::RecoveredDefinition {
             model: WeightedNotes { multiplier },
-            decoder,
+            upcasters: vec![Box::new(LegacyNoteUpcaster {
+                prefix: legacy_prefix,
+            })],
         })
     }
 
@@ -1616,16 +1630,7 @@ mod tests {
         .build()
         .await
         .unwrap();
-        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
-        sqlx::raw_sql(
-            "INSERT INTO committed_feed_lifecycle (generation)
-                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
-             INSERT INTO committed_feed_anchor (generation)
-                 SELECT generation FROM committed_feed_lifecycle;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
         let bind = |pool, configuration| {
             super::PostgresProjectionAdapter::bind_to_store(
                 pool,
@@ -1642,17 +1647,18 @@ mod tests {
         };
         let note = "note".to_owned();
         store.send(&note, "first".to_owned()).await.unwrap();
+        let first = reader.event_head().await.unwrap().unwrap();
         let adapter = bind(pool.clone(), definition()).await.unwrap();
         let initial = adapter.catch_up().await.unwrap();
-        let first = CommittedPosition::from_storage(generation.parse().unwrap(), 1).unwrap();
         assert_eq!(initial.state.payload, json!(10));
         assert_eq!(initial.state.checkpoint, Some(first));
-        assert_eq!(initial.version.0.get(), 1);
+        assert_eq!(initial.version.0.get(), 2);
         drop(adapter);
 
         store.send(&note, "second".to_owned()).await.unwrap();
-        // Preserve the real writer's identity and feed reference, but give this
-        // isolated fixture the legacy wire format that predates NoteEvent::Written.
+        let second = reader.event_head().await.unwrap().unwrap();
+        // Preserve the real writer's identity, but give this isolated fixture
+        // the legacy wire format that predates NoteEvent::Written.
         let legacy = json!({"legacy_text": "x"});
         let replaced = sqlx::query(
             "UPDATE events SET event_version = '0', payload = $1
@@ -1684,7 +1690,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (saved.payload, saved.position, saved.version),
-            (json!(10), Some(first), version(1))
+            (json!(10), Some(first), version(2))
         );
 
         let expected = super::ProjectionConfiguration {
@@ -1693,56 +1699,31 @@ mod tests {
             inputs: json!({"multiplier": 2.0, "legacy_prefix": "restored:"}),
             ..definition()
         };
-        let reopened = bind(
-            pool.clone(),
-            super::ProjectionConfiguration {
-                inputs: expected.inputs.clone(),
-                ..definition()
-            },
-        )
-        .await
-        .unwrap();
+        let reopened = bind(pool.clone(), expected).await.unwrap();
         assert_eq!(reopened.load().await.unwrap(), Some(initial));
-        // Forward the bind, checkpoint, page and envelope reads. Drop only the
-        // successful COMMIT response for the checkpoint update.
-        let outcome =
-            crate::committed_feed::tests::without_commit_response(&pool, 4, async |relay| {
-                bind(relay, expected).await.unwrap().catch_up().await
-            })
-            .await;
-        assert!(matches!(
-            outcome.unwrap_err(),
-            CatchUpError::Publish(PublishError::UnknownCommit(_))
-        ));
-        let observer = bind(pool.clone(), definition()).await.unwrap();
-        let resumed = observer.load().await.unwrap().unwrap();
-        assert_eq!(reopened.catch_up().await.unwrap(), resumed);
-        let second = CommittedPosition::from_storage(generation.parse().unwrap(), 2).unwrap();
+        let resumed = reopened.catch_up().await.unwrap();
         // "first" contributes 5 * 2; upcast "restored:x" contributes 10 * 2.
         assert_eq!(resumed.state.payload, json!(30));
         assert_eq!(resumed.state.checkpoint, Some(second));
-        assert_eq!(resumed.version.0.get(), 2);
+        assert_eq!(resumed.version.0.get(), 3);
         let saved = load_checkpoint(&pool, projection_id(), registration_token())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
             (saved.payload, saved.position, saved.version),
-            (json!(30), Some(second), version(2))
+            (json!(30), Some(second), version(3))
         );
     }
 
     #[sqlx::test(migrations = false)]
     async fn bind_rejects_saved_payload_that_cannot_be_decoded(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         publish_first(
             &pool,
             projection_id(),
             registration_token(),
             &CheckpointCandidate {
-                generation,
                 position: None,
                 payload: json!("invalid"),
             },
@@ -1754,10 +1735,10 @@ mod tests {
             pool.clone(),
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty,
             std::num::NonZeroUsize::MIN,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await;
         assert!(matches!(result, Err(PublishError::SavedPayload(source)) if source.is_data()));
@@ -1774,17 +1755,15 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn invalid_durable_configuration_keeps_the_published_row(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         let bind = |definition| {
             super::PostgresProjectionAdapter::bind(
                 pool.clone(),
                 projection_id(),
                 RegistrationToken(TOKEN.parse().unwrap()),
-                EmptyFeed(generation),
+                super::FeedReader::Empty,
                 std::num::NonZeroUsize::MIN,
                 definition,
-                |_| recover_without_upcasters(Totals),
+                |_| Ok(recover_without_upcasters(Totals)),
             )
         };
         let adapter = bind(configuration()).await.unwrap();
@@ -1871,119 +1850,60 @@ mod tests {
             stored,
             SavedCheckpoint {
                 version: saved.version,
-                generation: saved.state.generation,
                 position: saved.state.checkpoint,
                 payload: saved.state.payload,
             }
         );
     }
 
-    struct PausedReader {
-        reader: crate::PostgresEventRepository,
-        pause_at: CommittedPosition,
-        waiting: tokio::sync::Notify,
-        resume: tokio::sync::Notify,
-    }
-
-    impl event_sorcery::CommittedEventReader for &PausedReader {
-        type Error = sqlx::Error;
-
-        async fn committed_head(
-            &self,
-        ) -> Result<event_sorcery::CommittedHead, event_sorcery::CommittedReadError<Self::Error>>
-        {
-            self.reader.committed_head().await
-        }
-
-        async fn read_committed(
-            &self,
-            after: Option<CommittedPosition>,
-            through: CommittedPosition,
-            limit: std::num::NonZeroUsize,
-        ) -> Result<
-            Vec<event_sorcery::CommittedEventRef>,
-            event_sorcery::CommittedReadError<Self::Error>,
-        > {
-            self.reader.read_committed(after, through, limit).await
-        }
-
-        async fn load_committed(
-            &self,
-            reference: &event_sorcery::CommittedEventRef,
-        ) -> Result<cqrs_es::persist::SerializedEvent, event_sorcery::CommittedReadError<Self::Error>>
-        {
-            if reference.position == self.pause_at {
-                self.waiting.notify_one();
-                self.resume.notified().await;
-            }
-            self.reader.load_committed(reference).await
-        }
+    pub(super) struct PausedReader {
+        pub(super) reader: crate::PostgresEventRepository,
+        pub(super) pause_at: EventPosition,
+        pub(super) waiting: tokio::sync::Notify,
+        pub(super) resume: tokio::sync::Notify,
     }
 
     #[sqlx::test(migrations = false)]
     async fn rebuild_keeps_old_row_visible_and_rejects_a_catch_up_race(pool: PgPool) {
-        crate::MIGRATOR.run(&pool).await.unwrap();
         provision(&pool).await;
         let repository = crate::PostgresEventRepository { pool: pool.clone() };
         let jobs = std::array::from_fn::<_, 2, _>(|_| event_sorcery::JobId::new());
-        for job in &jobs {
-            repository
-                .enqueue(event_sorcery::JobSeed::new(
-                    job.clone(),
-                    "fixture",
-                    json!({}),
-                    0,
-                ))
-                .await
-                .unwrap();
-        }
-        let generation_text = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
-        let uuid = generation_text.parse().unwrap();
-        sqlx::raw_sql(
-            "INSERT INTO committed_feed_lifecycle (generation)
-                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
-             INSERT INTO committed_feed_anchor (generation, position)
-                 SELECT generation, 9 FROM committed_feed_lifecycle;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        for (job, position, predecessor) in [
-            (jobs[0].clone(), 2_i64, None),
-            (jobs[1].clone(), 9, Some(2_i64)),
-        ] {
-            let affected = sqlx::query(
-                "INSERT INTO committed_events
-                    (generation, position, predecessor, aggregate_type, aggregate_id, sequence)
-                 SELECT $1::text::uuid, $2, $3, aggregate_type, aggregate_id, sequence
-                 FROM events WHERE aggregate_type = 'job' AND aggregate_id = $4",
-            )
-            .bind(generation_text)
-            .bind(position)
-            .bind(predecessor)
-            .bind(job.to_string())
-            .execute(&pool)
+        repository
+            .enqueue(event_sorcery::pending_job(
+                jobs[0].clone(),
+                "fixture",
+                json!({}),
+                0,
+            ))
             .await
-            .unwrap()
-            .rows_affected();
-            assert_eq!(affected, 1);
-        }
-        let paused = PausedReader {
+            .unwrap();
+        let first = repository.event_head().await.unwrap().unwrap();
+        repository
+            .enqueue(event_sorcery::pending_job(
+                jobs[1].clone(),
+                "fixture",
+                json!({}),
+                0,
+            ))
+            .await
+            .unwrap();
+        let head = repository.event_head().await.unwrap().unwrap();
+        let paused = std::sync::Arc::new(PausedReader {
             reader: crate::PostgresEventRepository { pool: pool.clone() },
-            pause_at: CommittedPosition::from_storage(uuid, 9).unwrap(),
+            pause_at: head,
             waiting: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
-        };
-        let token = event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap());
+        });
+        let token = RegistrationToken(TOKEN.parse().unwrap());
         let limit = std::num::NonZeroUsize::MIN;
         let rebuild = super::PostgresProjectionAdapter::bind(
             pool.clone(),
             projection_id(),
             token,
-            &paused,
+            super::FeedReader::Paused(std::sync::Arc::clone(&paused)),
             limit,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await
         .unwrap();
@@ -1991,22 +1911,18 @@ mod tests {
             pool.clone(),
             projection_id(),
             token,
-            repository,
+            super::FeedReader::Live(repository),
             limit,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await
         .unwrap();
-        let first = CommittedPosition::from_storage(uuid, 2).unwrap();
-        let head = CommittedPosition::from_storage(uuid, 9).unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
         publish_first(
             &pool,
             projection_id(),
             registration_token(),
             &CheckpointCandidate {
-                generation,
                 position: Some(first),
                 payload: json!(41),
             },
@@ -2042,9 +1958,7 @@ mod tests {
                 paused.resume.notify_one();
                 assert!(matches!(
                     pending.await.unwrap_err(),
-                    event_sorcery::projection_processor::CatchUpError::Publish(
-                        PublishError::Conflict
-                    )
+                    CatchUpError::Publish(PublishError::Conflict)
                 ));
                 assert_eq!(observer.load().await.unwrap(), Some(winner));
             } else {
@@ -2067,7 +1981,7 @@ mod tests {
         paused.resume.notify_one();
         assert!(matches!(
             pending.await.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Publish(PublishError::Conflict)
+            CatchUpError::Publish(PublishError::Conflict)
         ));
         assert_eq!(observer.load().await.unwrap(), Some(winner.clone()));
         Some(winner)
@@ -2088,9 +2002,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             observer.rebuild().await.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Publish(PublishError::Storage(
-                sqlx::Error::Database(source)
-            )) if source.message() == "rebuild rejected at commit"
+            CatchUpError::Publish(PublishError::Storage(sqlx::Error::Database(source)))
+                if source.message() == "rebuild rejected at commit"
         ));
         assert_eq!(observer.load().await.unwrap(), saved);
         sqlx::query("DROP TRIGGER reject_rebuilt_projection ON public.totals_projection")
@@ -2098,65 +2011,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Model damage in this disposable store while preserving both feed references.
-        sqlx::query(
-            "ALTER TABLE public.committed_events
-             DROP CONSTRAINT committed_events_aggregate_type_aggregate_id_sequence_fkey",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            sqlx::query(
-                "DELETE FROM public.events WHERE aggregate_type = 'job' AND aggregate_id = $1"
-            )
-            .bind(jobs[0].to_string())
-            .execute(&pool)
-            .await
-            .unwrap()
-            .rows_affected(),
-            1
-        );
-        assert_eq!(
-            event_sorcery::CommittedEventReader::committed_head(&observer.reader)
-                .await
-                .unwrap(),
-            event_sorcery::CommittedHead::At(head)
-        );
-        assert!(matches!(
-            observer.rebuild().await.unwrap_err(),
-            super::CatchUpError::Replay(event_sorcery::projection_processor::ReplayError::Envelope {
-                position,
-                source: event_sorcery::CommittedReadError::IncompleteHistory(
-                    event_sorcery::HistoryFault::MissingEnvelope(missing),
-                ),
-            }) if position == first && missing == first
-        ));
-        assert_eq!(observer.load().await.unwrap(), saved);
-
-        sqlx::query("DELETE FROM committed_events WHERE position = 9")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(matches!(
-            observer.rebuild().await.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Head(
-                event_sorcery::CommittedReadError::IncompleteHistory(
-                    event_sorcery::HistoryFault::MissingAnchor
-                )
-            )
-        ));
-        assert_eq!(observer.load().await.unwrap(), saved);
-
         sqlx::query("UPDATE public.projection_registry SET configuration_revision = 'different'")
             .execute(&pool)
             .await
             .unwrap();
         assert!(matches!(
             observer.rebuild().await.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Load(
-                PublishError::IncompatibleConfiguration
-            )
+            CatchUpError::Load(PublishError::IncompatibleConfiguration)
         ));
         sqlx::query("UPDATE public.projection_registry SET configuration_revision = 'initial'")
             .execute(&pool)
@@ -2168,14 +2029,11 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn cancelled_rebuild_rolls_back_the_written_checkpoint_before_commit(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         publish_first(
             &pool,
             projection_id(),
             registration_token(),
             &CheckpointCandidate {
-                generation,
                 position: None,
                 payload: json!(41),
             },
@@ -2186,10 +2044,10 @@ mod tests {
             pool,
             projection_id(),
             super::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty,
             std::num::NonZeroUsize::MIN,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await
         .unwrap();
@@ -2225,19 +2083,135 @@ mod tests {
         .expect("cancelled publication must allow reread and retry");
     }
 
+    async fn bound_totals(pool: &PgPool) -> super::PostgresProjectionAdapter<Totals> {
+        super::PostgresProjectionAdapter::bind(
+            pool.clone(),
+            projection_id(),
+            registration_token(),
+            super::FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() }),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| Ok(recover_without_upcasters(Totals)),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn append_job(pool: &PgPool) -> EventPosition {
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
+        reader
+            .enqueue(event_sorcery::pending_job(
+                event_sorcery::JobId::new(),
+                "fixture",
+                json!({}),
+                0,
+            ))
+            .await
+            .unwrap();
+
+        reader.event_head().await.unwrap().unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_rebuild_without_acknowledgement_is_visible_on_reread(pool: PgPool) {
+        provision(&pool).await;
+        let head = append_job(&pool).await;
+        publish_first(
+            &pool,
+            projection_id(),
+            registration_token(),
+            &CheckpointCandidate {
+                position: None,
+                payload: json!(41),
+            },
+        )
+        .await
+        .unwrap();
+        let writer = bound_totals(&pool).await;
+
+        let result = super::LOSE_PUBLICATION_ACK
+            .scope((), writer.rebuild())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CatchUpError::Publish(PublishError::UnknownCommit(_)))
+        ));
+
+        let observer = bound_totals(&pool).await;
+        let row = observer.load().await.unwrap().unwrap();
+        assert_eq!(row.version, version(2));
+        assert_eq!(row.state.checkpoint, Some(head));
+        assert_eq!(row.state.payload, json!(0));
+
+        assert_eq!(observer.catch_up().await.unwrap(), row);
+        assert_eq!(observer.rebuild().await.unwrap().version, version(3));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_first_publication_without_acknowledgement_is_not_repeated(pool: PgPool) {
+        provision(&pool).await;
+        let head = append_job(&pool).await;
+        let writer = bound_totals(&pool).await;
+
+        let result = super::LOSE_PUBLICATION_ACK
+            .scope((), writer.catch_up())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CatchUpError::Publish(PublishError::UnknownCommit(_)))
+        ));
+
+        let observer = bound_totals(&pool).await;
+        let row = observer.load().await.unwrap().unwrap();
+        assert_eq!(row.version, version(1));
+        assert_eq!(row.state.checkpoint, Some(head));
+        assert_eq!(row.state.payload, json!(0));
+
+        assert_eq!(observer.catch_up().await.unwrap(), row);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_catch_up_without_acknowledgement_resumes_after_durable_page(pool: PgPool) {
+        provision(&pool).await;
+        let writer = bound_totals(&pool).await;
+        writer.catch_up().await.unwrap();
+        let first = append_job(&pool).await;
+        let second = append_job(&pool).await;
+
+        let result = super::LOSE_PUBLICATION_ACK
+            .scope((), writer.catch_up())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CatchUpError::Publish(PublishError::UnknownCommit(_)))
+        ));
+
+        let observer = bound_totals(&pool).await;
+        let row = observer.load().await.unwrap().unwrap();
+        assert_eq!(row.version, version(2));
+        assert_eq!(row.state.checkpoint, Some(first));
+        assert_eq!(row.state.payload, json!(0));
+
+        let resumed = observer.catch_up().await.unwrap();
+        assert_eq!(resumed.version, version(3));
+        assert_eq!(resumed.state.checkpoint, Some(second));
+        assert_eq!(resumed.state.payload, json!(0));
+    }
+
     #[sqlx::test(migrations = false)]
     async fn rebuild_reports_unknown_commit_and_allows_explicit_reread(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         let adapter = super::PostgresProjectionAdapter::bind(
             pool.clone(),
             projection_id(),
-            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            RegistrationToken(TOKEN.parse().unwrap()),
+            super::FeedReader::Empty,
             std::num::NonZeroUsize::MIN,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await
         .unwrap();
@@ -2341,20 +2315,12 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
-        sqlx::raw_sql(
-            "INSERT INTO committed_feed_lifecycle (generation)
-                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
-             INSERT INTO committed_feed_anchor (generation)
-                 SELECT generation FROM committed_feed_lifecycle;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
         let note = "note".to_owned();
         writer.send(&note, "first".to_owned()).await.unwrap();
+        let first = reader.event_head().await.unwrap().unwrap();
         writer.send(&note, "second".to_owned()).await.unwrap();
+        let second = reader.event_head().await.unwrap().unwrap();
         assert_eq!(
             sqlx::query(
                 "UPDATE events SET event_version = '0', payload = $1
@@ -2369,14 +2335,11 @@ mod tests {
             1
         );
 
-        let first = CommittedPosition::from_storage(uuid, 1).unwrap();
-        let second = CommittedPosition::from_storage(uuid, 2).unwrap();
         super::publish_first(
             &pool,
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
             &CheckpointCandidate {
-                generation,
                 position: Some(first),
                 payload: json!(41),
             },
@@ -2384,17 +2347,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let paused = PausedReader {
+        let paused = std::sync::Arc::new(PausedReader {
             reader: crate::PostgresEventRepository { pool: pool.clone() },
             pause_at: second,
             waiting: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
-        };
+        });
         let adapter = super::PostgresProjectionAdapter::bind(
             pool.clone(),
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
-            &paused,
+            super::FeedReader::Paused(std::sync::Arc::clone(&paused)),
             std::num::NonZeroUsize::MIN,
             definition,
             recover_weighted_notes,
@@ -2402,14 +2365,22 @@ mod tests {
         .await
         .unwrap();
         let persisted = || {
-            sqlx::query_as::<_, (Value, Option<i64>, i64, String)>(
-                "SELECT payload, checkpoint_position, write_version, configuration_revision
+            sqlx::query_as::<_, (Value, Option<i64>, Option<i64>, i64, String)>(
+                "SELECT payload, checkpoint_tx, checkpoint_id, write_version, configuration_revision
                  FROM public.totals_projection WHERE projection_id = $1",
             )
             .bind(ID)
             .fetch_one(&pool)
         };
-        let original = (json!(41), Some(1), 1, "weighted-notes".to_owned());
+        let (first_tx, first_id) = first.into_storage().unwrap();
+        let (second_tx, second_id) = second.into_storage().unwrap();
+        let original = (
+            json!(41),
+            Some(first_tx),
+            Some(first_id),
+            1,
+            "weighted-notes".to_owned(),
+        );
         assert_eq!(persisted().await.unwrap(), original);
 
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2450,7 +2421,13 @@ mod tests {
         assert_eq!(rebuilt.version.0.get(), 2);
         assert_eq!(
             persisted().await.unwrap(),
-            (json!(30), Some(2), 2, "weighted-notes".to_owned())
+            (
+                json!(30),
+                Some(second_tx),
+                Some(second_id),
+                2,
+                "weighted-notes".to_owned()
+            )
         );
 
         let rebuilt = tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(async {
@@ -2470,100 +2447,12 @@ mod tests {
         assert_eq!(rebuilt.version.0.get(), 3);
         assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
 
+        let third = reader.event_head().await.unwrap().unwrap();
         let caught_up = adapter.catch_up().await.unwrap();
-        let third = CommittedPosition::from_storage(uuid, 3).unwrap();
         assert_eq!(caught_up.state.checkpoint, Some(third));
         assert_eq!(caught_up.state.payload, json!(38));
         assert_eq!(caught_up.version.0.get(), 4);
         assert_eq!(adapter.catch_up().await.unwrap(), caught_up);
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn committed_rebuild_without_acknowledgement_is_visible_on_reread(pool: PgPool) {
-        provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
-        let token = event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap());
-        let repository = crate::PostgresEventRepository { pool: pool.clone() };
-        sqlx::raw_sql(
-            "INSERT INTO public.committed_feed_lifecycle (generation)
-                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
-             INSERT INTO public.committed_feed_anchor (generation)
-                 SELECT generation FROM public.committed_feed_lifecycle;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        repository
-            .enqueue(event_sorcery::JobSeed::new(
-                event_sorcery::JobId::new(),
-                "fixture",
-                json!({}),
-                0,
-            ))
-            .await
-            .unwrap();
-        let event_sorcery::CommittedHead::At(head) =
-            event_sorcery::CommittedEventReader::committed_head(&repository)
-                .await
-                .unwrap()
-        else {
-            panic!("enqueue must advance the committed feed");
-        };
-        publish_first(
-            &pool,
-            projection_id(),
-            registration_token(),
-            &CheckpointCandidate {
-                generation,
-                position: None,
-                payload: json!(41),
-            },
-        )
-        .await
-        .unwrap();
-        let bind = |pool| {
-            super::PostgresProjectionAdapter::bind(
-                pool,
-                projection_id(),
-                token,
-                crate::PostgresEventRepository {
-                    pool: repository.pool.clone(),
-                },
-                std::num::NonZeroUsize::MIN,
-                configuration(),
-                |_| recover_without_upcasters(Totals),
-            )
-        };
-        let observer = bind(pool.clone()).await.unwrap();
-        let initial = observer.load().await.unwrap().unwrap();
-        assert_eq!(initial.state.payload, json!(41));
-        assert_eq!(initial.state.checkpoint, None);
-        // Pass the bind and checkpoint reads; drop only the publication acknowledgement.
-        let outcome =
-            crate::committed_feed::tests::without_commit_response(&pool, 2, async |relay| {
-                bind(relay).await.unwrap().rebuild().await
-            })
-            .await;
-        let error = outcome.unwrap_err();
-        let publication = std::error::Error::source(&error)
-            .and_then(|source| source.downcast_ref::<PublishError>())
-            .expect("rebuild must expose the typed publication error");
-        assert!(matches!(publication, PublishError::UnknownCommit(_)));
-        let uncertain = std::error::Error::source(publication)
-            .and_then(|source| source.downcast_ref::<crate::UnknownCommitOutcome>())
-            .expect("publication must preserve the typed uncertain outcome");
-        assert!(matches!(
-            std::error::Error::source(uncertain)
-                .and_then(|source| source.downcast_ref::<sqlx::Error>()),
-            Some(sqlx::Error::Io(_))
-        ));
-        let durable = observer.load().await.unwrap().unwrap();
-        assert_eq!(durable.version.0.get(), 2);
-        assert_eq!(durable.state.generation, generation);
-        assert_eq!(durable.state.checkpoint, Some(head));
-        assert_eq!(durable.state.payload, json!(0));
-        assert_eq!(observer.rebuild().await.unwrap().version.0.get(), 3);
     }
 
     struct RejectNotes;
@@ -2591,7 +2480,6 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn rebuild_decode_and_fold_errors_preserve_the_published_row(pool: PgPool) {
-        crate::MIGRATOR.run(&pool).await.unwrap();
         provision(&pool).await;
         let backend = crate::PostgresBackend { pool: pool.clone() };
         let store =
@@ -2603,31 +2491,13 @@ mod tests {
             .send(&"note".to_owned(), "text".to_owned())
             .await
             .unwrap();
-        let generation_text = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
-        let uuid = generation_text.parse().unwrap();
-        let position = CommittedPosition::from_storage(uuid, 2).unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
-        sqlx::raw_sql(
-            "INSERT INTO committed_feed_lifecycle (generation)
-                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
-             INSERT INTO committed_feed_anchor (generation, position)
-                 SELECT generation, 2 FROM committed_feed_lifecycle;
-             INSERT INTO committed_events
-                 (generation, position, aggregate_type, aggregate_id, sequence)
-                 SELECT lifecycle.generation, 2, events.aggregate_type, events.aggregate_id,
-                        events.sequence
-                 FROM events CROSS JOIN committed_feed_lifecycle lifecycle
-                 WHERE events.aggregate_type = 'NativeNote' AND events.aggregate_id = 'note';",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
+        let position = reader.event_head().await.unwrap().unwrap();
         publish_first(
             &pool,
             projection_id(),
             registration_token(),
             &CheckpointCandidate {
-                generation,
                 position: None,
                 payload: json!(41),
             },
@@ -2637,11 +2507,11 @@ mod tests {
         let adapter = super::PostgresProjectionAdapter::bind(
             pool.clone(),
             projection_id(),
-            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
-            crate::PostgresEventRepository { pool: pool.clone() },
+            RegistrationToken(TOKEN.parse().unwrap()),
+            super::FeedReader::Live(reader),
             std::num::NonZeroUsize::MIN,
             configuration(),
-            |_| recover_without_upcasters(RejectNotes),
+            |_| Ok(recover_without_upcasters(RejectNotes)),
         )
         .await
         .unwrap();
@@ -2657,7 +2527,7 @@ mod tests {
         assert!(matches!(adapter.rebuild().await.unwrap_err(),
             CatchUpError::Replay(ReplayError::Decode {
                 position: failed, source,
-            }) if failed == position && matches!(*source, event_sorcery::DependencyDecodeError::UnsupportedVersion { .. })
+            }) if failed == position && matches!(*source, event_sorcery::DecodeError::UnsupportedVersion { .. })
         ));
         assert_eq!(adapter.load().await.unwrap(), original);
     }
@@ -2665,30 +2535,23 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn rebuild_rejects_invalid_durable_configuration_without_publishing(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         let adapter = super::PostgresProjectionAdapter::bind(
             pool.clone(),
             projection_id(),
-            event_sorcery::projection_processor::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            RegistrationToken(TOKEN.parse().unwrap()),
+            super::FeedReader::Empty,
             std::num::NonZeroUsize::MIN,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await
         .unwrap();
-        let checkpoint = CommittedPosition::from_storage(
-            "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
-            9,
-        )
-        .unwrap();
+        let checkpoint = pos(9);
         super::publish_first(
             &pool,
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
             &CheckpointCandidate {
-                generation,
                 position: Some(checkpoint),
                 payload: json!(41),
             },
@@ -2705,14 +2568,14 @@ mod tests {
         assert_eq!(adapter.load().await.unwrap(), Some(original));
 
         let persisted = || {
-            sqlx::query_as::<_, (serde_json::Value, Option<i64>, i64)>(
-                "SELECT payload, checkpoint_position, write_version
+            sqlx::query_as::<_, (serde_json::Value, Option<i64>, Option<i64>, i64)>(
+                "SELECT payload, checkpoint_tx, checkpoint_id, write_version
              FROM public.totals_projection WHERE projection_id = $1",
             )
             .bind(ID)
             .fetch_one(&pool)
         };
-        let expected = (json!(41), Some(9), 1);
+        let expected = (json!(41), Some(1), Some(9), 1);
         assert_eq!(persisted().await.unwrap(), expected);
 
         sqlx::query(
@@ -2724,9 +2587,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             adapter.rebuild().await.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Load(
-                PublishError::IncompatibleConfiguration
-            )
+            CatchUpError::Load(PublishError::IncompatibleConfiguration)
         ));
         assert_eq!(persisted().await.unwrap(), expected);
 
@@ -2741,56 +2602,9 @@ mod tests {
         .unwrap();
         assert!(matches!(
             adapter.rebuild().await.unwrap_err(),
-            event_sorcery::projection_processor::CatchUpError::Load(
-                PublishError::MissingConfiguration
-            )
+            CatchUpError::Load(PublishError::MissingConfiguration)
         ));
         assert_eq!(persisted().await.unwrap(), expected);
-    }
-
-    struct EmptyFeed(FeedGeneration);
-
-    impl event_sorcery::CommittedEventReader for EmptyFeed {
-        type Error = event_sorcery::Never;
-
-        fn committed_head(
-            &self,
-        ) -> impl Future<
-            Output = Result<
-                event_sorcery::CommittedHead,
-                event_sorcery::CommittedReadError<Self::Error>,
-            >,
-        > {
-            std::future::ready(Ok(event_sorcery::CommittedHead::Empty {
-                generation: self.0,
-            }))
-        }
-
-        fn read_committed(
-            &self,
-            _: Option<CommittedPosition>,
-            _: CommittedPosition,
-            _: std::num::NonZeroUsize,
-        ) -> impl Future<
-            Output = Result<
-                Vec<event_sorcery::CommittedEventRef>,
-                event_sorcery::CommittedReadError<Self::Error>,
-            >,
-        > {
-            std::future::ready(Err(event_sorcery::CommittedReadError::InvalidRange))
-        }
-
-        fn load_committed(
-            &self,
-            _: &event_sorcery::CommittedEventRef,
-        ) -> impl Future<
-            Output = Result<
-                cqrs_es::persist::SerializedEvent,
-                event_sorcery::CommittedReadError<Self::Error>,
-            >,
-        > {
-            std::future::ready(Err(event_sorcery::CommittedReadError::InvalidRange))
-        }
     }
 
     struct Totals;
@@ -2835,27 +2649,17 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
-        sqlx::raw_sql(
-            "INSERT INTO public.committed_feed_lifecycle (generation)
-                 VALUES ('4647b956-0af1-47fd-89a0-6a17f81e3d4c');
-             INSERT INTO public.committed_feed_anchor (generation)
-                 SELECT generation FROM public.committed_feed_lifecycle;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
         writer
             .send(&"note".to_owned(), "retained".to_owned())
             .await
             .unwrap();
+        let head = reader.event_head().await.unwrap().unwrap();
         super::publish_first(
             &pool,
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
             &CheckpointCandidate {
-                generation,
                 position: None,
                 payload: json!("invalid"),
             },
@@ -2905,7 +2709,6 @@ mod tests {
         .unwrap()
         .expect("recovery can read the existing row even when normal binding refuses it");
         assert_eq!(raw.version.0.get(), 1);
-        assert_eq!(raw.generation, generation);
         assert_eq!(raw.checkpoint, None);
         sqlx::query(
             "UPDATE public.totals_projection SET payload = '1e400'::jsonb WHERE projection_id = $1",
@@ -2925,7 +2728,6 @@ mod tests {
             .unwrap()
             .expect("unreadable payload still has a checkpoint");
         assert_eq!(metadata.version, raw.version);
-        assert_eq!(metadata.generation, generation);
         assert_eq!(metadata.checkpoint, None);
         let rebuilt = super::PostgresProjectionAdapter::rebuild_in_store(
             pool.clone(),
@@ -2938,11 +2740,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rebuilt.version.0.get(), 2);
-        assert_eq!(rebuilt.state.generation, generation);
-        assert_eq!(
-            rebuilt.state.checkpoint,
-            Some(CommittedPosition::from_storage(uuid, 1).unwrap())
-        );
+        assert_eq!(rebuilt.state.checkpoint, Some(head));
         assert_eq!(rebuilt.state.payload, json!(16));
         assert_eq!(bind().await.unwrap().load().await.unwrap(), Some(rebuilt));
     }
@@ -2950,23 +2748,20 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn bound_adapter_publishes_and_reloads_the_empty_feed_default(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         let adapter = super::PostgresProjectionAdapter::bind(
             pool,
             projection_id(),
             RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty,
             std::num::NonZeroUsize::MIN,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await
         .unwrap();
         assert_eq!(adapter.load().await.unwrap(), None);
         let row = adapter.catch_up().await.unwrap();
         assert_eq!(row.version.0.get(), 1);
-        assert_eq!(row.state.generation, generation);
         assert_eq!(row.state.checkpoint, None);
         assert_eq!(row.state.payload, json!(0));
         assert_eq!(adapter.load().await.unwrap(), Some(row.clone()));
@@ -2980,18 +2775,9 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn rebuild_from_absence_cannot_replace_a_competing_first_publication(pool: PgPool) {
         provision(&pool).await;
-        let mut activation = pool.begin().await.unwrap();
-        sqlx::query("INSERT INTO public.committed_feed_lifecycle DEFAULT VALUES")
-            .execute(&mut *activation)
-            .await
-            .unwrap();
-        crate::committed_feed::activate_fresh_feed(&mut activation)
-            .await
-            .unwrap();
-        activation.commit().await.unwrap();
         let reader = crate::PostgresEventRepository { pool: pool.clone() };
         reader
-            .enqueue(event_sorcery::JobSeed::new(
+            .enqueue(event_sorcery::pending_job(
                 event_sorcery::JobId::new(),
                 "race",
                 json!({}),
@@ -2999,19 +2785,17 @@ mod tests {
             ))
             .await
             .unwrap();
-        let event_sorcery::CommittedHead::At(head) =
-            event_sorcery::CommittedEventReader::committed_head(&reader)
-                .await
-                .unwrap()
-        else {
-            panic!("expected committed job");
-        };
-        let paused = PausedReader {
+        let head = reader
+            .event_head()
+            .await
+            .unwrap()
+            .expect("expected committed job");
+        let paused = std::sync::Arc::new(PausedReader {
             reader,
             pause_at: head,
             waiting: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
-        };
+        });
         let races = async {
             for (operation, identity) in [
                 ("catch_up", "01ARZ3NDEKTSV4RRFFQ69G5FAX"),
@@ -3032,10 +2816,10 @@ mod tests {
                     pool.clone(),
                     id,
                     token,
-                    &paused,
+                    super::FeedReader::Paused(std::sync::Arc::clone(&paused)),
                     std::num::NonZeroUsize::MIN,
                     configuration(),
-                    |_| recover_without_upcasters(Totals),
+                    |_| Ok(recover_without_upcasters(Totals)),
                 )
                 .await
                 .unwrap();
@@ -3043,10 +2827,10 @@ mod tests {
                     pool.clone(),
                     id,
                     token,
-                    crate::PostgresEventRepository { pool: pool.clone() },
+                    super::FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() }),
                     std::num::NonZeroUsize::MIN,
                     configuration(),
-                    |_| recover_without_upcasters(Totals),
+                    |_| Ok(recover_without_upcasters(Totals)),
                 )
                 .await
                 .unwrap();
@@ -3079,23 +2863,20 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn rebuild_publishes_the_first_checkpoint(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         let adapter = super::PostgresProjectionAdapter::bind(
             pool,
             projection_id(),
             super::RegistrationToken(TOKEN.parse().unwrap()),
-            EmptyFeed(generation),
+            super::FeedReader::Empty,
             std::num::NonZeroUsize::MIN,
             configuration(),
-            |_| recover_without_upcasters(Totals),
+            |_| Ok(recover_without_upcasters(Totals)),
         )
         .await
         .unwrap();
         assert_eq!(adapter.load().await.unwrap(), None);
         let rebuilt = adapter.rebuild().await.unwrap();
         assert_eq!(rebuilt.version.0.get(), 1);
-        assert_eq!(rebuilt.state.generation, generation);
         assert_eq!(rebuilt.state.checkpoint, None);
         assert_eq!(rebuilt.state.payload, json!(0));
         assert_eq!(adapter.load().await.unwrap(), Some(rebuilt));
@@ -3104,17 +2885,15 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn catch_up_rereads_after_disconnect_during_first_publication(pool: PgPool) {
         provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
         let bind = || {
             super::PostgresProjectionAdapter::bind(
                 pool.clone(),
                 projection_id(),
                 RegistrationToken(TOKEN.parse().unwrap()),
-                EmptyFeed(generation),
+                super::FeedReader::Empty,
                 std::num::NonZeroUsize::MIN,
                 configuration(),
-                |_| recover_without_upcasters(Totals),
+                |_| Ok(recover_without_upcasters(Totals)),
             )
         };
         let writer = bind().await.unwrap();
@@ -3155,60 +2934,18 @@ mod tests {
         let published = bind().await.unwrap().catch_up().await.unwrap();
         assert_eq!(published.version.0.get(), 1);
         assert_eq!(published.state.checkpoint, None);
-        assert_eq!(published.state.generation, generation);
         assert_eq!(published.state.payload, json!(0));
         assert_eq!(observer.load().await.unwrap(), Some(published));
     }
 
     #[sqlx::test(migrations = false)]
-    async fn catch_up_rereads_a_committed_first_publication_without_rewriting(pool: PgPool) {
-        provision(&pool).await;
-        let generation =
-            FeedGeneration::from_storage("4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap());
-        let bind = |pool| {
-            super::PostgresProjectionAdapter::bind(
-                pool,
-                projection_id(),
-                RegistrationToken(TOKEN.parse().unwrap()),
-                EmptyFeed(generation),
-                std::num::NonZeroUsize::MIN,
-                configuration(),
-                |_| recover_without_upcasters(Totals),
-            )
-        };
-        let observer = bind(pool.clone()).await.unwrap();
-        assert_eq!(observer.load().await.unwrap(), None);
-
-        // Allow the bind and catch-up read commits, then drop the first publish response.
-        let outcome =
-            crate::committed_feed::tests::without_commit_response(&pool, 2, async |relay| {
-                bind(relay).await.unwrap().catch_up().await
-            })
-            .await;
-        assert!(matches!(
-            outcome.unwrap_err(),
-            CatchUpError::Publish(PublishError::UnknownCommit(_))
-        ));
-
-        let persisted = observer.load().await.unwrap().unwrap();
-        assert_eq!(persisted.version.0.get(), 1);
-        assert_eq!(persisted.state.checkpoint, None);
-        assert_eq!(persisted.state.generation, generation);
-        assert_eq!(persisted.state.payload, json!(0));
-        let reopened = bind(pool).await.unwrap();
-        assert_eq!(reopened.catch_up().await.unwrap(), persisted);
-        assert_eq!(reopened.load().await.unwrap(), Some(persisted));
-    }
-
-    #[sqlx::test(migrations = false)]
     async fn real_reader_catches_up_in_bounded_pages_and_resumes_after_reopen(pool: PgPool) {
-        crate::MIGRATOR.run(&pool).await.unwrap();
         provision(&pool).await;
         let repository = crate::PostgresEventRepository { pool: pool.clone() };
         let jobs = std::array::from_fn::<_, 3, _>(|_| event_sorcery::JobId::new());
-        for job in &jobs {
+        for job in &jobs[..2] {
             repository
-                .enqueue(event_sorcery::JobSeed::new(
+                .enqueue(event_sorcery::pending_job(
                     job.clone(),
                     "fixture",
                     json!({}),
@@ -3217,48 +2954,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-
-        // Seed reader-only metadata for already persisted events in this isolated fixture.
-        let generation = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
-        sqlx::query("INSERT INTO committed_feed_lifecycle (generation) VALUES ($1::text::uuid)")
-            .bind(generation)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let add_reference = |job: event_sorcery::JobId, position: i64, predecessor: Option<i64>| {
-            sqlx::query(
-                "INSERT INTO committed_events
-                    (generation, position, predecessor, aggregate_type, aggregate_id, sequence)
-                 SELECT $1::text::uuid, $2, $3, aggregate_type, aggregate_id, sequence
-                 FROM events WHERE aggregate_type = 'job' AND aggregate_id = $4",
-            )
-            .bind(generation)
-            .bind(position)
-            .bind(predecessor)
-            .bind(job.to_string())
-            .execute(&pool)
-        };
-        assert_eq!(
-            add_reference(jobs[0].clone(), 2, None)
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        assert_eq!(
-            add_reference(jobs[1].clone(), 9, Some(2))
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        sqlx::query(
-            "INSERT INTO committed_feed_anchor (generation, position) VALUES ($1::text::uuid, 9)",
-        )
-        .bind(generation)
-        .execute(&pool)
-        .await
-        .unwrap();
+        let second = repository.event_head().await.unwrap().unwrap();
 
         let bind = |revision| {
             super::PostgresProjectionAdapter::bind_to_store(
@@ -3270,7 +2966,7 @@ mod tests {
                 super::VersionedDefinition {
                     schema_version: std::num::NonZeroU64::MIN,
                     revision,
-                    recover: |_| recover_without_upcasters(Totals),
+                    recover: |_| Ok(recover_without_upcasters(Totals)),
                 },
             )
         };
@@ -3281,35 +2977,26 @@ mod tests {
         let adapter = bind("initial").await.unwrap();
         assert_eq!(adapter.load().await.unwrap(), None);
         let initial = adapter.catch_up().await.unwrap();
-        let uuid = generation.parse().unwrap();
         assert_eq!(initial.version.0.get(), 2);
-        assert_eq!(initial.state.generation, FeedGeneration::from_storage(uuid));
-        assert_eq!(
-            initial.state.checkpoint,
-            Some(CommittedPosition::from_storage(uuid, 9).unwrap())
-        );
+        assert_eq!(initial.state.checkpoint, Some(second));
         assert_eq!(initial.state.payload, json!(0));
         drop(adapter);
 
-        assert_eq!(
-            add_reference(jobs[2].clone(), 21, Some(9))
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        sqlx::query("UPDATE committed_feed_anchor SET position = 21 WHERE singleton")
-            .execute(&pool)
+        repository
+            .enqueue(event_sorcery::pending_job(
+                jobs[2].clone(),
+                "fixture",
+                json!({}),
+                0,
+            ))
             .await
             .unwrap();
+        let third = repository.event_head().await.unwrap().unwrap();
         let reopened = bind("initial").await.unwrap();
         assert_eq!(reopened.load().await.unwrap(), Some(initial));
         let resumed = reopened.catch_up().await.unwrap();
         assert_eq!(resumed.version.0.get(), 3);
-        assert_eq!(
-            resumed.state.checkpoint,
-            Some(CommittedPosition::from_storage(uuid, 21).unwrap())
-        );
+        assert_eq!(resumed.state.checkpoint, Some(third));
         assert_eq!(resumed.state.payload, json!(0));
         assert_eq!(reopened.catch_up().await.unwrap(), resumed);
         assert_eq!(reopened.load().await.unwrap(), Some(resumed));
@@ -3319,9 +3006,6 @@ mod tests {
     async fn invalid_saved_version_prevents_load_and_advance(pool: PgPool) {
         provision(&pool).await;
         let candidate = CheckpointCandidate {
-            generation: FeedGeneration::from_storage(
-                "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap(),
-            ),
             position: None,
             payload: json!(0),
         };
@@ -3350,17 +3034,65 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn recovery_requires_both_checkpoint_coordinates_or_neither(pool: PgPool) {
+        provision(&pool).await;
+        let load = || {
+            super::load_checkpoint_for_recovery(
+                pool.clone(),
+                projection_id(),
+                registration_token(),
+                configuration(),
+            )
+        };
+
+        let candidate = CheckpointCandidate {
+            position: Some(pos(4)),
+            payload: json!({"total": 3}),
+        };
+        publish_first(&pool, projection_id(), registration_token(), &candidate)
+            .await
+            .unwrap();
+        let initial = load().await.unwrap().unwrap();
+        assert_eq!(initial.version, version(1));
+        assert_eq!(initial.checkpoint, Some(pos(4)));
+
+        for (tx, id) in [
+            (None, Some(4_i64)),
+            (Some(1_i64), None),
+            (Some(-1), Some(4)),
+            (Some(1), Some(0)),
+        ] {
+            sqlx::query(
+                "UPDATE public.totals_projection SET checkpoint_tx = $1, checkpoint_id = $2",
+            )
+            .bind(tx)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            assert!(matches!(load().await, Err(PublishError::IncompatibleRow)));
+        }
+
+        sqlx::query(
+            "UPDATE public.totals_projection SET checkpoint_tx = NULL, checkpoint_id = NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(load().await.unwrap().unwrap().checkpoint, None);
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn reload_advances_checkpoint_and_rejects_stale_writers(pool: PgPool) {
         provision(&pool).await;
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
         let first = CheckpointCandidate {
-            generation: FeedGeneration::from_storage(uuid),
-            position: Some(CommittedPosition::from_storage(uuid, 2).unwrap()),
+            position: Some(pos(2)),
             payload: json!({"total": 3}),
         };
         let next = CheckpointCandidate {
-            generation: first.generation,
-            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"total": 8}),
         };
         assert_eq!(
@@ -3380,33 +3112,9 @@ mod tests {
             observed,
             SavedCheckpoint {
                 version: version(1),
-                generation: first.generation,
                 position: first.position,
                 payload: json!({"total": 3})
             }
-        );
-        let foreign_uuid = "98399a18-d753-4365-b41a-d36eacea4756".parse().unwrap();
-        let foreign = CheckpointCandidate {
-            generation: FeedGeneration::from_storage(foreign_uuid),
-            position: Some(CommittedPosition::from_storage(foreign_uuid, 9).unwrap()),
-            payload: json!({"total": 8}),
-        };
-        let error = advance_checkpoint(
-            &pool,
-            projection_id(),
-            registration_token(),
-            observed.version,
-            &foreign,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error, PublishError::ForeignCheckpoint));
-        assert_eq!(
-            load_checkpoint(&pool, projection_id(), registration_token())
-                .await
-                .unwrap()
-                .as_ref(),
-            Some(&observed)
         );
 
         assert_eq!(
@@ -3461,7 +3169,6 @@ mod tests {
                 .unwrap(),
             Some(SavedCheckpoint {
                 version: version(2),
-                generation: next.generation,
                 position: next.position,
                 payload: json!({"total": 8})
             })
@@ -3471,11 +3178,8 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn advancing_an_exhausted_version_preserves_the_saved_page(pool: PgPool) {
         provision(&pool).await;
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
-        let original_position = CommittedPosition::from_storage(uuid, 2).unwrap();
+        let original_position = pos(2);
         let initial = CheckpointCandidate {
-            generation,
             position: Some(original_position),
             payload: json!({"total": 3}),
         };
@@ -3499,8 +3203,7 @@ mod tests {
         assert_eq!(observed.version, max_version);
 
         let next = CheckpointCandidate {
-            generation,
-            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"total": 8}),
         };
         let error = advance_checkpoint(
@@ -3519,7 +3222,6 @@ mod tests {
                 .unwrap(),
             Some(SavedCheckpoint {
                 version: max_version,
-                generation,
                 position: Some(original_position),
                 payload: json!({"total": 3}),
             }),
@@ -3529,11 +3231,8 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn competing_page_writes_cannot_both_consume_the_same_version(pool: PgPool) {
         provision(&pool).await;
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
         let initial = CheckpointCandidate {
-            generation,
-            position: Some(CommittedPosition::from_storage(uuid, 2).unwrap()),
+            position: Some(pos(2)),
             payload: json!({"total": 3}),
         };
         publish_first(&pool, projection_id(), registration_token(), &initial)
@@ -3544,15 +3243,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let earlier_position = CommittedPosition::from_storage(uuid, 9).unwrap();
-        let later_position = CommittedPosition::from_storage(uuid, 21).unwrap();
+        let earlier_position = pos(9);
+        let later_position = pos(21);
         let earlier = CheckpointCandidate {
-            generation,
             position: Some(earlier_position),
             payload: json!({"total": 8}),
         };
         let later = CheckpointCandidate {
-            generation,
             position: Some(later_position),
             payload: json!({"total": 13}),
         };
@@ -3631,7 +3328,6 @@ mod tests {
                 .unwrap(),
             Some(SavedCheckpoint {
                 version: version(2),
-                generation,
                 position: Some(position),
                 payload,
             }),
@@ -3654,16 +3350,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
         let initial = CheckpointCandidate {
-            generation,
-            position: Some(CommittedPosition::from_storage(uuid, 2).unwrap()),
+            position: Some(pos(2)),
             payload: json!({"total": 3}),
         };
         let next = CheckpointCandidate {
-            generation,
-            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"total": 8}),
         };
         assert_eq!(
@@ -3736,7 +3428,6 @@ mod tests {
                     .unwrap(),
                 Some(SavedCheckpoint {
                     version: version(2),
-                    generation,
                     position: next.position,
                     payload: next.payload,
                 })
@@ -3757,10 +3448,8 @@ mod tests {
         .await
         .unwrap();
 
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
         let first = CheckpointCandidate {
-            generation: FeedGeneration::from_storage(uuid),
-            position: Some(CommittedPosition::from_storage(uuid, 2).unwrap()),
+            position: Some(pos(2)),
             payload: json!({"total": 3}),
         };
         publish_first(&pool, projection_id(), registration_token(), &first)
@@ -3771,8 +3460,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let rejected = CheckpointCandidate {
-            generation: first.generation,
-            position: Some(CommittedPosition::from_storage(uuid, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"total": -1}),
         };
         let error = advance_checkpoint(
@@ -3818,7 +3506,6 @@ mod tests {
                 .unwrap(),
             Some(SavedCheckpoint {
                 version: version(2),
-                generation: corrected.generation,
                 position: corrected.position,
                 payload: corrected.payload,
             }),
@@ -3828,16 +3515,12 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn competing_first_writes_preserve_the_winners_complete_checkpoint(pool: PgPool) {
         provision(&pool).await;
-        let generation_id = "4647b956-0af1-47fd-89a0-6a17f81e3d4c";
-        let generation = generation_id.parse().unwrap();
         let first = CheckpointCandidate {
-            generation: FeedGeneration::from_storage(generation),
             position: None,
             payload: json!({"total": 0}),
         };
         let second = CheckpointCandidate {
-            generation: first.generation,
-            position: Some(CommittedPosition::from_storage(generation, 9).unwrap()),
+            position: Some(pos(9)),
             payload: json!({"total": 42}),
         };
         let wrong_token = publish_first(
@@ -3849,18 +3532,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(wrong_token, PublishError::Stale));
-        let foreign = CheckpointCandidate {
-            generation: FeedGeneration::from_storage(
-                "c5800eb4-795a-41ce-96bc-8fa5489c7a98".parse().unwrap(),
-            ),
-            position: second.position,
-            payload: json!({"total": -1}),
-        };
-        let wrong_generation =
-            publish_first(&pool, projection_id(), registration_token(), &foreign)
-                .await
-                .unwrap_err();
-        assert!(matches!(wrong_generation, PublishError::ForeignCheckpoint));
 
         let mut gate = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE public.totals_projection IN SHARE MODE")
@@ -3896,21 +3567,20 @@ mod tests {
         )
         .await
         .expect("both writers must reach INSERT before either can publish");
-        let (checkpoint, payload) = match (first_result, second_result) {
+        let (checkpoint_tx, checkpoint_id, payload) = match (first_result, second_result) {
             (Ok(published), Err(PublishError::Conflict)) if published == version(1) => {
-                (None, first.payload)
+                (None, None, first.payload)
             }
-            (Err(PublishError::Conflict), Ok(published)) if published == version(1) => (
-                second
-                    .position
-                    .map(|position| position.into_storage().unwrap().1),
-                second.payload,
-            ),
+            (Err(PublishError::Conflict), Ok(published)) if published == version(1) => {
+                let (tx, id) = second.position.unwrap().into_storage().unwrap();
+                (Some(tx), Some(id), second.payload)
+            }
             other => panic!("expected one version-1 publication and one conflict: {other:?}"),
         };
-        let rows: Vec<(i64, String, i64, String, Option<i64>, serde_json::Value)> = sqlx::query_as(
+        type TotalsProjectionRow = (i64, String, i64, Option<i64>, Option<i64>, Value);
+        let rows: Vec<TotalsProjectionRow> = sqlx::query_as(
             "SELECT schema_version, configuration_revision, write_version,
-                    feed_generation::text, checkpoint_position, payload
+                    checkpoint_tx, checkpoint_id, payload
              FROM public.totals_projection",
         )
         .fetch_all(&pool)
@@ -3922,8 +3592,8 @@ mod tests {
                 1,
                 "initial".to_owned(),
                 1,
-                generation_id.to_owned(),
-                checkpoint,
+                checkpoint_tx,
+                checkpoint_id,
                 payload
             )]
         );
@@ -3932,10 +3602,7 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn retired_and_stale_tokens_take_precedence_over_row_fence_conflicts(pool: PgPool) {
         provision(&pool).await;
-        let uuid = "4647b956-0af1-47fd-89a0-6a17f81e3d4c".parse().unwrap();
-        let generation = FeedGeneration::from_storage(uuid);
         let initial = CheckpointCandidate {
-            generation,
             position: None,
             payload: json!({"total": 1}),
         };
@@ -3996,7 +3663,7 @@ mod tests {
             super::VersionedDefinition {
                 schema_version: std::num::NonZeroU64::MIN,
                 revision: "different",
-                recover: |_| recover_without_upcasters(Totals),
+                recover: |_| Ok(recover_without_upcasters(Totals)),
             },
         )
         .await
@@ -4036,7 +3703,7 @@ mod tests {
             super::VersionedDefinition {
                 schema_version: std::num::NonZeroU64::MIN,
                 revision: "initial",
-                recover: |_| recover_without_upcasters(Totals),
+                recover: |_| Ok(recover_without_upcasters(Totals)),
             },
         )
         .await
@@ -4057,7 +3724,7 @@ mod tests {
             super::VersionedDefinition {
                 schema_version: std::num::NonZeroU64::MIN,
                 revision: "initial",
-                recover: |_| recover_without_upcasters(Totals),
+                recover: |_| Ok(recover_without_upcasters(Totals)),
             },
         )
         .await

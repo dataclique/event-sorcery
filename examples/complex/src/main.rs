@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 
 use event_sorcery::{
-    DispatchError, DispatchResult, DispatchStatus, JobRuntime, PersistenceBackend, StoreBuilder,
+    DispatchError, DispatchResult, DispatchStatus, EventBackend, JobRuntime, StoreBuilder,
     load_entity, worker,
 };
 use postgr_es::PostgresBackend;

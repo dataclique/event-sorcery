@@ -36,18 +36,20 @@ specification, GitHub issue and implementation plan.
 This Cargo workspace builds libraries, not an application. Keep dependencies
 pointing from adapters to the framework, never the reverse.
 
-- `crates/core` owns driver-free persistence contracts. Use
-  [`ViewBackend::Repo`](crates/core/src/view_backend.rs) to express repository
-  bounds without exposing the private `Lifecycle<Entity>` adapter.
-- `crates/indexed-query` owns query contracts, SQL lowering and validation.
-  Adapters own native encoding and execution.
-- `crates/event-sorcery` owns `EventSourced`, typed stores, projections, schema
-  registration, reactors and durable job policy. Keep both its normal and test
-  dependency graphs free of SQLite and PostgreSQL drivers.
+- `crates/core` (`event-sorcery-core`) owns `EventSourced`, typed stores,
+  materialized views, deterministic projections, schema registration, reactors
+  and driver-free persistence contracts. Keep its normal and test dependency
+  graphs free of Apalis, Tower, SQLite and PostgreSQL drivers.
+- `crates/job` (`event-sorcery-job`) owns durable jobs, dispatch, recovery and
+  workers. Keep its normal and test dependency graphs free of SQLite and
+  PostgreSQL drivers.
+- The root crate (`event-sorcery`, `src/`) re-exports `event-sorcery-core` and,
+  under the default `jobs` feature, `event-sorcery-job`. Keep its normal and
+  test dependency graphs free of SQLite and PostgreSQL drivers.
 - `crates/sqlite-es` and `crates/postgr-es` own backend repositories, migrations
   and native integration. SQLite also works as a standalone `cqrs-es` backend.
-- `crates/event-sorcery-ffi` provides the C ABI, generated header and static
-  library for language bindings.
+- `crates/ffi` (`event-sorcery-ffi`) provides the C ABI, generated header and
+  static library for language bindings.
 
 Group sibling modules with repeated feature or backend prefixes under one owner.
 Extract a feature-gated group into a crate only when dependencies can point one
