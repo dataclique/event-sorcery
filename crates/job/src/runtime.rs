@@ -605,6 +605,18 @@ mod tests {
     }
 
     #[test]
+    fn runtime_preserves_the_invalid_instant_without_misclassifying_delay_overflow() {
+        use JobRuntimeError::{Aggregate, InvalidInstant};
+
+        let invalid = JobRuntimeError::<Never>::from(JobStoreError::InvalidInstant(i64::MAX));
+        let overflow = JobRuntimeError::<Never>::from(JobStoreError::DelayOverflow);
+
+        assert!(matches!(invalid, InvalidInstant(i64::MAX)));
+        assert!(matches!(overflow, Aggregate(source)
+            if matches!(source.downcast_ref::<JobStoreError>(), Some(JobStoreError::DelayOverflow))));
+    }
+
+    #[test]
     fn a_claim_deadline_must_fit_both_the_clock_and_persisted_integer() {
         let last = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
         assert!(valid_claim_deadline(last - 1, 1));

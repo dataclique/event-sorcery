@@ -1,4 +1,4 @@
-//! Backend-agnostic projection for loading entity state from
+//! Backend-agnostic view for loading entity state from
 //! materialized views.
 //!
 //! Generic over an explicitly selected [`EventBackend`](crate::EventBackend).
@@ -28,7 +28,7 @@ use crate::{CompactionPolicy, EventSourced, StreamIdentity, Table, validate_snap
 /// Materialized view of an event-sourced entity.
 ///
 /// Provides [`load`](Self::load) to retrieve a single entity by ID.
-/// Native projections also provide [`load_all`](Self::load_all) and
+/// Native materialized views also provide [`load_all`](Self::load_all) and
 /// [`filter`](Self::filter) for typed column queries.
 /// The backend is explicit in named types: `MaterializedView<Position, Backend>`.
 /// Constructed through the selected native backend during wiring or directly
@@ -45,7 +45,7 @@ where
     Entity: EventSourced<Materialized = Table>,
     Backend: EventBackend,
 {
-    /// Constructs a native projection without applying migrations or recording schema.
+    /// Constructs a native view without applying migrations or recording schema.
     pub fn with_backend(backend: Backend) -> Self {
         let table = Entity::MATERIALIZED_VIEW;
         let repo = Arc::new(backend.view_repo::<Lifecycle<Entity>, Lifecycle<Entity>>(table));
@@ -239,7 +239,7 @@ pub struct MaterializedViewReplayRow {
 
 #[derive(Debug, thiserror::Error)]
 #[error("materialized view checkpoint and payload must both be present or absent")]
-struct IncompleteProjectionCheckpoint;
+struct IncompleteViewCheckpoint;
 
 impl TryFrom<(String, Option<i64>, Option<String>, i64, Option<i64>)>
     for MaterializedViewReplayRow
@@ -269,9 +269,7 @@ impl TryFrom<(String, Option<i64>, Option<String>, i64, Option<i64>)>
                 payload,
             }),
             (None, Some(_)) | (Some(_), None) => {
-                return Err(sqlx::Error::Decode(Box::new(
-                    IncompleteProjectionCheckpoint,
-                )));
+                return Err(sqlx::Error::Decode(Box::new(IncompleteViewCheckpoint)));
             }
         };
 
@@ -472,13 +470,13 @@ where
 #[derive(Debug, thiserror::Error)]
 pub enum MaterializedViewError<Entity: EventSourced> {
     /// Replay requires an entity configured to retain its event history.
-    #[error("projection recovery requires retained history for aggregate '{aggregate_type}'")]
+    #[error("view recovery requires retained history for aggregate '{aggregate_type}'")]
     RequiresRetainedHistory {
-        /// Entity type whose projection cannot be recovered from compactable history.
+        /// Entity type whose view cannot be recovered from compactable history.
         aggregate_type: &'static str,
     },
     /// A rebuild needs history covered by a snapshot that cannot be proven complete.
-    #[error("cannot rebuild projection: {0}")]
+    #[error("cannot rebuild view: {0}")]
     UnprovenSnapshotHistory(#[source] crate::ReconcileError),
     /// Catch-up cannot prove coverage between the view and the stored snapshot.
     #[error(
@@ -486,7 +484,7 @@ pub enum MaterializedViewError<Entity: EventSourced> {
          after {after}, through {covered_through}, retained {retained_events}"
     )]
     UnprovenReplayRange {
-        /// Aggregate whose projection could not catch up.
+        /// Aggregate whose view could not catch up.
         stream: crate::StreamIdentity,
         /// Last event already covered by the decoded view, or zero for replay from scratch.
         after: u64,
@@ -495,8 +493,8 @@ pub enum MaterializedViewError<Entity: EventSourced> {
         /// Number of retained events in the required snapshot-covered range.
         retained_events: u64,
     },
-    /// This operation requires a projection associated with a native view table.
-    #[error("operation requires a projection backed by a native persistence adapter")]
+    /// This operation requires a view associated with a native view table.
+    #[error("operation requires a view backed by a native persistence adapter")]
     MissingViewTable,
     #[error("column '{column}' does not exist in table '{table}'")]
     ColumnNotFound { column: Column, table: String },
@@ -515,7 +513,7 @@ pub enum MaterializedViewError<Entity: EventSourced> {
         aggregate_id: String,
         source: serde_json::Error,
     },
-    #[error("projection query failed: {0}")]
+    #[error("view query failed: {0}")]
     Sqlx(#[from] sqlx::Error),
     #[error("view repository operation failed: {0}")]
     Persistence(#[from] PersistenceError),
@@ -563,13 +561,13 @@ impl GapWait {
     }
 }
 
-pub(crate) struct ProjectionQuery<Entity: EventSourced, Backend: EventBackend> {
-    /// The builder's recovered native projection, shared with the caller.
-    pub(crate) projection: Arc<MaterializedView<Entity, Backend>>,
+pub(crate) struct ViewQuery<Entity: EventSourced, Backend: EventBackend> {
+    /// The builder's recovered native view, shared with the caller.
+    pub(crate) view: Arc<MaterializedView<Entity, Backend>>,
 }
 
 #[async_trait]
-impl<Entity, Backend> Query<Lifecycle<Entity>> for ProjectionQuery<Entity, Backend>
+impl<Entity, Backend> Query<Lifecycle<Entity>> for ViewQuery<Entity, Backend>
 where
     Entity: EventSourced<Materialized = Table> + 'static,
     Backend: EventBackend,
@@ -580,7 +578,7 @@ where
             warn!(
                 aggregate_id,
                 aggregate_type = Entity::AGGREGATE_TYPE,
-                "Failed to parse aggregate ID in projection query"
+                "Failed to parse aggregate ID in view query"
             );
             return;
         };
@@ -589,15 +587,15 @@ where
         for envelope in events {
             let Some(sequence) = NonZeroUsize::new(envelope.sequence) else {
                 error!(%view_id, sequence = envelope.sequence,
-                    "Persisted event has an invalid zero sequence; refusing projection delivery");
+                    "Persisted event has an invalid zero sequence; refusing view delivery");
                 continue;
             };
             let gap = self
-                .projection
+                .view
                 .deliver(
                     &view_id,
                     &envelope.payload,
-                    self.projection.table.and(Some(sequence)),
+                    self.view.table.and(Some(sequence)),
                     &mut gap_wait,
                 )
                 .await;
@@ -605,7 +603,7 @@ where
                 let mode = MaterializedViewRecoveryMode::CatchUpOne {
                     aggregate_id: aggregate_id.to_owned(),
                 };
-                if let Some(backend) = &self.projection.backend
+                if let Some(backend) = &self.view.backend
                     && let Err(error) = backend.recover_view::<Entity>(&mode).await
                 {
                     error!(%view_id, covered, sequence = sequence.get(), ?error,
@@ -700,7 +698,7 @@ impl<Entity: EventSourced, Backend: EventBackend> MaterializedView<Entity, Backe
                 Ok(None | Some(SkippedDelivery::Covered)) => return None,
                 Ok(Some(SkippedDelivery::InvalidCheckpoint(version))) => {
                     error!(%view_id, version,
-                        "Invalid projection checkpoint; refusing event delivery");
+                        "Invalid view checkpoint; refusing event delivery");
                     return None;
                 }
                 Ok(Some(SkippedDelivery::Gap(gap))) => {
@@ -856,10 +854,11 @@ pub(crate) mod tests {
         Agg: cqrs_es::Aggregate,
     {
         fn with(entries: Vec<(&str, View)>) -> Self {
-            let mut views = HashMap::new();
-            for (aggregate_id, view) in entries {
-                views.insert(aggregate_id.to_string(), view);
-            }
+            let views = entries
+                .into_iter()
+                .map(|(id, view)| (id.to_owned(), view))
+                .collect();
+
             Self {
                 views: RwLock::new(views),
                 _phantom: PhantomData,
@@ -901,7 +900,9 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone)]
-    pub(crate) struct StubEventRepo;
+    pub(crate) struct StubEventRepo(
+        pub(crate) fn(&[SerializedEvent]) -> Result<(), PersistenceError>,
+    );
 
     impl PersistedEventRepository for StubEventRepo {
         fn get_events<A: Aggregate>(
@@ -933,10 +934,10 @@ pub(crate) mod tests {
 
         fn persist<A: Aggregate>(
             &self,
-            _events: &[SerializedEvent],
+            events: &[SerializedEvent],
             _snapshot_update: Option<(String, serde_json::Value, usize)>,
         ) -> impl Future<Output = Result<(), PersistenceError>> + Send {
-            std::future::ready(Ok(()))
+            ready((self.0)(events))
         }
 
         fn stream_events<A: Aggregate>(
@@ -988,7 +989,7 @@ pub(crate) mod tests {
         type BootstrapError = Never;
 
         fn persistence_repo(&self, _policy: CompactionPolicy) -> Self::PersistenceRepo {
-            StubEventRepo
+            StubEventRepo(|_| Ok(()))
         }
 
         fn view_repo<ViewState, AggregateType>(
@@ -1057,7 +1058,7 @@ pub(crate) mod tests {
     }
 
     type TestInMemoryRepo = InMemoryRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
-    type TestProjection = MaterializedView<TestEntity, InMemoryViewBackend>;
+    type TestView = MaterializedView<TestEntity, InMemoryViewBackend>;
 
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1166,7 +1167,7 @@ pub(crate) mod tests {
         type BootstrapError = Never;
 
         fn persistence_repo(&self, _policy: CompactionPolicy) -> Self::PersistenceRepo {
-            StubEventRepo
+            StubEventRepo(|_| Ok(()))
         }
 
         fn view_repo<ViewState, AggregateType>(
@@ -1235,7 +1236,7 @@ pub(crate) mod tests {
     }
 
     type TestConflictingRepo = ConflictingRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
-    type TestConflictingProjection = MaterializedView<TestEntity, ConflictingViewBackend>;
+    type TestConflictingView = MaterializedView<TestEntity, ConflictingViewBackend>;
 
     /// Minimal `sqlx::error::DatabaseError` impl so tests don't need real
     /// SQLite lock contention -- just a stand-in with a controllable
@@ -1419,7 +1420,7 @@ pub(crate) mod tests {
         type BootstrapError = Never;
 
         fn persistence_repo(&self, _policy: CompactionPolicy) -> Self::PersistenceRepo {
-            StubEventRepo
+            StubEventRepo(|_| Ok(()))
         }
 
         fn view_repo<ViewState, AggregateType>(
@@ -1505,7 +1506,7 @@ pub(crate) mod tests {
     }
 
     type TestBusyRepo = BusyRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
-    type TestBusyProjection = MaterializedView<TestEntity, BusyViewBackend>;
+    type TestBusyView = MaterializedView<TestEntity, BusyViewBackend>;
 
     // `Counter` (defined below for the `catch_up` tests) has an `evolve` that
     // actually mutates its state, unlike `TestEntity`'s no-op `evolve`. The
@@ -1513,7 +1514,7 @@ pub(crate) mod tests {
     // than a genuinely retried-and-applied one) would show up as a failed
     // assertion instead of passing either way.
     type CounterBusyRepo = BusyRepo<Lifecycle<Counter>, Lifecycle<Counter>>;
-    type CounterBusyProjection = MaterializedView<Counter, BusyViewBackend>;
+    type CounterBusyView = MaterializedView<Counter, BusyViewBackend>;
 
     #[tokio::test]
     async fn react_retries_on_optimistic_lock_conflict() {
@@ -1522,14 +1523,14 @@ pub(crate) mod tests {
         };
         let repo: TestConflictingRepo =
             ConflictingRepo::new(2).with_view("id-1", Lifecycle::Live(entity));
-        let projection: TestConflictingProjection = MaterializedView::new(Arc::new(repo));
+        let view: TestConflictingView = MaterializedView::new(Arc::new(repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
-        projection.react(event).await.unwrap();
+        view.react(event).await.unwrap();
 
         // evolve clones the entity unchanged, but the update was persisted
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
         assert_eq!(
             result,
             Some(TestEntity {
@@ -1546,18 +1547,18 @@ pub(crate) mod tests {
         };
         let repo: Arc<TestConflictingRepo> =
             Arc::new(ConflictingRepo::new(11).with_view("id-1", Lifecycle::Live(entity.clone())));
-        let projection: TestConflictingProjection = MaterializedView::new(Arc::clone(&repo));
+        let view: TestConflictingView = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
         // Should not panic -- react swallows the error
-        projection.react(event).await.unwrap();
+        view.react(event).await.unwrap();
 
         // All 11 attempts were made (counter decremented from 11 to 0)
         assert_eq!(repo.remaining_conflicts.load(Ordering::SeqCst), 0);
 
         // View should still have the original entity (update never succeeded)
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
         assert_eq!(result, Some(entity));
     }
 
@@ -1568,13 +1569,13 @@ pub(crate) mod tests {
         };
         let repo: TestConflictingRepo =
             ConflictingRepo::new(0).with_view("id-1", Lifecycle::Live(entity));
-        let projection: TestConflictingProjection = MaterializedView::new(Arc::new(repo));
+        let view: TestConflictingView = MaterializedView::new(Arc::new(repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
-        projection.react(event).await.unwrap();
+        view.react(event).await.unwrap();
 
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
         assert_eq!(
             result,
             Some(TestEntity {
@@ -1586,20 +1587,17 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn native_dispatch_waits_one_budget_and_attempts_recovery_once() {
         let id = "id-1".to_string();
-        let projection = Arc::new(CounterBusyProjection::with_backend(BusyViewBackend {
+        let view = Arc::new(CounterBusyView::with_backend(BusyViewBackend {
             recoveries: Arc::new(AtomicU32::new(0)),
         }));
-        projection
-            .repo
+        view.repo
             .update_view(
                 Lifecycle::Live(Counter { value: 0 }),
                 ViewContext::new(id.clone(), 0),
             )
             .await
             .unwrap();
-        let query = ProjectionQuery {
-            projection: projection.clone(),
-        };
+        let query = ViewQuery { view: view.clone() };
         let batch = [3, 4].map(|sequence| EventEnvelope {
             aggregate_id: id.clone(),
             sequence,
@@ -1611,30 +1609,22 @@ pub(crate) mod tests {
         query.dispatch(&id, &batch).await;
 
         assert_eq!(started_at.elapsed(), Duration::from_millis(4_270));
-        assert_eq!(projection.repo.recoveries.load(Ordering::SeqCst), 1);
-        let (_, context) = projection
-            .repo
-            .load_with_context(&id)
-            .await
-            .unwrap()
-            .unwrap();
+        assert_eq!(view.repo.recoveries.load(Ordering::SeqCst), 1);
+        let (_, context) = view.repo.load_with_context(&id).await.unwrap().unwrap();
         assert_eq!(context.version, 1);
-        assert_eq!(
-            projection.load(&id).await.unwrap(),
-            Some(Counter { value: 0 })
-        );
+        assert_eq!(view.load(&id).await.unwrap(), Some(Counter { value: 0 }));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_second_gap_cannot_restart_the_batch_wait() {
         let repo: Arc<CounterBusyRepo> =
             Arc::new(BusyRepo::new(0).with_view("id-1", Lifecycle::Live(Counter { value: 0 })));
-        let projection: CounterBusyProjection = MaterializedView::new(repo);
+        let view: CounterBusyView = MaterializedView::new(repo);
         let event = CounterEvent::Incremented;
         let mut wait = GapWait::for_batch();
         let initial_time = tokio::time::Instant::now();
         for sequence in [3, 4] {
-            let gap = projection
+            let gap = view
                 .deliver(
                     "id-1",
                     &event,
@@ -1648,7 +1638,7 @@ pub(crate) mod tests {
             assert_eq!(initial_time.elapsed(), Duration::from_millis(4_270));
         }
         assert_eq!(
-            projection.load(&"id-1".to_string()).await.unwrap(),
+            view.load(&"id-1".to_string()).await.unwrap(),
             Some(Counter { value: 0 })
         );
     }
@@ -1657,20 +1647,19 @@ pub(crate) mod tests {
     async fn custom_repository_keeps_opaque_versions_during_sequenced_delivery() {
         let repo: Arc<CounterBusyRepo> =
             Arc::new(BusyRepo::new(0).with_view("id-1", Lifecycle::Live(Counter { value: 0 })));
-        let projection: CounterBusyProjection = MaterializedView::new(repo);
+        let view: CounterBusyView = MaterializedView::new(repo);
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
-        projection
-            .react_with_context(
-                event,
-                ReactorContext {
-                    sequence: Some(3_usize.try_into().unwrap()),
-                },
-            )
-            .await
-            .unwrap();
+        view.react_with_context(
+            event,
+            ReactorContext {
+                sequence: Some(3_usize.try_into().unwrap()),
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            projection.load(&"id-1".to_string()).await.unwrap(),
+            view.load(&"id-1".to_string()).await.unwrap(),
             Some(Counter { value: 1 })
         );
     }
@@ -1680,12 +1669,12 @@ pub(crate) mod tests {
         // Succeeds on the 3rd attempt, so total sleep is 10ms + 20ms -- fast.
         let repo: Arc<CounterBusyRepo> =
             Arc::new(BusyRepo::new(2).with_view("id-1", Lifecycle::Live(Counter { value: 0 })));
-        let projection: CounterBusyProjection = MaterializedView::new(Arc::clone(&repo));
+        let view: CounterBusyView = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
 
-        projection.react(event).await.unwrap();
+        view.react(event).await.unwrap();
 
         // Both busy failures were consumed by retries before the write succeeded.
         assert_eq!(repo.remaining_busy_failures.load(Ordering::SeqCst), 0);
@@ -1693,7 +1682,7 @@ pub(crate) mod tests {
         // Counter::evolve actually increments the value, so this only passes
         // if the retried write was truly applied -- a silently dropped update
         // (e.g. a missing/broken retry arm) would leave the view at 0.
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
         assert_eq!(result, Some(Counter { value: 1 }));
     }
 
@@ -1704,12 +1693,12 @@ pub(crate) mod tests {
             BusyRepo::new_with_load_failures(2)
                 .with_view("id-1", Lifecycle::Live(Counter { value: 0 })),
         );
-        let projection: CounterBusyProjection = MaterializedView::new(Arc::clone(&repo));
+        let view: CounterBusyView = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
 
-        projection.react(event).await.unwrap();
+        view.react(event).await.unwrap();
 
         // Both load-busy failures were consumed by retries before the load
         // succeeded.
@@ -1717,7 +1706,7 @@ pub(crate) mod tests {
 
         // Proves the retried load was followed by a real applied write, not a
         // silently dropped update.
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
         assert_eq!(result, Some(Counter { value: 1 }));
     }
 
@@ -1728,19 +1717,19 @@ pub(crate) mod tests {
             BusyRepo::new_with_load_failures(11)
                 .with_view("id-1", Lifecycle::Live(Counter { value: 0 })),
         );
-        let projection: CounterBusyProjection = MaterializedView::new(Arc::clone(&repo));
+        let view: CounterBusyView = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, CounterEvent), Never> =
             OneOf::Here(("id-1".to_string(), CounterEvent::Incremented));
 
         // Should not panic -- react swallows the error
-        projection.react(event).await.unwrap();
+        view.react(event).await.unwrap();
 
         // All 11 attempts were made (counter decremented from 11 to 0)
         assert_eq!(repo.remaining_load_busy_failures.load(Ordering::SeqCst), 0);
 
         // View should still have the original value (update never succeeded)
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
         assert_eq!(result, Some(Counter { value: 0 }));
     }
 
@@ -1752,18 +1741,18 @@ pub(crate) mod tests {
         };
         let repo: Arc<TestBusyRepo> =
             Arc::new(BusyRepo::new(11).with_view("id-1", Lifecycle::Live(entity.clone())));
-        let projection: TestBusyProjection = MaterializedView::new(Arc::clone(&repo));
+        let view: TestBusyView = MaterializedView::new(Arc::clone(&repo));
 
         let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
 
         // Should not panic -- react swallows the error
-        projection.react(event).await.unwrap();
+        view.react(event).await.unwrap();
 
         // All 11 attempts were made (counter decremented from 11 to 0)
         assert_eq!(repo.remaining_busy_failures.load(Ordering::SeqCst), 0);
 
         // View should still have the original entity (update never succeeded)
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
         assert_eq!(result, Some(entity));
     }
 
@@ -1774,9 +1763,9 @@ pub(crate) mod tests {
         };
         let repo: TestInMemoryRepo =
             InMemoryRepo::with(vec![("id-1", Lifecycle::Live(entity.clone()))]);
-        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
+        let view: TestView = MaterializedView::new(Arc::new(repo));
 
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
 
         assert_eq!(result, Some(entity));
     }
@@ -1831,9 +1820,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn load_missing_view_returns_none() {
         let repo: TestInMemoryRepo = InMemoryRepo::with(vec![]);
-        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
+        let view: TestView = MaterializedView::new(Arc::new(repo));
 
-        let result = projection.load(&"nonexistent".to_string()).await.unwrap();
+        let result = view.load(&"nonexistent".to_string()).await.unwrap();
 
         assert_eq!(result, None);
     }
@@ -1841,9 +1830,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn load_uninitialized_returns_none() {
         let repo: TestInMemoryRepo = InMemoryRepo::with(vec![("id-1", Lifecycle::Uninitialized)]);
-        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
+        let view: TestView = MaterializedView::new(Arc::new(repo));
 
-        let result = projection.load(&"id-1".to_string()).await.unwrap();
+        let result = view.load(&"id-1".to_string()).await.unwrap();
 
         assert_eq!(result, None);
     }
@@ -1858,15 +1847,31 @@ pub(crate) mod tests {
                 last_valid_entity: None,
             },
         )]);
-        let projection: TestProjection = MaterializedView::new(Arc::new(repo));
+        let view: TestView = MaterializedView::new(Arc::new(repo));
 
-        let result = projection.load(&"id-1".to_string()).await;
+        let result = view.load(&"id-1".to_string()).await;
 
         assert!(matches!(
             result.unwrap_err(),
             MaterializedViewError::Lifecycle(boxed)
                 if matches!(*boxed, LifecycleError::EventCantOriginate { .. })
         ));
+    }
+
+    #[test]
+    fn recovery_requires_complete_history_for_every_snapshot() {
+        let complete = SnapshotHistory::from(("first".to_owned(), 2, 2));
+        let incomplete = SnapshotHistory::from(("second".to_owned(), 3, 2));
+
+        validate_materialized_view_recovery::<Counter>(std::slice::from_ref(&complete)).unwrap();
+        let error =
+            validate_materialized_view_recovery::<Counter>(&[complete, incomplete]).unwrap_err();
+
+        assert!(
+            matches!(error, MaterializedViewError::UnprovenSnapshotHistory(
+            crate::ReconcileError::UnprovenSnapshotHistory { stream, covered_sequence: 3, retained_events: 2 }
+        ) if stream == StreamIdentity::new("Counter", "second"))
+        );
     }
 
     // -- catch_up tests --

@@ -46,7 +46,7 @@ pub fn plan_test_claim(
 /// Failures from the job queue conformance helpers.
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveredJobQueryError {
-    /// Native startup could not recover or register the queue projection.
+    /// Native startup could not recover or register the queue view.
     #[error(transparent)]
     Reconcile(#[from] ReconcileError),
     /// Reading the recovered materialized view failed; the source retains the original error.
@@ -63,14 +63,14 @@ impl From<MaterializedViewError<JobState>> for RecoveredJobQueryError {
     }
 }
 
-/// Recovers the canonical job queue and reads one row through the typed projection.
+/// Recovers the canonical job queue and reads one row through the typed view.
 /// The serialized state is for adapter conformance assertions, not a public job model.
 pub async fn recover_job_queue_row<Backend: EventBackend>(
     backend: &Backend,
     job_id: &JobId,
 ) -> Result<Option<serde_json::Value>, RecoveredJobQueryError> {
-    let projection = backend.reconcile_view::<JobState>().await?;
-    let state = projection.load(job_id).await?;
+    let view = backend.reconcile_view::<JobState>().await?;
+    let state = view.load(job_id).await?;
 
     Ok(state.map(serde_json::to_value).transpose()?)
 }

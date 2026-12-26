@@ -236,8 +236,9 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use serde_json::json;
 
-    use super::{guard_snapshot, reconcile_schema};
+    use super::{SCHEMA_REGISTRY_ID, guard_snapshot, reconcile_schema, register_schema};
     use crate::lifecycle::Lifecycle;
+    use crate::view::tests::StubEventRepo;
     use crate::{
         CompactionPolicy, DomainEvent, Effect, EventSourced, Never, Nil, ReconcileError,
         SchemaReconciliation,
@@ -298,6 +299,32 @@ mod tests {
         async fn transition(&self, value: u64) -> Result<Effect<Self>, Never> {
             Self::initialize(value).await
         }
+    }
+
+    #[tokio::test]
+    async fn registration_records_the_entity_version_and_propagates_write_conflicts() {
+        let repository = StubEventRepo(|events| {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].aggregate_id, SCHEMA_REGISTRY_ID);
+            assert_eq!(
+                events[0].payload,
+                json!({"VersionUpdated": {"name": "PersistenceProbe", "version": 2}})
+            );
+            Err(PersistenceError::OptimisticLockError)
+        });
+
+        let failed = register_schema::<SchemaProbe<2, false>, _>(repository).await;
+        assert!(matches!(
+            failed,
+            Err(ReconcileError::Aggregate {
+                source: crate::AggregateError::AggregateConflict,
+                ..
+            })
+        ));
+
+        register_schema::<SchemaProbe<2, false>, _>(StubEventRepo(|_| Ok(())))
+            .await
+            .unwrap();
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use Client::{Recover, Submit};
 use apalis_core::worker::event::Event;
+use cqrs_es::persist::PersistenceError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -187,6 +188,22 @@ async fn malformed_retained_values_identify_job_sequence_and_codec() {
         assert_eq!(id, JobId::for_job::<Receipt>(&job.id).unwrap());
         assert!(source.is_data(), "{source}");
     }
+}
+
+#[tokio::test]
+async fn dispatch_cannot_infer_a_conflict_when_retained_history_is_unavailable() {
+    let pool = create_test_pool().await.unwrap();
+    let runtime = JobRuntime::build(SqliteBackend { pool: pool.clone() })
+        .await
+        .unwrap();
+
+    runtime.dispatch(9, receipt()).await.unwrap();
+    pool.close().await;
+
+    let result = runtime.dispatch(9, Receipt(JobId::new())).await;
+    assert!(matches!(result,
+        Err(DispatchError::Load(LoadError::Storage(PersistenceError::ConnectionError(source))))
+        if matches!(source.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::PoolClosed))));
 }
 
 #[tokio::test]

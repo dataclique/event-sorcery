@@ -251,7 +251,7 @@ impl From<SqliteViewError> for PersistenceError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use cqrs_es::event_sink::EventSink;
     use cqrs_es::{DomainEvent, EventEnvelope};
     use serde::{Deserialize, Serialize};
@@ -267,10 +267,10 @@ mod tests {
     use crate::testing::create_test_pool;
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-    struct TestAggregate;
+    pub(crate) struct TestAggregate;
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-    enum TestEvent {
+    pub(crate) enum TestEvent {
         Created,
         Updated { value: String },
     }
@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct TestError;
+    pub(crate) struct TestError;
 
     impl Display for TestError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
-    struct TestView {
+    pub(crate) struct TestView {
         count: i64,
         values: Vec<String>,
     }

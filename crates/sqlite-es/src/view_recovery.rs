@@ -1,4 +1,4 @@
-//! SQLite storage operations for projection recovery.
+//! SQLite storage operations for materialized view recovery.
 
 use futures_util::future::BoxFuture;
 use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
@@ -12,7 +12,7 @@ use event_sorcery_core::{
     MaterializedViewRecoveryMode, MaterializedViewReplayRow, SnapshotHistory, Table,
 };
 
-/// SQLite projection recovery over a borrowed connection.
+/// SQLite materialized view recovery over a borrowed connection.
 pub(super) struct SqliteMaterializedViewRecovery<'connection> {
     /// Connection borrowed from the caller-owned recovery transaction.
     connection: &'connection mut SqliteConnection,
@@ -230,7 +230,51 @@ mod tests {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::time::Duration;
 
+    use event_sorcery::{JobId, JobKind, JobRuntime, ReconcileError};
+
     use super::*;
+    use crate::SqliteBackend;
+
+    #[tokio::test]
+    async fn reopening_retries_a_rejected_queue_replay_from_retained_events() {
+        let pool = crate::testing::create_test_pool().await.unwrap();
+        let backend = SqliteBackend { pool: pool.clone() };
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
+        let id = JobId::new();
+        let kind = JobKind::new("report");
+        runtime
+            .enqueue_raw(id.clone(), kind.clone(), serde_json::json!({}), 10)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM job_queue_projection")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_replay BEFORE INSERT ON job_queue_projection
+                     BEGIN SELECT RAISE(ABORT, 'rejected replay'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let failed = JobRuntime::build(backend.clone()).await;
+        assert!(
+            matches!(failed, Err(ReconcileError::Sqlx { source: sqlx::Error::Database(error), .. })
+            if error.message() == "rejected replay")
+        );
+
+        sqlx::query("DROP TRIGGER reject_replay")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let reopened = JobRuntime::build(backend).await.unwrap();
+
+        assert_eq!(
+            reopened.poll_jobs(&kind, 10, 2).await.unwrap(),
+            [id.to_string()]
+        );
+    }
 
     #[tokio::test]
     async fn failed_recovery_keeps_the_previous_view_and_retry_publishes_once() {

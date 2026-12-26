@@ -3,9 +3,9 @@
 use sqlx::{AssertSqlSafe, Sqlite, SqlitePool};
 use tracing::warn;
 
-/// Reads projection IDs and serialized payloads in ascending ID order.
+/// Reads view IDs and serialized payloads in ascending ID order.
 ///
-/// The table must be a trusted SQL identifier from the projection declaration.
+/// The table must be a trusted SQL identifier from the view declaration.
 pub async fn view_rows(
     pool: &SqlitePool,
     table: &'static str,
@@ -19,7 +19,7 @@ pub async fn view_rows(
     .await
 }
 
-/// Validates a projection column and reads matching rows in ID order.
+/// Validates a view column and reads matching rows in ID order.
 ///
 /// The table must be a trusted SQL identifier from application code. The
 /// column is the literal name as stored in the table schema.

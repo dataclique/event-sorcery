@@ -13,7 +13,7 @@
 //! `Arc::new()`. For multi-entity reactors, clone the same
 //! `Arc` into each builder.
 //!
-//! # Auto-wired projections
+//! # Auto-wired materialized views
 //!
 //! `build()` dispatches on `Entity::Materialized` via a type
 //! parameter that defaults to `Entity::Materialized`:
@@ -23,7 +23,7 @@
 //! - `Nil` entities: returns `Arc<Store>`.
 //!
 //! This eliminates the footgun of forgetting to wire a
-//! projection -- if the entity declares a table, the projection
+//! view -- if the entity declares a table, the view
 //! is always present.
 //!
 //! Exhaustive entity handling is enforced by the reactor's
@@ -45,7 +45,7 @@ use crate::dependency::HasEntity;
 use crate::lifecycle::{Lifecycle, ReactorBridge};
 use crate::reactor::Reactor;
 use crate::schema::ReconcileError;
-use crate::view::{MaterializedView, ProjectionQuery};
+use crate::view::{MaterializedView, ViewQuery};
 use crate::{CompactionPolicy, EventBackend, EventSourced, SendError, Store, Table};
 
 /// Builder for a single CQRS framework.
@@ -146,7 +146,7 @@ where
         // Projected entities must retain all events so that
         // `catch_up`/`rebuild_all` can replay the full history.
         // Compacted aggregates lose events after snapshot, making
-        // projection rebuilds silently incomplete.
+        // view rebuilds silently incomplete.
         const {
             assert!(
                 matches!(Entity::COMPACTION_POLICY, CompactionPolicy::Retain),
@@ -156,18 +156,17 @@ where
             );
         }
 
-        let projection = Arc::new(
+        let view = Arc::new(
             self.backend
                 .reconcile_view::<Entity>()
                 .await
                 .map_err(|error| error.with_aggregate(Entity::AGGREGATE_TYPE))?,
         );
 
-        self.queries.push(Box::new(ProjectionQuery {
-            projection: projection.clone(),
-        }));
+        self.queries
+            .push(Box::new(ViewQuery { view: view.clone() }));
 
-        Ok((self.finish().await, projection))
+        Ok((self.finish().await, view))
     }
 }
 

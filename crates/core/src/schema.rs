@@ -648,7 +648,17 @@ mod tests {
 
     #[test]
     fn reconcile_error_with_aggregate_includes_name_and_preserves_source_chain() {
-        let sqlx_err = ReconcileError::from(sqlx::Error::PoolClosed).with_aggregate("Order");
+        let sqlx_err = ReconcileError::from(sqlx::Error::PoolClosed)
+            .with_aggregate("Order")
+            .with_aggregate("Outer");
+
+        assert!(matches!(
+            &sqlx_err,
+            ReconcileError::Sqlx {
+                aggregate_type: Some("Order"),
+                source: sqlx::Error::PoolClosed,
+            }
+        ));
         assert!(sqlx_err.to_string().contains("Order"));
         assert!(
             std::error::Error::source(&sqlx_err)

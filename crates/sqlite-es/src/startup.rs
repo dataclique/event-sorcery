@@ -237,11 +237,11 @@ impl EventBackend for SqliteBackend {
 
         let reconciler = Reconciler::new(self.pool.clone());
         let reconciliation = reconciler.reconcile::<Entity>().await?;
-        let projection = MaterializedView::with_backend(self.clone());
+        let view = MaterializedView::with_backend(self.clone());
 
         let recovery = match reconciliation {
-            SchemaReconciliation::Changed => projection.rebuild_all().await,
-            SchemaReconciliation::Unchanged => projection.catch_up().await,
+            SchemaReconciliation::Changed => view.rebuild_all().await,
+            SchemaReconciliation::Unchanged => view.catch_up().await,
         };
 
         recovery.map_err(|error| match error {
@@ -252,7 +252,7 @@ impl EventBackend for SqliteBackend {
 
         reconciler.record_version::<Entity>().await?;
 
-        Ok(projection)
+        Ok(view)
     }
 }
 
@@ -260,6 +260,69 @@ impl EventBackend for SqliteBackend {
 mod tests {
     use super::*;
     use crate::testing::{create_test_pool, snapshot_fixture::record};
+    use crate::view_repository::tests::{TestAggregate, TestView};
+
+    async fn initialized_view() -> SqliteViewRepository<TestView, TestAggregate> {
+        let pool = create_test_pool().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE test_view (view_id TEXT PRIMARY KEY, version INTEGER, payload TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repository =
+            SqliteViewRepository::<TestView, TestAggregate>::new(pool, "test_view".into());
+
+        let created = SqliteBackend::try_update_view(&repository, "one", |previous, context| {
+            assert_eq!(previous, None);
+            assert_eq!(context.version, 0);
+            ControlFlow::Continue::<(), _>(TestView::default())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(created, None);
+        repository
+    }
+
+    #[tokio::test]
+    async fn skipped_updates_preserve_the_persisted_version_and_payload() {
+        let repository = initialized_view().await;
+        let skipped = SqliteBackend::try_update_view(&repository, "one", |previous, context| {
+            assert_eq!(previous, Some(TestView::default()));
+            ControlFlow::Break(context.version)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(skipped, Some(1));
+        let row: (i64, String) =
+            sqlx::query_as("SELECT version, payload FROM test_view WHERE view_id = 'one'")
+                .fetch_one(repository.as_ref())
+                .await
+                .unwrap();
+
+        assert_eq!(row, (1, r#"{"count":0,"values":[]}"#.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn corrupt_payload_prevents_application() {
+        let repository = initialized_view().await;
+        sqlx::query("UPDATE test_view SET payload = '{'")
+            .execute(repository.as_ref())
+            .await
+            .unwrap();
+
+        let result = SqliteBackend::try_update_view::<_, _, ()>(&repository, "one", |_, _| {
+            panic!("invalid state must not reach the update")
+        })
+        .await;
+
+        assert!(
+            matches!(result, Err(ViewUpdateError::Load(PersistenceError::DeserializationError(source)))
+            if source.downcast_ref::<serde_json::Error>().is_some_and(serde_json::Error::is_eof))
+        );
+    }
 
     #[tokio::test]
     async fn pages_resume_exclusively_and_stop_at_the_captured_head() {
