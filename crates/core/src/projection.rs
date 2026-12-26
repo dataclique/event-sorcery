@@ -219,8 +219,8 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
     }
 
     /// Validates, decodes, and folds one page returned for `request`.
-    /// Ordering and decoding errors leave the page retryable. A failed fold consumes
-    /// the payload, so restart from durable storage rather than retrying that driver.
+    /// Ordering and decoding errors leave the page retryable. After a fold or candidate
+    /// encoding failure, restart from durable storage.
     pub fn apply_page<ReaderError, StorageError>(
         &mut self,
         request: PageRequest,
@@ -228,7 +228,21 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
     ) -> Result<(), CatchUpError<ReaderError, StorageError, Model::Error>> {
         use ReplayError::{Decode, Fold, OutOfOrder};
 
+        if self.payload.is_none() {
+            return Err(CatchUpError::RestartRequired);
+        }
+
         let page_len = events.len();
+        if self.pending_publish.is_some()
+            || self.finished_pages
+            || self.head != Some(request.through)
+            || self.checkpoint != request.after
+            || self.limit != request.limit
+            || page_len > self.limit.get()
+        {
+            return Err(CatchUpError::UnexpectedPage);
+        }
+
         let cursor = events
             .iter()
             .try_fold(request.after, |previous, &(position, _)| {
@@ -276,7 +290,8 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model> {
         }
 
         if self.mode == ReplayMode::CatchUp || self.finished_pages {
-            self.stage_candidate()?;
+            self.stage_candidate()
+                .inspect_err(|_| self.payload = None)?;
         }
 
         Ok(())
@@ -447,8 +462,11 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     /// Serializing and reloading the candidate payload produced an unequal value.
     #[error("projection payload changed after a JSON round trip")]
     LossyPayload,
-    /// A previous fold consumed the payload and failed. Reload the durable checkpoint.
-    #[error("restart replay after a failed fold")]
+    /// The supplied page does not match the current read action.
+    #[error("unexpected projection page request")]
+    UnexpectedPage,
+    /// Folding or staging a page failed. Reload the durable checkpoint.
+    #[error("restart replay after a failed fold or candidate encoding")]
     RestartRequired,
     /// Reading, decoding, or folding a page failed.
     #[error("projection page replay failed")]
@@ -846,6 +864,95 @@ mod tests {
         };
 
         assert_eq!(candidate.payload, json!(7));
+    }
+
+    #[tokio::test]
+    async fn published_page_cannot_be_folded_twice() {
+        let store = crate::TestStore::<Counter>::new();
+        let id = "a".to_owned();
+        store.send(&id, ()).await.unwrap();
+        let events = store.history(&id).await;
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            None,
+            Some(pos(2)),
+            &SumProjection,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected initial read");
+        };
+
+        let first = || vec![(pos(1), events[0].clone())];
+        driver.apply_page::<Never, Never>(page, first()).unwrap();
+        driver.confirm_published(WriteVersion(NonZeroU64::MIN));
+        assert!(matches!(
+            driver.apply_page::<Never, Never>(page, first()),
+            Err(CatchUpError::UnexpectedPage)
+        ));
+        let ReplayStep::ReadPage(next) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected next read");
+        };
+
+        assert_eq!(next.after, Some(pos(1)));
+    }
+
+    #[tokio::test]
+    async fn rejected_final_candidate_cannot_complete_with_the_old_row() {
+        struct InvalidPayload;
+
+        impl Dependent for InvalidPayload {
+            type Dependencies = deps![Counter];
+        }
+
+        impl Projection for InvalidPayload {
+            type Payload = f64;
+            type Error = Overflow;
+
+            fn apply(
+                &self,
+                _: f64,
+                _: <Self::Dependencies as EntityList>::Event,
+            ) -> Result<f64, Overflow> {
+                Ok(f64::NAN)
+            }
+        }
+
+        let store = crate::TestStore::<Counter>::new();
+        let id = "a".to_owned();
+        store.send(&id, ()).await.unwrap();
+        let events = store.history(&id).await;
+        let row = PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: Some(pos(1)),
+                payload: json!(0.0),
+            },
+        };
+
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            Some(row),
+            Some(pos(2)),
+            &InvalidPayload,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected final read");
+        };
+
+        assert!(matches!(
+            driver.apply_page::<Never, Never>(page, vec![(pos(2), events[1].clone())]),
+            Err(CatchUpError::EncodePayload(_))
+        ));
+        assert!(matches!(
+            driver.next_step::<Never, Never>(),
+            Err(CatchUpError::RestartRequired)
+        ));
     }
 
     #[test]
