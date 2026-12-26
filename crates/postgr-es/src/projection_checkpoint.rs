@@ -646,10 +646,7 @@ async fn publish_first(
     )
     .await?;
 
-    transaction
-        .commit()
-        .await
-        .map_err(classify_publication_commit)?;
+    commit_publication(transaction).await?;
     Ok(version)
 }
 
@@ -830,6 +827,7 @@ async fn load_checkpoint(
 #[cfg(test)]
 tokio::task_local! {
     static PAUSE_CHECKPOINT_COMMIT: std::sync::Arc<tokio::sync::Notify>;
+    static LOSE_PUBLICATION_ACK: ();
 }
 
 async fn advance_checkpoint(
@@ -901,11 +899,26 @@ async fn advance_checkpoint(
     {
         std::future::pending::<()>().await;
     }
-    transaction
-        .commit()
-        .await
-        .map_err(classify_publication_commit)?;
+    commit_publication(transaction).await?;
     Ok(verified)
+}
+
+async fn commit_publication(
+    transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), PublishError> {
+    let result = transaction.commit().await;
+
+    // Simulate a missing driver acknowledgement only after a real durable commit.
+    #[cfg(test)]
+    let result = result.and_then(|()| {
+        if LOSE_PUBLICATION_ACK.try_with(|()| ()).is_ok() {
+            return Err(sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()));
+        }
+
+        Ok(())
+    });
+
+    result.map_err(classify_publication_commit)
 }
 
 async fn verify_stored_checkpoint(
@@ -2068,6 +2081,124 @@ mod tests {
         )
         .await
         .expect("cancelled publication must allow reread and retry");
+    }
+
+    async fn bound_totals(pool: &PgPool) -> super::PostgresProjectionAdapter<Totals> {
+        super::PostgresProjectionAdapter::bind(
+            pool.clone(),
+            projection_id(),
+            registration_token(),
+            super::FeedReader::Live(crate::PostgresEventRepository { pool: pool.clone() }),
+            std::num::NonZeroUsize::MIN,
+            configuration(),
+            |_| Ok(recover_without_upcasters(Totals)),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn append_job(pool: &PgPool) -> EventPosition {
+        let reader = crate::PostgresEventRepository { pool: pool.clone() };
+        reader
+            .enqueue(event_sorcery::pending_job(
+                event_sorcery::JobId::new(),
+                "fixture",
+                json!({}),
+                0,
+            ))
+            .await
+            .unwrap();
+
+        reader.event_head().await.unwrap().unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_rebuild_without_acknowledgement_is_visible_on_reread(pool: PgPool) {
+        provision(&pool).await;
+        let head = append_job(&pool).await;
+        publish_first(
+            &pool,
+            projection_id(),
+            registration_token(),
+            &CheckpointCandidate {
+                position: None,
+                payload: json!(41),
+            },
+        )
+        .await
+        .unwrap();
+        let writer = bound_totals(&pool).await;
+
+        let result = super::LOSE_PUBLICATION_ACK
+            .scope((), writer.rebuild())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CatchUpError::Publish(PublishError::UnknownCommit(_)))
+        ));
+
+        let observer = bound_totals(&pool).await;
+        let row = observer.load().await.unwrap().unwrap();
+        assert_eq!(row.version, version(2));
+        assert_eq!(row.state.checkpoint, Some(head));
+        assert_eq!(row.state.payload, json!(0));
+
+        assert_eq!(observer.catch_up().await.unwrap(), row);
+        assert_eq!(observer.rebuild().await.unwrap().version, version(3));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_first_publication_without_acknowledgement_is_not_repeated(pool: PgPool) {
+        provision(&pool).await;
+        let head = append_job(&pool).await;
+        let writer = bound_totals(&pool).await;
+
+        let result = super::LOSE_PUBLICATION_ACK
+            .scope((), writer.catch_up())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CatchUpError::Publish(PublishError::UnknownCommit(_)))
+        ));
+
+        let observer = bound_totals(&pool).await;
+        let row = observer.load().await.unwrap().unwrap();
+        assert_eq!(row.version, version(1));
+        assert_eq!(row.state.checkpoint, Some(head));
+        assert_eq!(row.state.payload, json!(0));
+
+        assert_eq!(observer.catch_up().await.unwrap(), row);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn committed_catch_up_without_acknowledgement_resumes_after_durable_page(pool: PgPool) {
+        provision(&pool).await;
+        let writer = bound_totals(&pool).await;
+        writer.catch_up().await.unwrap();
+        let first = append_job(&pool).await;
+        let second = append_job(&pool).await;
+
+        let result = super::LOSE_PUBLICATION_ACK
+            .scope((), writer.catch_up())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(CatchUpError::Publish(PublishError::UnknownCommit(_)))
+        ));
+
+        let observer = bound_totals(&pool).await;
+        let row = observer.load().await.unwrap().unwrap();
+        assert_eq!(row.version, version(2));
+        assert_eq!(row.state.checkpoint, Some(first));
+        assert_eq!(row.state.payload, json!(0));
+
+        let resumed = observer.catch_up().await.unwrap();
+        assert_eq!(resumed.version, version(3));
+        assert_eq!(resumed.state.checkpoint, Some(second));
+        assert_eq!(resumed.state.payload, json!(0));
     }
 
     #[sqlx::test(migrations = false)]
