@@ -13,6 +13,20 @@ use event_sorcery_core::{
 use crate::{DispatchOutcome, Job, JobRuntime, OriginDeliveryError, PersistenceBackend};
 
 impl<Backend: PersistenceBackend> JobRuntime<Backend> {
+    /// Simulate an unreachable origin until the worker times out, without running the handler.
+    /// Rebuild the store to restore delivery for this entity and job type.
+    #[cfg(feature = "test-support")]
+    pub async fn stall_delivery<Entity, JobType>(&self)
+    where
+        Entity: EventSourced,
+        Entity::Command: From<DispatchOutcome<JobType>>,
+        JobType: Job,
+    {
+        self.recipients
+            .register::<Entity, JobType, _>(|_, _| std::future::pending())
+            .await;
+    }
+
     /// Build an entity store whose declared jobs can deliver results through this runtime.
     pub fn store<Entity: EventSourced>(&self) -> StoreBuilder<Entity, Backend>
     where
@@ -235,7 +249,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl EventSourced for Receipt {
         type Id = u64;
         type Command = DispatchOutcome<SendReceipt<1>>;
@@ -258,7 +271,7 @@ mod tests {
             Err(DispatchRefused::AlreadyConfirmed)
         }
 
-        async fn initialize(command: Self::Command) -> Result<Effect<Self>, Self::Error> {
+        fn initialize(command: Self::Command) -> Result<Effect<Self>, Self::Error> {
             use Verdict::{Confirmed, Failed};
 
             match command.0 {
@@ -267,7 +280,7 @@ mod tests {
             }
         }
 
-        async fn transition(&self, _: Self::Command) -> Result<Effect<Self>, Self::Error> {
+        fn transition(&self, _: Self::Command) -> Result<Effect<Self>, Self::Error> {
             Err(DispatchRefused::AlreadyConfirmed)
         }
     }

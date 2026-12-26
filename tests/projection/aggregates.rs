@@ -1,6 +1,5 @@
 //! Aggregate definitions for the directory replay example.
 
-use async_trait::async_trait;
 use cqrs_es::DomainEvent;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -77,7 +76,6 @@ impl DomainEvent for BadgeAwarded {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Member;
 
-#[async_trait]
 impl event_sorcery::EventSourced for Member {
     type Id = MemberId;
     type Error = Never;
@@ -100,11 +98,11 @@ impl event_sorcery::EventSourced for Member {
         Ok(None)
     }
 
-    async fn initialize((): ()) -> Result<Effect<Self>, Never> {
+    fn initialize((): ()) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![MemberRegistered]))
     }
 
-    async fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
+    fn transition(&self, (): ()) -> Result<Effect<Self>, Never> {
         uneventful()
     }
 }
@@ -112,7 +110,6 @@ impl event_sorcery::EventSourced for Member {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Badge;
 
-#[async_trait]
 impl event_sorcery::EventSourced for Badge {
     type Id = BadgeId;
     type Error = Never;
@@ -135,11 +132,11 @@ impl event_sorcery::EventSourced for Badge {
         Ok(None)
     }
 
-    async fn initialize(member_id: MemberId) -> Result<Effect<Self>, Never> {
+    fn initialize(member_id: MemberId) -> Result<Effect<Self>, Never> {
         Ok(Effect::Events(vec![BadgeAwarded { member_id }]))
     }
 
-    async fn transition(&self, _: MemberId) -> Result<Effect<Self>, Never> {
+    fn transition(&self, _: MemberId) -> Result<Effect<Self>, Never> {
         uneventful()
     }
 }

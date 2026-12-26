@@ -18,7 +18,6 @@ use std::future::{Future, poll_fn, ready};
 use std::str::FromStr;
 use std::task::Poll;
 
-use async_trait::async_trait;
 use cqrs_es::DomainEvent;
 use serde::{Deserialize, Serialize};
 
@@ -188,7 +187,6 @@ impl Job for SendOrderConfirmation {
     }
 }
 
-#[async_trait]
 impl EventSourced for Order {
     type Id = OrderId;
     type Error = OrderError;
@@ -263,7 +261,7 @@ impl EventSourced for Order {
         }
     }
 
-    async fn initialize(command: OrderCommand) -> Result<Effect<Self>, OrderError> {
+    fn initialize(command: OrderCommand) -> Result<Effect<Self>, OrderError> {
         use OrderCommand::{Cancel, Fill, Place, Settle};
 
         match command {
@@ -283,7 +281,7 @@ impl EventSourced for Order {
         }
     }
 
-    async fn transition(&self, command: OrderCommand) -> Result<Effect<Self>, OrderError> {
+    fn transition(&self, command: OrderCommand) -> Result<Effect<Self>, OrderError> {
         use OrderCommand::{Cancel, Fill, Place, Settle};
         use OrderError::{NotConfirmed, NotOpen};
         use OrderEvent::{Cancelled, Filled};

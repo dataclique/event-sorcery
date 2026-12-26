@@ -14,7 +14,6 @@ use std::future::{Future, poll_fn, ready};
 use std::str::FromStr;
 use std::task::Poll;
 
-use async_trait::async_trait;
 use cqrs_es::DomainEvent;
 use serde::{Deserialize, Serialize};
 
@@ -228,7 +227,6 @@ impl Job for SweepStaleTickets {
     }
 }
 
-#[async_trait]
 impl EventSourced for SupportTicket {
     type Id = TicketId;
     type Error = SupportTicketError;
@@ -301,7 +299,7 @@ impl EventSourced for SupportTicket {
         }
     }
 
-    async fn initialize(command: SupportTicketCommand) -> Result<Effect<Self>, SupportTicketError> {
+    fn initialize(command: SupportTicketCommand) -> Result<Effect<Self>, SupportTicketError> {
         use SupportTicketCommand::{AwaitCustomer, Close, Open, Settle};
 
         match command {
@@ -319,7 +317,7 @@ impl EventSourced for SupportTicket {
         }
     }
 
-    async fn transition(
+    fn transition(
         &self,
         command: SupportTicketCommand,
     ) -> Result<Effect<Self>, SupportTicketError> {

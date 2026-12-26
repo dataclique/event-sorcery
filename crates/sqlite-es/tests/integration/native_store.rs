@@ -60,7 +60,6 @@ enum WidgetCommand {
     Rename { name: String },
 }
 
-#[async_trait]
 impl EventSourced for Widget {
     type Id = NumericId;
     type Error = WidgetError;
@@ -89,7 +88,7 @@ impl EventSourced for Widget {
         }
     }
 
-    async fn initialize(command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
+    fn initialize(command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
         match command {
             WidgetCommand::Create { name } => {
                 Ok(Effect::Events(vec![WidgetEvent::Created { name }]))
@@ -100,7 +99,7 @@ impl EventSourced for Widget {
         }
     }
 
-    async fn transition(&self, command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
+    fn transition(&self, command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
         match command {
             WidgetCommand::Create { .. } => uneventful(),
             WidgetCommand::Rename { name } => {
@@ -148,7 +147,7 @@ impl<const EVENTS: usize, const SNAPSHOT_SIZE: usize> EventSourced
         }
     }
 
-    async fn initialize(command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
+    fn initialize(command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
         match command {
             WidgetCommand::Create { name } => {
                 Ok(Effect::Events(vec![WidgetEvent::Created { name }]))
@@ -159,7 +158,7 @@ impl<const EVENTS: usize, const SNAPSHOT_SIZE: usize> EventSourced
         }
     }
 
-    async fn transition(&self, command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
+    fn transition(&self, command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
         match command {
             WidgetCommand::Create { .. } => uneventful(),
             WidgetCommand::Rename { name } => {
@@ -705,7 +704,6 @@ async fn snapshot_rebuild_applies_events_exactly_once() {
         Increment,
     }
 
-    #[async_trait]
     impl EventSourced for Tally {
         type Id = NumericId;
         type Error = WidgetError;
@@ -736,14 +734,14 @@ async fn snapshot_rebuild_applies_events_exactly_once() {
             }
         }
 
-        async fn initialize(command: TallyCommand) -> Result<Effect<Self>, WidgetError> {
+        fn initialize(command: TallyCommand) -> Result<Effect<Self>, WidgetError> {
             match command {
                 TallyCommand::Start => Ok(Effect::Events(vec![TallyEvent::Started])),
                 TallyCommand::Increment => Ok(Effect::Events(vec![TallyEvent::Incremented])),
             }
         }
 
-        async fn transition(&self, command: TallyCommand) -> Result<Effect<Self>, WidgetError> {
+        fn transition(&self, command: TallyCommand) -> Result<Effect<Self>, WidgetError> {
             match command {
                 TallyCommand::Start => uneventful(),
                 TallyCommand::Increment => Ok(Effect::Events(vec![TallyEvent::Incremented])),
@@ -796,7 +794,6 @@ async fn retain_policy_does_not_compact_events() {
         name: String,
     }
 
-    #[async_trait]
     impl EventSourced for RetainedWidget {
         type Id = NumericId;
         type Error = WidgetError;
@@ -825,7 +822,7 @@ async fn retain_policy_does_not_compact_events() {
             }
         }
 
-        async fn initialize(command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
+        fn initialize(command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
             match command {
                 WidgetCommand::Create { name } => {
                     Ok(Effect::Events(vec![WidgetEvent::Created { name }]))
@@ -836,7 +833,7 @@ async fn retain_policy_does_not_compact_events() {
             }
         }
 
-        async fn transition(&self, command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
+        fn transition(&self, command: WidgetCommand) -> Result<Effect<Self>, WidgetError> {
             match command {
                 WidgetCommand::Create { .. } => uneventful(),
                 WidgetCommand::Rename { name } => {

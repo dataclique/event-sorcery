@@ -83,7 +83,6 @@ impl cqrs_es::DomainEvent for BenchEvent {
     }
 }
 
-#[async_trait::async_trait]
 impl EventSourced for BenchEntity {
     type Id = u64;
     type Error = BenchError;
@@ -132,7 +131,7 @@ impl EventSourced for BenchEntity {
         }
     }
 
-    async fn initialize(command: BenchCommand) -> Result<Effect<Self>, BenchError> {
+    fn initialize(command: BenchCommand) -> Result<Effect<Self>, BenchError> {
         use BenchCommand::{Kick, Note, Settle};
 
         match command {
@@ -147,7 +146,7 @@ impl EventSourced for BenchEntity {
         }
     }
 
-    async fn transition(&self, command: BenchCommand) -> Result<Effect<Self>, BenchError> {
+    fn transition(&self, command: BenchCommand) -> Result<Effect<Self>, BenchError> {
         use BenchCommand::{Kick, Note, Settle};
 
         match command {
