@@ -1777,6 +1777,53 @@ mod tests {
         assert_eq!(result, Some(entity));
     }
 
+    #[test]
+    fn replay_rejects_half_checkpoints_and_invalid_sequence_ranges() {
+        for (sequence, payload, maximum, snapshot) in [
+            (Some(1), None, 2, None),
+            (None, Some("{}"), 2, None),
+            (Some(-1), Some("{}"), 2, None),
+            (None, None, 0, None),
+            (None, None, 2, Some(-1)),
+        ] {
+            let row = MaterializedViewReplayRow::try_from((
+                "order".to_owned(),
+                sequence,
+                payload.map(str::to_owned),
+                maximum,
+                snapshot,
+            ));
+
+            assert!(matches!(row, Err(sqlx::Error::Decode(_))), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn replay_resumes_a_live_checkpoint_but_demands_history_for_an_unreadable_one() {
+        let row = |payload| {
+            MaterializedViewReplayRow::try_from((
+                "one".to_owned(),
+                Some(2),
+                Some(payload),
+                2,
+                Some(2),
+            ))
+            .unwrap()
+        };
+
+        let payload = crate::encode_live_lifecycle(&Counter { value: 4 }).unwrap();
+        let (resume, after) = MaterializedViewReplay::<Counter>::start(row(payload.clone()));
+        assert_eq!(after, 2);
+        assert_eq!(resume.finish(vec![]).unwrap(), payload);
+
+        let (restart, after) = MaterializedViewReplay::<Counter>::start(row("{".into()));
+        assert_eq!(after, 0);
+        assert!(matches!(
+            restart.finish(vec![]),
+            Err(MaterializedViewError::UnprovenReplayRange { after: 0, .. })
+        ));
+    }
+
     #[tokio::test]
     async fn load_missing_view_returns_none() {
         let repo: TestInMemoryRepo = InMemoryRepo::with(vec![]);

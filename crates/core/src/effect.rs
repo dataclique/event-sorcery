@@ -128,3 +128,66 @@ pub struct There<Tail>(PhantomData<Tail>);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("job dispatch buffered outside a command scope")]
 pub struct DispatchNotBuffered;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::schema::SchemaRegistryEvent;
+    use crate::{CommitRequest, EngineError, SchemaRegistry, stage, with_scope};
+
+    fn update(version: u64) -> SchemaRegistryEvent {
+        SchemaRegistryEvent::VersionUpdated {
+            name: "Order".into(),
+            version,
+        }
+    }
+
+    fn versions(outcome: Result<Effect<SchemaRegistry>, crate::Never>) -> Vec<u64> {
+        let Effect::Events(events) = outcome.unwrap() else {
+            panic!("expected domain events");
+        };
+
+        events
+            .into_iter()
+            .map(|SchemaRegistryEvent::VersionUpdated { version, .. }| version)
+            .collect()
+    }
+
+    #[test]
+    fn event_outcomes_preserve_order_and_accept_empty_batches() {
+        assert_eq!(versions(fx(update(8))), [8]);
+        assert_eq!(versions(fx([update(4), update(2)])), [4, 2]);
+        assert_eq!(versions(fx(vec![update(3), update(1)])), [3, 1]);
+        assert!(versions(fx([])).is_empty());
+        assert!(versions(uneventful()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_preserves_the_deferred_intent_and_its_failure() {
+        let (send, receive) = mpsc::channel();
+        let intent = JobIntent::new(move |origin| {
+            send.send(origin.aggregate_type.clone())?;
+            Err("order dispatch refused".into())
+        });
+
+        let dispatch = JobDispatch::<SchemaRegistry>::from_parts(update(7), intent);
+        let Effect::Dispatch(paired) = fx::<SchemaRegistry, _, _>(dispatch).unwrap() else {
+            panic!("dispatch was reduced to an ordinary event");
+        };
+
+        let (event, intent) = paired.into_parts();
+        assert!(matches!(
+            event,
+            SchemaRegistryEvent::VersionUpdated { version: 7, .. }
+        ));
+        assert_eq!(receive.try_recv(), Err(mpsc::TryRecvError::Empty));
+        with_scope(async {
+            stage(intent).unwrap();
+            let result = CommitRequest::prepare_repository("Order", &[], None);
+            assert!(matches!(result, Err(EngineError::JobFlush(source)) if source.to_string() == "order dispatch refused"));
+        }).await;
+        assert_eq!(receive.try_recv().unwrap(), "Order");
+    }
+}

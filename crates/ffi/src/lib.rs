@@ -2521,6 +2521,16 @@ mod tests {
         "/../../bindings/haskell/conformance/encoding-v1.vectors"
     ));
 
+    #[test]
+    fn only_invalid_job_instants_are_caller_decode_errors() {
+        use JobStoreError::{DelayOverflow, InvalidInstant};
+
+        let flush = |source| AbiError::from(EngineError::JobFlush(source)).code();
+        assert_eq!(flush(Box::new(InvalidInstant(i64::MAX))), ES_ERR_DECODE);
+        assert_eq!(flush(Box::new(DelayOverflow)), ES_ERR_STORAGE);
+        assert_eq!(flush("unrelated serializer".into()), ES_ERR_STORAGE);
+    }
+
     /// Joins every corpus line recorded under one vector name.
     fn conformance_vector(name: &str) -> Vec<u8> {
         let bytes: Vec<u8> = ENCODING_VECTORS

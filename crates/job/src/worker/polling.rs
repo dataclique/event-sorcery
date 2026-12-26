@@ -199,6 +199,22 @@ mod tests {
     use crate::job::{ClaimId, Verdict};
     use crate::{JobClaimHandle, StreamIdentity};
 
+    #[test]
+    fn full_pages_walk_by_id_until_a_short_page_resets_oldest_first() {
+        use JobPollOrder::{ById, Oldest};
+
+        let page = [JobId::new(), JobId::new()];
+        let scan = PollPage::Oldest.next(&page, 2);
+        assert!(matches!(scan.poll_order(), ById { after: None }));
+
+        let continuation = scan.next(&page, 2);
+        assert!(matches!(continuation.poll_order(), ById { after: Some(id) } if id == &page[1]));
+
+        let reset = continuation.next(&page[..1], 2);
+        assert!(matches!(reset.poll_order(), Oldest));
+        assert!(matches!(reset.next(&[], 0).poll_order(), Oldest));
+    }
+
     fn delivery(payload: JsonValue) -> ClaimedJob {
         claimed(payload, Some(Route::Delivery(Verdict::Success(json!(42)))))
     }

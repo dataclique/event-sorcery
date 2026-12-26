@@ -7,8 +7,6 @@ use event_sorcery_core::{
 };
 
 use crate::job::{ErasedJob, JobState, WorkerId, plan_claim};
-#[cfg(feature = "test-support")]
-pub use crate::worker::{process_test_task, test_job_poller};
 use crate::{ClaimDecision, ClaimRead, JobId, JobKind, WorkerName};
 
 /// Runs the library claim planner for adapter conformance tests.
@@ -108,4 +106,62 @@ pub fn buffer_pending_job(
 /// Runs repository conformance tests in the same command scope as `Store::send`.
 pub async fn with_pending_jobs<Execution: Future>(execution: Execution) -> Execution::Output {
     event_sorcery_core::with_scope(execution).await
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use event_sorcery_core::CommitRequest;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn buffering_is_limited_to_the_active_command_scope() {
+        let id = JobId::new();
+        let buffer = || buffer_pending_job(id.clone(), "notify", json!({}));
+        assert_eq!(buffer(), Err(DispatchNotBuffered));
+
+        with_pending_jobs(async {
+            buffer().unwrap();
+            let (request, _) = CommitRequest::prepare_repository("Order", &[], None).unwrap();
+            let (_, _, _, _, jobs) = request.prepare().unwrap().into_parts();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].event.aggregate_id, id.to_string());
+        })
+        .await;
+
+        assert_eq!(buffer(), Err(DispatchNotBuffered));
+    }
+
+    #[test]
+    fn claim_planner_skips_absent_rows_and_returns_the_claim_event_version() {
+        use ClaimDecision::{Claim, Skip};
+
+        let id = JobId::new();
+        assert!(matches!(plan_test_claim(&id, None, 100, 50, 3), Skip));
+
+        let prepared = crate::pending_job(id.clone(), "notify", json!({}), 100)
+            .prepare()
+            .unwrap();
+        let row = ClaimRead {
+            version: prepared.event.sequence.try_into().unwrap(),
+            payload: prepared.queue_payload,
+            lease_until_ms: None,
+        };
+
+        let Claim {
+            event,
+            won,
+            lease_until_ms,
+            ..
+        } = plan_test_claim(&id, Some(row), 100, 50, 3)
+        else {
+            panic!("a job due exactly now must be claimable");
+        };
+
+        assert_eq!(won, i64::try_from(event.sequence).unwrap());
+        assert_eq!(event.aggregate_id, id.to_string());
+        assert_eq!(lease_until_ms, 150);
+    }
 }

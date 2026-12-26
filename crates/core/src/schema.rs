@@ -470,6 +470,41 @@ mod tests {
     use crate::lifecycle::Lifecycle;
 
     #[test]
+    fn compacted_streams_allow_first_registration_but_not_version_changes() {
+        use SchemaReconciliation::{Changed, Unchanged};
+
+        let target = SchemaTarget::new("Order", 2, CompactionPolicy::CompactAfterSnapshot);
+        let registry = |version| {
+            SchemaRegistry::from_payloads(vec![
+                json!({"VersionUpdated": {"name": "Order", "version": version}}).to_string(),
+            ])
+            .unwrap()
+        };
+
+        assert_eq!(target.reconciliation(None).unwrap(), Changed);
+        assert_eq!(
+            target.reconciliation(registry(2).as_ref()).unwrap(),
+            Unchanged
+        );
+        assert!(matches!(target.reconciliation(registry(1).as_ref()),
+            Err(ReconcileError::CompactedSnapshotClear { aggregate, old_version: Some(1), new_version: 2 }) if aggregate == "Order"));
+    }
+
+    #[test]
+    fn snapshot_proof_requires_the_exact_nonnegative_prefix_length() {
+        let stream = StreamIdentity::new("Order", "one");
+        validate_snapshot_history(stream.clone(), 0, 0).unwrap();
+        validate_snapshot_history(stream.clone(), 5, 5).unwrap();
+        for (coverage, retained) in [(-1, -1), (5, 4), (5, 6)] {
+            assert!(
+                matches!(validate_snapshot_history(stream.clone(), coverage, retained),
+                Err(ReconcileError::UnprovenSnapshotHistory { stream: observed, covered_sequence, retained_events })
+                if observed == stream && covered_sequence == coverage && retained_events == retained)
+            );
+        }
+    }
+
+    #[test]
     fn registry_replay_rejects_incompatible_event_payloads() {
         let error =
             SchemaRegistry::from_payloads(vec![json!({"obsolete": true}).to_string()]).unwrap_err();

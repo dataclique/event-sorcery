@@ -36,10 +36,12 @@ pub use runtime::{
 };
 #[cfg(feature = "test-support")]
 pub use testing::{
-    RecoveredJobQueryError, buffer_pending_job, plan_test_claim, process_test_task,
-    recover_job_queue_row, test_job_poller, with_pending_jobs,
+    RecoveredJobQueryError, buffer_pending_job, plan_test_claim, recover_job_queue_row,
+    with_pending_jobs,
 };
 pub use worker::{Backoff, Clock, JobScheduleError, WorkerConfig};
+#[cfg(feature = "test-support")]
+pub use worker::{process_test_task, test_job_poller};
 
 #[doc(hidden)]
 pub mod __worker {
@@ -200,4 +202,42 @@ pub enum LeaseRenewal {
 #[doc(hidden)]
 pub mod __reexports {
     pub use event_sorcery_core::{Cons, Nil};
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use event_sorcery_core::{EngineError, EventSourced, decode_live_lifecycle};
+
+    use super::*;
+    use crate::lifecycle::{JobEvent, JobState};
+
+    #[test]
+    fn pending_job_queue_matches_the_state_derived_from_the_enqueue_event() {
+        let id = JobId::new();
+        let job = pending_job(id.clone(), "email", json!({"to": "customer"}), 1234);
+        let prepared = job.prepare().unwrap();
+        assert_eq!(
+            job.stream(),
+            StreamIdentity::new(JOB_AGGREGATE_TYPE, id.to_string())
+        );
+        assert_eq!(prepared.event.aggregate_id, id.to_string());
+        assert_eq!(prepared.event.aggregate_type, JOB_AGGREGATE_TYPE);
+
+        let event: JobEvent = serde_json::from_value(prepared.event.payload).unwrap();
+        let queue = decode_live_lifecycle::<JobState>(&prepared.queue_payload).unwrap();
+        assert_eq!(queue, JobState::originate(&event));
+        assert!(
+            matches!(queue, Some(JobState::Pending { route: None, kind, payload, run_at, attempt: 0, claims: 0 })
+            if kind.as_str() == "email" && payload == json!({"to": "customer"}) && run_at.timestamp_millis() == 1234)
+        );
+    }
+
+    #[test]
+    fn invalid_enqueue_time_is_reported_at_preparation_with_its_original_value() {
+        let job = pending_job(JobId::new(), "email", json!(null), i64::MAX);
+        assert!(matches!(job.prepare(), Err(EngineError::JobFlush(source))
+            if matches!(source.downcast_ref::<JobStoreError>(), Some(JobStoreError::InvalidInstant(i64::MAX)))));
+    }
 }

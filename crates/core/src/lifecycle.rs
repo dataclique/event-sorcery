@@ -451,6 +451,7 @@ mod tests {
             initial: u32,
         },
         Increment,
+        Dispatch,
         Fail,
         /// Emits a multi-event batch whose first event is rejected by
         /// `originate`/`evolve`, exercising the scratch short-circuit.
@@ -495,6 +496,10 @@ mod tests {
             match command {
                 Create { initial } => Ok(Effect::Events(vec![CounterEvent::Created { initial }])),
                 Increment => Ok(Effect::Events(vec![CounterEvent::Incremented])),
+                Dispatch => Ok(Effect::Dispatch(crate::JobDispatch::from_parts(
+                    CounterEvent::Created { initial: 1 },
+                    crate::JobIntent::new(|_| unreachable!("only resolved at commit")),
+                ))),
                 Fail => Err(CounterError),
                 BrokenBatch => Ok(Effect::Events(vec![
                     CounterEvent::Incremented,
@@ -507,13 +512,49 @@ mod tests {
             match command {
                 CounterCommand::Create { .. } => uneventful(),
                 CounterCommand::Increment => Ok(Effect::Events(vec![CounterEvent::Incremented])),
-                CounterCommand::Fail => Err(CounterError),
+                CounterCommand::Dispatch | CounterCommand::Fail => Err(CounterError),
                 CounterCommand::BrokenBatch => Ok(Effect::Events(vec![
                     CounterEvent::Invalid,
                     CounterEvent::Incremented,
                 ])),
             }
         }
+    }
+
+    #[test]
+    fn live_codec_distinguishes_state_absence_and_corruption() {
+        let counter = Counter { value: 9 };
+        let payload = encode_live_lifecycle(&counter).unwrap();
+        assert_eq!(
+            decode_live_lifecycle::<Counter>(&payload).unwrap(),
+            Some(counter)
+        );
+        let empty = serde_json::to_string(&Lifecycle::<Counter>::default()).unwrap();
+        assert_eq!(decode_live_lifecycle::<Counter>(&empty).unwrap(), None);
+        let error = decode_live_lifecycle::<Counter>("{").unwrap_err();
+        assert_eq!(error.classify(), serde_json::error::Category::Eof);
+    }
+
+    #[tokio::test]
+    async fn dispatch_without_command_scope_leaves_the_event_sink_empty() {
+        let mut lifecycle = Lifecycle::<Counter>::default();
+        let sink = EventSink::default();
+        let result = lifecycle.handle(CounterCommand::Dispatch, &(), &sink).await;
+        assert!(matches!(
+            result,
+            Err(LifecycleError::DispatchNotBuffered(_))
+        ));
+        assert!(sink.collect().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn buffered_dispatch_emits_the_entity_event_once() {
+        let mut lifecycle = Lifecycle::<Counter>::default();
+        let sink = EventSink::default();
+        crate::with_scope(lifecycle.handle(CounterCommand::Dispatch, &(), &sink))
+            .await
+            .unwrap();
+        assert_eq!(sink.collect().await, [CounterEvent::Created { initial: 1 }]);
     }
 
     #[test]

@@ -479,9 +479,30 @@ async fn run_job<J: Job>(
 
 #[cfg(test)]
 mod tests {
+    use apalis_core::task::builder::TaskBuilder;
     use proptest::prelude::*;
+    use std::any::type_name;
 
     use super::*;
+
+    #[tokio::test]
+    async fn handler_extraction_requires_the_registered_input_type_and_claim_context() {
+        use MissingDataError::NotFound;
+
+        let input = Arc::new(String::from("tenant"));
+        let task = TaskBuilder::new(()).data(Arc::clone(&input)).build();
+        let JobInput(actual) = JobInput::<String>::from_request(&task).await.unwrap();
+        assert!(Arc::ptr_eq(&input, &actual));
+
+        assert!(matches!(
+            JobInput::<u64>::from_request(&task).await,
+            Err(NotFound(name)) if name == type_name::<Arc<u64>>()
+        ));
+        assert!(matches!(
+            JobContext::from_request(&task).await,
+            Err(NotFound(name)) if name == type_name::<JobContext>()
+        ));
+    }
 
     proptest! {
         #[test]
