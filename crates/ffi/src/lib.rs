@@ -790,8 +790,10 @@ pub unsafe extern "C" fn es_job_claim(
 struct ClaimRequestWire(u8, String, String, i64, i64, u32);
 
 #[unsafe(no_mangle)]
-/// Claims only a matching standalone job. The request is `[1, kind, claim_request]`,
-/// where `claim_request` is the complete versioned request for [`es_job_claim`].
+/// Claims only a matching standalone job.
+///
+/// The request is `[1, kind, claim_request]`, where `claim_request` is the
+/// complete versioned request for [`es_job_claim`].
 /// A kind mismatch returns the skipped outcome without consuming a claim.
 ///
 /// # Safety
@@ -892,7 +894,11 @@ fn claim_decoded(
             }
             JobClaimResult::Contended => (1, 2, None, None, None, None),
             JobClaimResult::Skipped => {
-                lease.inner.retire_expired_claims(&job_id, now_ms);
+                // A filtered skip may only mean the kind differed. It does not fence
+                // the existing worker, even after its lease deadline.
+                if kind.is_none() {
+                    lease.inner.retire_expired_claims(&job_id, now_ms);
+                }
                 (1, 3, None, None, None, None)
             }
         };
@@ -4443,6 +4449,40 @@ mod tests {
         enqueue_test_job(&mut store, &unrelated_job, 1_000);
         let unrelated_token = claim_test_job(&mut store, &unrelated_job, 100_000, 0, 0);
         assert_ne!(unrelated_token, token);
+
+        let mut encoded = encode_request(&(
+            1_u8,
+            "other-kind",
+            (
+                1_u8,
+                &executing_job,
+                "probe",
+                100_000_i64,
+                30_000_i64,
+                50_u32,
+            ),
+        ));
+
+        let request = caller_buffer(&mut encoded);
+        let mut claim = empty_buffer();
+        let mut probe_error = empty_buffer();
+        // SAFETY: The store and request remain live; both outputs are distinct and writable.
+        let status = unsafe {
+            es_job_claim_kind(
+                &raw mut store,
+                &raw const request,
+                &raw mut claim,
+                &raw mut probe_error,
+            )
+        };
+
+        assert_eq!(status, ES_OK);
+        assert_eq!(
+            decode_output::<JobClaimWire>(&claim),
+            (1, 3, None, None, None, None)
+        );
+        // SAFETY: The successful probe returned this owned output exactly once.
+        unsafe { es_buf_free(&raw mut claim) };
 
         let mut ack_encoded = encode_request(&(1_u8, OpaqueBytes(token)));
         let ack = caller_buffer(&mut ack_encoded);
