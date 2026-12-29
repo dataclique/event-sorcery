@@ -16,7 +16,7 @@ sqlx = { workspace = true, features = [
   "postgres",
 ] }
 thiserror.workspace = true
-tokio = { version = "1.52.3", features = ["sync"] }
+tokio = { workspace = true, features = ["sync"] }
 
 event-sorcery.workspace = true
 
@@ -27,6 +27,6 @@ workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 proptest.workspace = true
-tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 event-sorcery = { workspace = true, features = ["test-support"] }
