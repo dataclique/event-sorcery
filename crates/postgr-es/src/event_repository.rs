@@ -1557,15 +1557,11 @@ mod tests {
             let event = event.unwrap();
             identities.push((event.aggregate_id, event.sequence));
         }
-        identities.sort();
-        assert_eq!(
-            identities,
-            [
-                ("other".to_string(), 1),
-                ("stream".to_string(), 1),
-                ("stream".to_string(), 2),
-            ]
-        );
+        // The query orders by sequence only. Either stream can win the tie at one.
+        assert_eq!(identities.len(), 3);
+        assert!(identities[..2].contains(&("other".to_string(), 1)));
+        assert!(identities[..2].contains(&("stream".to_string(), 1)));
+        assert_eq!(identities[2], ("stream".to_string(), 2));
     }
 
     #[sqlx::test(migrations = false)]
