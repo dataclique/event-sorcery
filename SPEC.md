@@ -155,9 +155,8 @@ rename MUST include a package version bump without compatibility aliases, while
 preserving physical table names and stored data.
 
 General multi-aggregate projections MUST use a synchronous deterministic fold
-with an associated serializable payload and typed error, separate from the
-asynchronous `Reactor` trait. The empty payload comes from `Default`, not a
-separate initialization method. Replay MUST NOT perform external effects or
+over serializable state with a typed error, separate from the asynchronous
+`Reactor` trait. The caller supplies the initial state. Replay MUST NOT perform external effects or
 query present-day state as a substitute for recorded inputs. Typed dependency
 events MUST support exhaustive synchronous dispatch in `deps!` order. Only the
 selected handler runs, and its result is returned directly. Asynchronous reactor
@@ -486,20 +485,21 @@ aggregate-state type is renamed to `MaterializedView` as specified above. The
 old aggregate-state `Projection` name does not remain as a compatibility alias.
 
 ```rust,ignore
-pub trait Projection: Dependent {
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
+pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn apply(
-        &self,
-        current: Self::Payload,
+        self,
         event: <Self::Dependencies as EntityList>::Event,
-    ) -> Result<Self::Payload, Self::Error>;
+    ) -> Result<Self, Self::Error>;
 }
 ```
 
-`Default` is the empty read model. `apply` takes ownership of the current
-payload so it can reuse allocations. A failed fold discards the candidate
+`Self` is the checkpointed read model. `apply` consumes it and returns the next
+state so it can reuse allocations. The adapter retains a reproducible genesis
+value for the registered revision. It clones that value only when starting
+without a row or rebuilding. A saved state always wins on catch-up, even if it
+looks empty. Persist any configuration needed by later transitions in `Self`. A failed fold discards the candidate
 without publishing it. The fold uses only its payload, the typed event, and the
 registered immutable configuration. It must not read clocks, query current
 aggregates, dispatch commands or perform I/O. Ordinary reactors are not invoked
@@ -570,7 +570,7 @@ Store the payload as JSON (JSONB or validated JSON text); the caller receives
 the typed payload. The row's logical columns are `projection_id`,
 `schema_version`, `configuration_revision`, `write_version`, `feed_generation`,
 `checkpoint_position` and `payload`. Only `checkpoint_position` is nullable. A
-saved default is a real row, not an absent row.
+saved genesis state is a real row, not an absent row.
 
 Each schema version names one interpretation of the payload, dependency set,
 decoder/upcaster set and fold. The configuration identity is an immutable
@@ -744,10 +744,10 @@ without ordering opaque cursors. The same rule applies to an empty target. An
 error, cancellation, unknown outcome, or different generation does not satisfy
 the barrier.
 
-Catch-up starts at the saved checkpoint or `Default` at genesis. Publish each
+Catch-up starts at the saved checkpoint or the supplied genesis state. Publish each
 complete nonempty page atomically with its last position. A page containing only
 irrelevant events still advances the checkpoint and write version. On an empty
-feed with no row, publish `Default` at genesis with the captured generation. A
+feed with no row, publish the supplied genesis state with the captured generation. A
 compatible row already at the head is returned unchanged, without a version
 bump. Each page uses the fence for the exact state it extends: the initially
 loaded row (or `Absent`), then the state and write version from the preceding
@@ -756,8 +756,8 @@ same checkpoint. Discard the candidate rather than refreshing its fence.
 Confirmed nonpublication leaves that page unpublished and earlier committed
 pages intact. An unknown outcome requires the durable reread described below.
 
-Rebuild folds privately from `Default` and genesis, using the same captured
-head, and publishes once. On an empty feed it publishes the default, subject to
+Rebuild folds privately from the supplied genesis state, using the same captured
+head, and publishes once. On an empty feed it publishes that state, subject to
 the same fence and non-regression checks. On confirmed failure, the rebuild
 publishes nothing. Keep the original fence across the entire rebuild: a newer
 row, even at the same checkpoint, invalidates the candidate. Do not refresh the
