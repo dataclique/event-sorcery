@@ -3,7 +3,6 @@ use async_trait::async_trait;
 use cqrs_es::DomainEvent;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-
 use std::{fmt::Display, str::FromStr};
 
 use event_sorcery::*;
@@ -467,15 +466,20 @@ async fn commands_still_commit_after_events_are_compacted() {
 }
 
 #[tokio::test]
-async fn oversized_retention_window_is_rejected() {
+async fn maximum_retention_window_respects_sqlite_integer_range() {
     let pool = test_pool().await;
-    let error = sqlite_es::compact_events(
+    let result = sqlite_es::compact_events(
         &pool,
         <WindowedWidget<{ usize::MAX }>>::AGGREGATE_TYPE,
         <WindowedWidget<{ usize::MAX }>>::COMPACTION_POLICY,
     )
-    .await
-    .unwrap_err();
+    .await;
+
+    if i64::try_from(usize::MAX).is_ok() {
+        assert_eq!(result.unwrap(), 0);
+        return;
+    }
+    let error = result.unwrap_err();
     let sqlx::Error::Encode(source) = error else {
         panic!("retention window conversion must report an encoding error");
     };
