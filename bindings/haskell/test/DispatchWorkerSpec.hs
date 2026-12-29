@@ -236,7 +236,8 @@ spec = do
         jobIdentifier
         now
     pending <- loadEntity originStore accountKey
-    early <- due now (PollLimit 1)
+    -- After the original lease expires but just before the deferred job is due.
+    early <- due (JobInstant 89_999) (PollLimit 1)
     retry <- due later (PollLimit 1)
     recorded <- readIORef calls
 
