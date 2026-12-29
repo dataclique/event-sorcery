@@ -125,7 +125,8 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
 
     /// Rebuilds the projection from genesis through the current committed-event
     /// head without decoding the prior payload, fencing replacement against the
-    /// existing checkpoint's write version.
+    /// existing checkpoint's write version. A rebuild may upgrade the schema but
+    /// never replace a newer schema with an older one.
     ///
     /// # Errors
     ///
@@ -154,7 +155,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         let schema = storage_schema(&mut connection).await?;
         let table = qualified_table(&schema, self.table.0);
         let sql = format!(
-            "SELECT write_version, checkpoint_tx, checkpoint_id
+            "SELECT schema_version, write_version, checkpoint_tx, checkpoint_id
             FROM {table}
             WHERE projection_id = $1"
         );
@@ -164,7 +165,17 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
             .fetch_optional(&mut *connection)
             .await?;
 
-        row.map(|row| decode_checkpoint(&row)).transpose()
+        row.map(|row| {
+            let actual: i64 = row.try_get("schema_version")?;
+            if actual <= 0 || actual.cast_unsigned() > self.schema_version.get() {
+                return Err(PublishError::SchemaVersionMismatch {
+                    expected: self.schema_version,
+                    actual,
+                });
+            }
+            decode_checkpoint(&row)
+        })
+        .transpose()
     }
 
     async fn drive(
@@ -277,6 +288,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
                         payload = $6
                     WHERE projection_id = $1
                       AND write_version = $7
+                      AND schema_version <= $2
                     RETURNING payload"
                 );
 
@@ -392,7 +404,7 @@ mod tests {
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
 
-    use event_sorcery::projection::{Candidate, ProjectionId, RowFence};
+    use event_sorcery::projection::{Candidate, CatchUpError, ProjectionId, RowFence};
     use event_sorcery::{
         CompactionPolicy, Cons, Dependent, Effect, EntityList, EventSourced, Nil, Projection,
         StoreBuilder, Table,
@@ -564,6 +576,20 @@ mod tests {
             v2.load().await,
             Err(PublishError::SchemaVersionMismatch { .. })
         ));
+
+        let upgraded = v2.rebuild().await.unwrap();
+        let downgrade = adapter.rebuild().await;
+        assert!(
+            matches!(
+                downgrade,
+                Err(CatchUpError::Load(PublishError::SchemaVersionMismatch {
+                    actual: 2,
+                    ..
+                }))
+            ),
+            "unexpected downgrade result: {downgrade:?}"
+        );
+        assert_eq!(v2.load().await.unwrap().unwrap().version, upgraded.version);
     }
 
     #[sqlx::test(migrations = false)]
