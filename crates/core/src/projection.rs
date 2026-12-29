@@ -555,7 +555,7 @@ mod tests {
     impl EventSourced for Counter {
         type Id = String;
         type Error = Overflow;
-        type Command = ();
+        type Command = Vec<i64>;
         type Event = CounterEvent;
         type Materialized = Nil;
         type Jobs = Nil;
@@ -579,14 +579,13 @@ mod tests {
             }))
         }
 
-        fn initialize((): ()) -> Result<Effect<Self>, Overflow> {
-            Ok(Effect::Events(vec![
-                CounterEvent::Added(3),
-                CounterEvent::Added(4),
-            ]))
+        fn initialize(amounts: Self::Command) -> Result<Effect<Self>, Overflow> {
+            Ok(Effect::Events(
+                amounts.into_iter().map(CounterEvent::Added).collect(),
+            ))
         }
 
-        fn transition(&self, (): ()) -> Result<Effect<Self>, Overflow> {
+        fn transition(&self, _: Self::Command) -> Result<Effect<Self>, Overflow> {
             Ok(Effect::Events(vec![]))
         }
     }
@@ -615,20 +614,17 @@ mod tests {
         }
     }
 
-    fn added_event(aggregate_id: &str, sequence: usize, delta: i64) -> SerializedEvent {
-        SerializedEvent::new(
-            aggregate_id.to_string(),
-            sequence,
-            "Counter".to_string(),
-            "Added".to_string(),
-            "1".to_string(),
-            json!({ "Added": delta }),
-            json!({}),
-        )
+    async fn added_events(id: &str, amounts: Vec<i64>) -> Vec<SerializedEvent> {
+        let store = crate::TestStore::<Counter>::new();
+        let id = id.to_owned();
+        store.send(&id, amounts).await.unwrap();
+        store.history(&id).await
     }
 
-    #[test]
-    fn catch_up_folds_pages_and_publishes_each_page() {
+    #[tokio::test]
+    async fn catch_up_folds_pages_and_publishes_each_page() {
+        let a = added_events("a", vec![10, 7]).await;
+        let b = added_events("b", vec![5]).await;
         let upcasters: [Box<dyn EventUpcaster>; 0] = [];
         let limit = NonZeroUsize::new(2).unwrap();
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
@@ -647,13 +643,7 @@ mod tests {
         assert_eq!(first.through, pos(3));
 
         driver
-            .apply_page::<Never, Never>(
-                first,
-                vec![
-                    (pos(1), added_event("a", 1, 10)),
-                    (pos(2), added_event("b", 1, 5)),
-                ],
-            )
+            .apply_page::<Never, Never>(first, vec![(pos(1), a[0].clone()), (pos(2), b[0].clone())])
             .unwrap();
 
         let ReplayStep::Publish { fence, candidate } = driver.next_step::<Never, Never>().unwrap()
@@ -672,7 +662,7 @@ mod tests {
         assert_eq!(second.after, Some(pos(2)));
 
         driver
-            .apply_page::<Never, Never>(second, vec![(pos(3), added_event("a", 2, 7))])
+            .apply_page::<Never, Never>(second, vec![(pos(3), a[1].clone())])
             .unwrap();
 
         let ReplayStep::Publish { fence, candidate } = driver.next_step::<Never, Never>().unwrap()
@@ -697,7 +687,7 @@ mod tests {
     async fn rebuild_publishes_once_at_head_and_rejects_ahead_checkpoint() {
         let store = crate::TestStore::<Counter>::new();
         let id = "a".to_owned();
-        store.send(&id, ()).await.unwrap();
+        store.send(&id, vec![3, 4]).await.unwrap();
         let events = store.history(&id).await;
 
         let upcasters: [Box<dyn EventUpcaster>; 0] = [];
@@ -770,7 +760,7 @@ mod tests {
 
         let store = crate::TestStore::<Counter>::new();
         let id = "a".to_owned();
-        store.send(&id, ()).await.unwrap();
+        store.send(&id, vec![3, 4]).await.unwrap();
         let events = store.history(&id).await;
         let row = PublishedRow {
             version: WriteVersion(NonZeroU64::MIN),
@@ -808,8 +798,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn invalid_page_order_cannot_leak_a_partial_fold_into_the_next_attempt() {
+    #[tokio::test]
+    async fn invalid_page_order_cannot_leak_a_partial_fold_into_the_next_attempt() {
         use ReplayStep::{Publish, ReadPage};
 
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
@@ -824,7 +814,7 @@ mod tests {
             panic!("expected first page");
         };
 
-        let event = added_event("a", 1, 7);
+        let event = added_events("a", vec![7]).await.pop().unwrap();
         let rejected = driver.apply_page::<Never, Never>(
             page,
             vec![(pos(1), event.clone()), (pos(1), event.clone())],
@@ -852,7 +842,7 @@ mod tests {
     async fn published_page_cannot_be_folded_twice() {
         let store = crate::TestStore::<Counter>::new();
         let id = "a".to_owned();
-        store.send(&id, ()).await.unwrap();
+        store.send(&id, vec![3, 4]).await.unwrap();
         let events = store.history(&id).await;
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
@@ -905,7 +895,7 @@ mod tests {
 
         let store = crate::TestStore::<Counter>::new();
         let id = "a".to_owned();
-        store.send(&id, ()).await.unwrap();
+        store.send(&id, vec![3, 4]).await.unwrap();
         let events = store.history(&id).await;
         let row = PublishedRow {
             version: WriteVersion(NonZeroU64::MIN),
@@ -955,7 +945,7 @@ mod tests {
 
         let store = crate::TestStore::<Counter>::new();
         let id = "a".to_owned();
-        store.send(&id, ()).await.unwrap();
+        store.send(&id, vec![3, 4]).await.unwrap();
         let events = store.history(&id).await;
         let row = PublishedRow {
             version: WriteVersion(NonZeroU64::MIN),
@@ -988,8 +978,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn decode_error_reports_failing_position() {
+    #[tokio::test]
+    async fn decode_error_reports_failing_position() {
         let upcasters: [Box<dyn EventUpcaster>; 0] = [];
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
@@ -1003,7 +993,7 @@ mod tests {
         let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
             panic!("expected page");
         };
-        let mut bad = added_event("a", 1, 1);
+        let mut bad = added_events("a", vec![1]).await.pop().unwrap();
         bad.event_version = "99".to_string();
 
         let err = driver
