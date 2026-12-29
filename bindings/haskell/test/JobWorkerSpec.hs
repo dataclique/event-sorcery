@@ -1,6 +1,6 @@
 module JobWorkerSpec (spec) where
 
-import Control.Concurrent.Async (async, wait)
+import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.MVar (
   MVar,
   newEmptyMVar,
@@ -8,6 +8,7 @@ import Control.Concurrent.MVar (
   putMVar,
   takeMVar,
  )
+import Control.Exception (bracket)
 import Data.ByteString qualified as ByteString
 import Data.IORef (
   IORef,
@@ -55,6 +56,7 @@ import Event.Sorcery.Job.Worker (
   renewingJobWorker,
   runJobOnce,
  )
+import System.Timeout (timeout)
 import Test.Hspec (Spec, expectationFailure, it, shouldBe)
 import Prelude (
   Either (Left, Right),
@@ -150,9 +152,11 @@ instance DurableJob RenewingProbeJob where
 
 spec :: Spec
 spec = it "settles and renews durable job executions" $ do
-  opened <- openStore (OpenOptions "sqlite::memory:" 5000 1 1)
-
-  case opened of
+  let release (Left _) = pure ()
+      release (Right store) = do
+        closed <- closeStore store
+        closed `shouldBe` Right ()
+  bracket (openStore (OpenOptions "sqlite::memory:" 5000 1 1)) release $ \case
     Left _ -> expectationFailure "failed to open the shared engine"
     Right store -> do
       successfulJobIsAcknowledged store
@@ -160,10 +164,8 @@ spec = it "settles and renews durable job executions" $ do
       terminalFailureIsDeadLettered store
       exhaustedFailureIsDeadLettered store
       undecodableJobIsDeadLettered store
-      longExecutionRenewsItsLease store
-
-      closed <- closeStore store
-      closed `shouldBe` Right ()
+      completed <- timeout 10_000_000 (longExecutionRenewsItsLease store)
+      completed `shouldBe` Just ()
 
 
 successfulJobIsAcknowledged :: Store -> IO ()
@@ -248,21 +250,20 @@ longExecutionRenewsItsLease store = do
         renewingJobWorker
           (renewingProbeRunner store releaseExecution)
           schedule
-  running <- async (runJobOnce renewingRunner identifier now)
+  withAsync (runJobOnce renewingRunner identifier now) $ \running -> do
+    putMVar allowRenewal ()
+    takeMVar renewalCompleted
+    competing <-
+      runJobOnce
+        (renewingProbeRunner store competingRelease)
+        identifier
+        afterOriginalLease
 
-  putMVar allowRenewal ()
-  takeMVar renewalCompleted
-  competing <-
-    runJobOnce
-      (renewingProbeRunner store competingRelease)
-      identifier
-      afterOriginalLease
+    putMVar releaseExecution ()
+    completed <- wait running
 
-  putMVar releaseExecution ()
-  completed <- wait running
-
-  competing `shouldBe` Right JobRunSkipped
-  completed `shouldBe` Right (JobSucceeded "renewed")
+    competing `shouldBe` Right JobRunSkipped
+    completed `shouldBe` Right (JobSucceeded "renewed")
 
 
 renewalWait
