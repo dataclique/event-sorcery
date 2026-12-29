@@ -717,6 +717,21 @@ mod tests {
         );
         assert!(matches!(err, Err(CatchUpError::IncompatibleCheckpoint)));
 
+        let ahead = PublishedCheckpoint {
+            version: WriteVersion(NonZeroU64::new(1).unwrap()),
+            checkpoint: Some(pos(5)),
+        };
+
+        let rebuild = ReplayDriver::rebuild::<Never, Never>(
+            Some(ahead),
+            Some(pos(3)),
+            &SumProjection,
+            &upcasters,
+            limit,
+        );
+
+        assert!(matches!(rebuild, Err(CatchUpError::IncompatibleCheckpoint)));
+
         let original = PublishedCheckpoint {
             version: WriteVersion(NonZeroU64::new(4).unwrap()),
             checkpoint: Some(pos(1)),
