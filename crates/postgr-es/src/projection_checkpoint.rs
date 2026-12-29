@@ -32,17 +32,17 @@ use crate::{PostgresBackend, PostgresEventRepository, quote_identifier, storage_
 
 /// Catch-up and rebuild adapter for one deterministic [`Projection`] backed by
 /// a rebuildable PostgreSQL checkpoint table.
-pub struct ProjectionAdapter<Model: Projection> {
+pub struct ProjectionAdapter<P: Projection> {
     pool: PgPool,
     table: Table,
     projection_id: ProjectionId,
     schema_version: NonZeroU64,
-    genesis: Model,
+    genesis: P,
     upcasters: Vec<Box<dyn EventUpcaster>>,
     limit: NonZeroUsize,
 }
 
-impl<Model: Projection> ProjectionAdapter<Model> {
+impl<P: Projection> ProjectionAdapter<P> {
     /// Creates an adapter bound to `table` for `projection_id` at
     /// `schema_version`, reading committed events from `backend`.
     /// Supply the same `genesis` on restart. Catch-up uses it only for a missing row;
@@ -53,7 +53,7 @@ impl<Model: Projection> ProjectionAdapter<Model> {
         table: Table,
         projection_id: ProjectionId,
         schema_version: NonZeroU64,
-        genesis: Model,
+        genesis: P,
         limit: NonZeroUsize,
     ) -> Self {
         Self {
@@ -67,8 +67,7 @@ impl<Model: Projection> ProjectionAdapter<Model> {
         }
     }
 
-    /// Attaches event upcasters applied during replay before folding into
-    /// `Model`.
+    /// Configures the upcasters replay uses before applying events to the projection.
     #[must_use]
     pub fn with_upcasters(mut self, upcasters: Vec<Box<dyn EventUpcaster>>) -> Self {
         self.upcasters = upcasters;
@@ -110,9 +109,9 @@ impl<Model: Projection> ProjectionAdapter<Model> {
     /// failure.
     pub async fn catch_up(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, P::Error>>
     where
-        Model: Clone + PartialEq,
+        P: Clone + PartialEq,
     {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
@@ -135,9 +134,9 @@ impl<Model: Projection> ProjectionAdapter<Model> {
     /// failure.
     pub async fn rebuild(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, P::Error>>
     where
-        Model: Clone + PartialEq,
+        P: Clone + PartialEq,
     {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
@@ -171,11 +170,11 @@ impl<Model: Projection> ProjectionAdapter<Model> {
 
     async fn drive(
         &self,
-        mut driver: ReplayDriver<'_, Model>,
+        mut driver: ReplayDriver<'_, P>,
         reader: &PostgresEventRepository,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, P::Error>>
     where
-        Model: Clone + PartialEq,
+        P: Clone + PartialEq,
     {
         use ReplayStep::{Complete, Publish, ReadPage};
 

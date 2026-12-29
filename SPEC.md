@@ -495,7 +495,7 @@ pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
 }
 ```
 
-`Self` is the checkpointed read model. `apply` consumes it and returns the next
+`Self` is the checkpointed projection state. `apply` consumes it and returns the next
 state so it can reuse allocations. The adapter retains a reproducible genesis
 value for the registered revision. It clones that value only when starting
 without a row or rebuilding. A saved state always wins on catch-up, even if it
@@ -641,16 +641,16 @@ storage without separate adapter or registry-reader traits.
 specification requirements awaiting concrete adapter implementation.
 
 ```rust,ignore
-pub struct ProjectionDefinition<Model: Projection> {
+pub struct ProjectionDefinition<P: Projection> {
     /// Stable kind that must match the instance's registered kind.
     pub kind: ProjectionKind,
     /// Schema interpretation supplied by this fold and decoder.
     pub schema_version: ProjectionSchemaVersion,
     /// Revision identifying the durable inputs used to construct the fold and decoder.
     pub configuration: ProjectionConfigRevision,
-    /// Deterministic fold for this definition.
-    pub model: Model,
-    /// Ordered event upcasters configured for this model's declared events.
+    /// Initial projection state for a missing row or a rebuild.
+    pub genesis: P,
+    /// Ordered upcasters for the projection's declared events.
     pub upcasters: Vec<Box<dyn EventUpcaster>>,
 }
 
@@ -675,7 +675,7 @@ pub struct ProjectionState<Payload> {
     /// Last feed entry covered by this published state, including irrelevant entries.
     /// None means genesis.
     pub checkpoint: Option<CommittedPosition>,
-    /// Published read model at the checkpoint.
+    /// Published projection state at the checkpoint.
     pub payload: Payload,
 }
 ```
@@ -715,7 +715,7 @@ including when the caller's old handle is stale. An unknown key returns
 `RegistrationError::Retired`. For an active binding, `None` means no published
 row. Validate row identity, schema, configuration and cursor metadata against
 the binding and row generation; inconsistent metadata is an error. Decode the
-payload as JSON, not as either model's typed payload. This is a read-only
+payload as JSON, not as either projection's typed state. This is a read-only
 observation, not proof of commit attribution or a fence for future writes.
 
 Return typed errors distinguishing registration and table validation, missing

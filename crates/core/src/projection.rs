@@ -11,7 +11,7 @@ use ulid::Ulid;
 
 use crate::{DecodeError, Dependent, EntityList};
 
-/// Derives a read model from ordered dependency events without external effects.
+/// Derives projection state from ordered dependency events without external effects.
 ///
 /// Replay must use the same ordered inputs and equivalent immutable, versioned
 /// configuration. Implementations must not consult mutable settings, the clock,
@@ -61,7 +61,7 @@ impl EventPosition {
 
 /// Drives bounded catch-up or rebuild for one [`Projection`] without owning
 /// storage I/O.
-pub struct ReplayDriver<'a, Model: Projection> {
+pub struct ReplayDriver<'a, P: Projection> {
     mode: ReplayMode,
     head: Option<EventPosition>,
     upcasters: &'a [Box<dyn EventUpcaster>],
@@ -69,20 +69,20 @@ pub struct ReplayDriver<'a, Model: Projection> {
     row: Option<PublishedRow>,
     fence: RowFence,
     checkpoint: Option<EventPosition>,
-    payload: Option<Model>,
+    payload: Option<P>,
     finished_pages: bool,
     pending_publish: Option<Candidate>,
 }
 
-impl<'a, Model: Projection + Clone + PartialEq> ReplayDriver<'a, Model> {
+impl<'a, P: Projection + Clone + PartialEq> ReplayDriver<'a, P> {
     /// Resume the loaded row through `head`. Only a missing row uses `genesis`.
     pub fn catch_up<ReaderError, StorageError>(
         row: Option<PublishedRow>,
         head: Option<EventPosition>,
-        genesis: &Model,
+        genesis: &P,
         upcasters: &'a [Box<dyn EventUpcaster>],
         limit: NonZeroUsize,
-    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, P::Error>> {
         let checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
         if !checkpoint_compatible(checkpoint, head) {
             return Err(CatchUpError::IncompatibleCheckpoint);
@@ -121,10 +121,10 @@ impl<'a, Model: Projection + Clone + PartialEq> ReplayDriver<'a, Model> {
     pub fn rebuild<ReaderError, StorageError>(
         original: Option<PublishedCheckpoint>,
         head: Option<EventPosition>,
-        genesis: &Model,
+        genesis: &P,
         upcasters: &'a [Box<dyn EventUpcaster>],
         limit: NonZeroUsize,
-    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, P::Error>> {
         if let Some(original) = original
             && !checkpoint_compatible(original.checkpoint, head)
         {
@@ -151,7 +151,7 @@ impl<'a, Model: Projection + Clone + PartialEq> ReplayDriver<'a, Model> {
     /// Returns the next storage action, or [`ReplayStep::Complete`] when done.
     pub fn next_step<ReaderError, StorageError>(
         &mut self,
-    ) -> Result<ReplayStep, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<ReplayStep, CatchUpError<ReaderError, StorageError, P::Error>> {
         if self.payload.is_none() {
             return Err(CatchUpError::RestartRequired);
         }
@@ -191,7 +191,7 @@ impl<'a, Model: Projection + Clone + PartialEq> ReplayDriver<'a, Model> {
         &mut self,
         request: PageRequest,
         events: Vec<(EventPosition, SerializedEvent)>,
-    ) -> Result<(), CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<(), CatchUpError<ReaderError, StorageError, P::Error>> {
         use ReplayError::{Decode, Fold, OutOfOrder};
 
         if self.payload.is_none() {
@@ -225,7 +225,7 @@ impl<'a, Model: Projection + Clone + PartialEq> ReplayDriver<'a, Model> {
         let decoded = events
             .into_iter()
             .map(|(position, stored)| {
-                Model::Dependencies::decode(stored, self.upcasters)
+                P::Dependencies::decode(stored, self.upcasters)
                     .map(|event| (position, event))
                     .map_err(|source| Decode {
                         position,
@@ -272,10 +272,10 @@ impl<'a, Model: Projection + Clone + PartialEq> ReplayDriver<'a, Model> {
 
     fn stage_candidate<ReaderError, StorageError>(
         &mut self,
-    ) -> Result<Candidate, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<Candidate, CatchUpError<ReaderError, StorageError, P::Error>> {
         let payload = self.payload.as_ref().ok_or(CatchUpError::RestartRequired)?;
         let encoded = serde_json::to_value(payload).map_err(CatchUpError::EncodePayload)?;
-        let reloaded: Model =
+        let reloaded: P =
             serde_json::from_value(encoded.clone()).map_err(CatchUpError::EncodePayload)?;
         let reencoded = serde_json::to_value(&reloaded).map_err(CatchUpError::EncodePayload)?;
         if &reloaded != payload || reencoded != encoded {
@@ -418,7 +418,7 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     /// The saved checkpoint is ahead of the captured event head.
     #[error("published checkpoint is ahead of the captured event head")]
     IncompatibleCheckpoint,
-    /// The saved payload JSON could not be decoded into `Model`.
+    /// The saved payload JSON could not be decoded into the projection type.
     #[error("cannot decode projection payload")]
     DecodePayload(#[source] serde_json::Error),
     /// The candidate payload could not be serialized to or reloaded from JSON.
@@ -476,7 +476,7 @@ pub enum ReplayError<ReaderError, FoldError> {
     Fold {
         /// Position of the rejected event.
         position: EventPosition,
-        /// Model-specific fold failure.
+        /// Projection-specific fold failure.
         #[source]
         source: FoldError,
     },
