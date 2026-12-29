@@ -225,6 +225,8 @@
                 ];
 
                 languages = {
+                  # Rust enables C tools, which already include clangd. ccls fails with LLVM 23.
+                  c.lsp.enable = false;
                   nix.enable = true;
 
                   rust = {
