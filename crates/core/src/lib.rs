@@ -249,7 +249,7 @@ mod tests {
         assert!(matches!(
             rejected,
             Err(AggregateError::UserError(LifecycleError::Apply(
-                CounterError
+                CounterError::Rejected
             )))
         ));
     }

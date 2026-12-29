@@ -156,9 +156,23 @@ impl DomainEvent for CounterEvent {
     }
 }
 
+/// Incrementing the fixture would exceed the stored counter range.
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+#[error("counter overflow")]
+struct CounterOverflow;
+
+#[test]
+fn counter_rejects_increment_overflow() {
+    let counter = Counter { value: i64::MAX };
+    assert!(matches!(
+        Counter::evolve(&counter, &CounterEvent::Incremented),
+        Err(CounterOverflow)
+    ));
+}
+
 impl EventSourced for Counter {
     type Id = String;
-    type Error = Never;
+    type Error = CounterOverflow;
     type Command = usize;
     type Event = CounterEvent;
     type Materialized = Table;
@@ -177,20 +191,20 @@ impl EventSourced for Counter {
         }
     }
 
-    fn evolve(entity: &Self, event: &CounterEvent) -> Result<Option<Self>, Never> {
+    fn evolve(entity: &Self, event: &CounterEvent) -> Result<Option<Self>, Self::Error> {
         match event {
             CounterEvent::Created { .. } => Ok(None),
             CounterEvent::Incremented => Ok(Some(Self {
-                value: entity.value + 1,
+                value: entity.value.checked_add(1).ok_or(CounterOverflow)?,
             })),
         }
     }
 
-    fn initialize(_increments: usize) -> Result<Effect<Self>, Never> {
+    fn initialize(_increments: usize) -> Result<Effect<Self>, Self::Error> {
         Ok(Effect::Events(vec![CounterEvent::Created { initial: 4 }]))
     }
 
-    fn transition(&self, increments: usize) -> Result<Effect<Self>, Never> {
+    fn transition(&self, increments: usize) -> Result<Effect<Self>, Self::Error> {
         Ok(Effect::Events(vec![CounterEvent::Incremented; increments]))
     }
 }
