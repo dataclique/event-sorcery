@@ -68,6 +68,12 @@ pub struct WorkerConfig {
 
 impl WorkerConfig {
     fn validate_schedule(&self) -> Result<(), JobScheduleError> {
+        if self.max_claims == 0 {
+            return Err(JobScheduleError::ZeroClaimBudget);
+        }
+        if self.lease_duration < Duration::from_millis(1) {
+            return Err(JobScheduleError::LeaseTooShort);
+        }
         TimeDelta::from_std(self.lease_duration)?;
         self.backoff.validate()
     }
@@ -260,6 +266,12 @@ macro_rules! worker {
 /// Configuration or arithmetic failure while preparing a durable job schedule.
 #[derive(Debug, thiserror::Error)]
 pub enum JobScheduleError {
+    /// No durable claim can be made with a zero budget.
+    #[error("worker requires at least one claim")]
+    ZeroClaimBudget,
+    /// The lease would be zero in the persisted timestamp resolution.
+    #[error("worker lease must last at least one millisecond")]
+    LeaseTooShort,
     /// The configured multiplier cannot define a finite, nondecreasing schedule.
     #[error("invalid exponential backoff factor: {factor}")]
     InvalidFactor {
@@ -521,6 +533,30 @@ mod tests {
             prop_assert!(current <= next);
             prop_assert!(next <= policy.cap);
         }
+    }
+
+    #[test]
+    fn claim_policy_requires_a_claim_and_a_whole_millisecond() {
+        let mut config = WorkerConfig {
+            max_claims: 1,
+            lease_duration: Duration::from_millis(1),
+            ..WorkerConfig::default()
+        };
+
+        config.validate_schedule().unwrap();
+        config.max_claims = 0;
+        let budget = config.validate_schedule();
+        assert!(
+            matches!(budget, Err(JobScheduleError::ZeroClaimBudget)),
+            "{budget:?}"
+        );
+        config.max_claims = 1;
+        config.lease_duration = Duration::from_micros(999);
+        let lease = config.validate_schedule();
+        assert!(
+            matches!(lease, Err(JobScheduleError::LeaseTooShort)),
+            "{lease:?}"
+        );
     }
 
     #[test]

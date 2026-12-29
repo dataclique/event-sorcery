@@ -177,8 +177,8 @@ pub(super) fn poll_jobs<J: Job, Backend: PersistenceBackend>(
                 // An abandoned dead-letter freed the slot; contended/skip move on.
                 Ok(Abandoned | Contended | Skipped) => {}
                 Err(error) => {
-                    warn!(?error, "job claim error; idling");
-                    break;
+                    // A single bad candidate must not strand the rest of this bounded page.
+                    warn!(?error, "job claim failed; skipping candidate");
                 }
             }
         }
