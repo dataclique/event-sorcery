@@ -153,10 +153,7 @@ where
             let plan = ack_plan::<J>(&result);
 
             let settlement = if lost.load(Ordering::Relaxed) {
-                warn!(
-                    job_id = %ctx.job_id,
-                    "lease lost during execution; re-claimer owns the outcome"
-                );
+                report_lost_claim(&ctx, &plan);
                 Ok(())
             } else {
                 ack(&jobs, &config, &clock, &ctx, plan).await
@@ -170,6 +167,27 @@ where
         }
         .boxed()
     }
+}
+
+fn report_lost_claim(ctx: &JobContext, plan: &AckPlan) {
+    use crate::job::Verdict::{Exhausted, Rejected, Success};
+    use AckPlan::{Deferred, Failed};
+    use Route::{Delivery, Entity, Independent};
+    use SettledOutcome::Unsuccessful;
+
+    let outcome = match ctx.route {
+        Some(Delivery(_)) => SettledOutcome::Delivery,
+        None | Some(Entity | Independent) => match ctx.verdict.get() {
+            Some(Ok(Success(_))) => SettledOutcome::Succeeded,
+            Some(Ok(Rejected(_) | Exhausted { .. }) | Err(_)) => Unsuccessful,
+            None => match plan {
+                AckPlan::Succeeded => SettledOutcome::Succeeded,
+                Deferred(_) | Failed(_) | AckPlan::Rejected(_) => Unsuccessful,
+            },
+        },
+    };
+
+    report_fenced_settlement(&ctx.job_id, outcome);
 }
 
 /// What the worker decided to record for a finished attempt.
@@ -637,6 +655,67 @@ mod tests {
 
         assert!(matches!(verdict, SettlementVerdict::Fenced));
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn lost_claim_diagnostics_distinguish_execution_from_delivery() {
+        use AckPlan::{Deferred, Succeeded};
+        use Route::{Delivery, Entity, Independent};
+        use Verdict::{Rejected, Success};
+
+        for (route, verdict, plan, level, message) in [
+            (None, None, Succeeded, "ERROR", "DOUBLE-EXECUTION RISK"),
+            (
+                Some(Entity),
+                Some(Rejected(42.into())),
+                Succeeded,
+                "WARN",
+                "settlement fenced",
+            ),
+            (
+                Some(Independent),
+                Some(Success(42.into())),
+                Succeeded,
+                "ERROR",
+                "DOUBLE-EXECUTION RISK",
+            ),
+            (
+                Some(Independent),
+                None,
+                Deferred(Duration::ZERO),
+                "WARN",
+                "settlement fenced",
+            ),
+            (
+                Some(Delivery(Success(42.into()))),
+                None,
+                Succeeded,
+                "WARN",
+                "delivery fenced",
+            ),
+        ] {
+            let ctx = JobContext {
+                job_id: JobId::new(),
+                route,
+                ..JobContext::default()
+            };
+
+            if let Some(verdict) = verdict {
+                ctx.verdict.set(Ok(verdict)).unwrap();
+            }
+            report_lost_claim(&ctx, &plan);
+            logs_assert(|lines| {
+                let field = format!("job_id={}", ctx.job_id);
+                if lines.iter().any(|line| {
+                    line.contains(level) && line.contains(message) && line.contains(&field)
+                }) {
+                    Ok(())
+                } else {
+                    Err(format!("expected {level} {message} for {field}: {lines:?}"))
+                }
+            });
+        }
     }
 
     #[test]
