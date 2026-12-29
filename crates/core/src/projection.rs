@@ -74,10 +74,7 @@ pub struct ReplayDriver<'a, Model: Projection> {
     pending_publish: Option<Candidate>,
 }
 
-impl<'a, Model: Projection> ReplayDriver<'a, Model>
-where
-    Model: Clone + PartialEq,
-{
+impl<'a, Model: Projection + Clone + PartialEq> ReplayDriver<'a, Model> {
     /// Resume the loaded row through `head`. Only a missing row uses `genesis`.
     pub fn catch_up<ReaderError, StorageError>(
         row: Option<PublishedRow>,

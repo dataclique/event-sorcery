@@ -187,7 +187,7 @@ fn irrelevant_stored_events_do_not_reach_the_fold() {
             },
         );
 
-    assert_eq!(result.unwrap(), BadgeDirectory::genesis(projection.clone()));
+    assert_eq!(result.unwrap(), BadgeDirectory::genesis(projection));
     assert_eq!(calls, 0);
 }
 
