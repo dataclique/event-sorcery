@@ -920,6 +920,49 @@ async fn a_backpressured_replay_allows_database_access_and_excludes_later_append
 }
 
 #[tokio::test]
+async fn replay_refuses_a_compacted_gap_before_delivering_the_surviving_tail() {
+    let pool = create_test_pool().await.unwrap();
+    let policy = CompactionPolicy::RetainLast { events: 2 };
+    let repository = NativeRepository::new(pool.clone(), policy);
+    let writer = CqrsFramework::new(
+        PersistedEventStore::<_, PreviousSnapshotAggregate>::new_snapshot_store(repository, 1),
+        vec![],
+        (),
+    );
+
+    for _ in 0..260 {
+        writer.execute("compact", ()).await.unwrap();
+    }
+    let mut replay = sqlite_es::replay_events::<StoredEventRow>(
+        &pool,
+        TestAggregate::TYPE,
+        None,
+        1,
+        std::convert::identity,
+    );
+
+    let first = replay.next::<TestAggregate>(&[]).await.unwrap().unwrap();
+    assert_eq!(first.sequence, 1);
+    assert_eq!(
+        compact_events(&pool, TestAggregate::TYPE, policy)
+            .await
+            .unwrap(),
+        258
+    );
+    for expected in 2..=260 {
+        match replay.next::<TestAggregate>(&[]).await.unwrap() {
+            Ok(event) => assert_eq!(event.sequence, expected, "replay crossed a compacted gap"),
+            Err(PersistenceError::OptimisticLockError) => {
+                assert!(replay.next::<TestAggregate>(&[]).await.is_none());
+                return;
+            }
+            Err(error) => panic!("unexpected replay failure: {error:?}"),
+        }
+    }
+    panic!("expected a conflict after compaction removed unread events");
+}
+
+#[tokio::test]
 async fn dropping_replay_releases_the_engine_connection() {
     let pool = create_test_pool().await.unwrap();
     let repository = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);

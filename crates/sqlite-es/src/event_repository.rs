@@ -478,17 +478,34 @@ where
 
             // SQLite can reuse deleted rowids. Check the upper-bound identity
             // in the same statement as each page, not in a separate snapshot.
+            // Compaction removes stream prefixes. A single stream can seek by
+            // sequence; a multi-stream replay must also check its original count
+            // because equal sequence numbers across streams are legitimate.
+            let guard = if aggregate_id.is_some() {
+                "AND (SELECT MIN(sequence) FROM events WHERE aggregate_type = ?1
+                      AND aggregate_id = ?2) = ?9"
+            } else {
+                "AND (SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND rowid <= ?3) = ?9"
+            };
+            let expected = if aggregate_id.is_some() {
+                last_sequence
+                    .checked_sub(remaining)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(PersistenceError::OptimisticLockError)?
+            } else {
+                remaining
+            };
             let sql = format!(
                 "SELECT aggregate_type, aggregate_id, sequence, event_type, event_version,
                         CAST(payload AS TEXT) AS payload, CAST(metadata AS TEXT) AS metadata
                  FROM events WHERE {scope} AND rowid <= ?3
                    AND EXISTS (SELECT 1 FROM events WHERE rowid = ?3 AND aggregate_type = ?1
                                AND aggregate_id = ?4 AND sequence = ?5)
-                   AND (?6 IS NULL OR (sequence, aggregate_id) > (?6, ?7))
+                   AND (sequence, aggregate_id) > (?6, ?7) {guard}
                  ORDER BY sequence, aggregate_id LIMIT ?8"
             );
 
-            let mut after = None::<i64>;
+            let mut after = 0_i64;
             let mut after_id = String::new();
             while remaining > 0 {
                 let rows = sqlx::query(AssertSqlSafe(sql.as_str()))
@@ -500,15 +517,15 @@ where
                     .bind(after)
                     .bind(&after_id)
                     .bind(remaining.min(256))
+                    .bind(expected)
                     .fetch_all(&pool)
                     .await
                     .map_err(SqliteAggregateError::from)?;
 
                 let last = rows.last().ok_or(PersistenceError::OptimisticLockError)?;
-                after = Some(
-                    last.try_get("sequence")
-                        .map_err(SqliteAggregateError::from)?,
-                );
+                after = last
+                    .try_get("sequence")
+                    .map_err(SqliteAggregateError::from)?;
                 after_id = last
                     .try_get("aggregate_id")
                     .map_err(SqliteAggregateError::from)?;
