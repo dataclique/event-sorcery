@@ -11,48 +11,38 @@ use ulid::Ulid;
 
 use crate::{DecodeError, Dependent, EntityList};
 
-/// Derives a read model from ordered dependency events without external effects.
+/// Derives projection state from ordered dependency events without external effects.
 ///
 /// Replay must use the same ordered inputs and equivalent immutable, versioned
 /// configuration. Implementations must not consult mutable settings, the clock,
 /// or current aggregate state, and must not dispatch commands or invoke reactors.
-pub trait Projection: Dependent {
-    /// Read model payload; `Default` represents its empty state.
-    ///
-    /// A storage-free fold does not need payload equality:
-    ///
-    /// ```
-    /// use event_sorcery_core::{Dependent, Never, Nil, Projection};
-    ///
-    /// #[derive(Default, serde::Serialize, serde::Deserialize)]
-    /// struct Payload;
-    ///
-    /// struct Fold;
-    ///
-    /// impl Dependent for Fold {
-    ///     type Dependencies = Nil;
-    /// }
-    ///
-    /// impl Projection for Fold {
-    ///     type Payload = Payload;
-    ///     type Error = Never;
-    ///
-    ///     fn apply(&self, _: Payload, event: Never) -> Result<Payload, Never> {
-    ///         match event {}
-    ///     }
-    /// }
-    /// ```
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
-
-    /// Domain failure when a dependency event cannot be folded.
+///
+/// Direct folds do not require `Clone` or `PartialEq`. Only replay needs those bounds.
+///
+/// ```
+/// use event_sorcery_core::{Dependent, Never, Nil, Projection};
+///
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// struct Directory;
+///
+/// impl Dependent for Directory {
+///     type Dependencies = Nil;
+/// }
+///
+/// impl Projection for Directory {
+///     type Error = Never;
+///
+///     fn apply(self, event: Never) -> Result<Self, Never> {
+///         match event {}
+///     }
+/// }
+/// ```
+pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
+    /// Domain failure while applying one dependency event.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Return the next payload or a typed failure for this dependency event.
-    fn apply(
-        &self,
-        current: Self::Payload,
-        event: <Self::Dependencies as EntityList>::Event,
-    ) -> Result<Self::Payload, Self::Error>;
+    /// Consume the checkpointed state. A failed transition discards the candidate.
+    fn apply(self, event: <Self::Dependencies as EntityList>::Event) -> Result<Self, Self::Error>;
 }
 
 /// Immutable global position of a persisted event across all streams.
@@ -92,32 +82,28 @@ impl EventPosition {
 
 /// Drives bounded catch-up or rebuild for one [`Projection`] without owning
 /// storage I/O.
-pub struct ReplayDriver<'a, Model: Projection> {
+pub struct ReplayDriver<'a, P: Projection> {
     mode: ReplayMode,
     head: Option<EventPosition>,
-    model: &'a Model,
     upcasters: &'a [Box<dyn EventUpcaster>],
     limit: NonZeroUsize,
     row: Option<PublishedRow>,
     fence: RowFence,
     checkpoint: Option<EventPosition>,
-    payload: Option<Model::Payload>,
+    payload: Option<P>,
     finished_pages: bool,
     pending_publish: Option<Candidate>,
 }
 
-impl<'a, Model: Projection> ReplayDriver<'a, Model>
-where
-    Model::Payload: PartialEq,
-{
-    /// Starts a bounded catch-up from the loaded row through `head`.
+impl<'a, P: Projection + Clone + PartialEq> ReplayDriver<'a, P> {
+    /// Resume the loaded row through `head`. Only a missing row uses `genesis`.
     pub fn catch_up<ReaderError, StorageError>(
         row: Option<PublishedRow>,
         head: Option<EventPosition>,
-        model: &'a Model,
+        genesis: &P,
         upcasters: &'a [Box<dyn EventUpcaster>],
         limit: NonZeroUsize,
-    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, P::Error>> {
         let checkpoint = row.as_ref().and_then(|row| row.state.checkpoint);
         if !checkpoint_compatible(checkpoint, head) {
             return Err(CatchUpError::IncompatibleCheckpoint);
@@ -126,7 +112,7 @@ where
         let payload = row
             .as_ref()
             .map_or_else(
-                || Ok(Model::Payload::default()),
+                || Ok(genesis.clone()),
                 |row| serde_json::from_value(row.state.payload.clone()),
             )
             .map_err(CatchUpError::DecodePayload)?;
@@ -140,7 +126,6 @@ where
         Ok(Self {
             mode: ReplayMode::CatchUp,
             head,
-            model,
             upcasters,
             limit,
             row,
@@ -157,10 +142,10 @@ where
     pub fn rebuild<ReaderError, StorageError>(
         original: Option<PublishedCheckpoint>,
         head: Option<EventPosition>,
-        model: &'a Model,
+        genesis: &P,
         upcasters: &'a [Box<dyn EventUpcaster>],
         limit: NonZeroUsize,
-    ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<Self, CatchUpError<ReaderError, StorageError, P::Error>> {
         if let Some(original) = original
             && !checkpoint_compatible(original.checkpoint, head)
         {
@@ -173,13 +158,12 @@ where
         Ok(Self {
             mode: ReplayMode::Rebuild,
             head,
-            model,
             upcasters,
             limit,
             row: None,
             fence,
             checkpoint: None,
-            payload: Some(Model::Payload::default()),
+            payload: Some(genesis.clone()),
             finished_pages,
             pending_publish: None,
         })
@@ -188,7 +172,7 @@ where
     /// Returns the next storage action, or [`ReplayStep::Complete`] when done.
     pub fn next_step<ReaderError, StorageError>(
         &mut self,
-    ) -> Result<ReplayStep, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<ReplayStep, CatchUpError<ReaderError, StorageError, P::Error>> {
         if self.payload.is_none() {
             return Err(CatchUpError::RestartRequired);
         }
@@ -228,7 +212,7 @@ where
         &mut self,
         request: PageRequest,
         events: Vec<(EventPosition, SerializedEvent)>,
-    ) -> Result<(), CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<(), CatchUpError<ReaderError, StorageError, P::Error>> {
         use ReplayError::{Decode, Fold, OutOfOrder};
 
         if self.payload.is_none() {
@@ -262,7 +246,7 @@ where
         let decoded = events
             .into_iter()
             .map(|(position, stored)| {
-                Model::Dependencies::decode(stored, self.upcasters)
+                P::Dependencies::decode(stored, self.upcasters)
                     .map(|event| (position, event))
                     .map_err(|source| Decode {
                         position,
@@ -277,9 +261,8 @@ where
             |payload, (position, event)| {
                 match event {
                     None => Ok(payload),
-                    Some(event) => self
-                        .model
-                        .apply(payload, event)
+                    Some(event) => payload
+                        .apply(event)
                         .map_err(|source| Fold { position, source }),
                 }
             },
@@ -310,10 +293,10 @@ where
 
     fn stage_candidate<ReaderError, StorageError>(
         &mut self,
-    ) -> Result<Candidate, CatchUpError<ReaderError, StorageError, Model::Error>> {
+    ) -> Result<Candidate, CatchUpError<ReaderError, StorageError, P::Error>> {
         let payload = self.payload.as_ref().ok_or(CatchUpError::RestartRequired)?;
         let encoded = serde_json::to_value(payload).map_err(CatchUpError::EncodePayload)?;
-        let reloaded: Model::Payload =
+        let reloaded: P =
             serde_json::from_value(encoded.clone()).map_err(CatchUpError::EncodePayload)?;
         let reencoded = serde_json::to_value(&reloaded).map_err(CatchUpError::EncodePayload)?;
         if &reloaded != payload || reencoded != encoded {
@@ -456,7 +439,7 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     /// The saved checkpoint is ahead of the captured event head.
     #[error("published checkpoint is ahead of the captured event head")]
     IncompatibleCheckpoint,
-    /// The saved payload JSON could not be decoded into `Model::Payload`.
+    /// The saved payload JSON could not be decoded into the projection type.
     #[error("cannot decode projection payload")]
     DecodePayload(#[source] serde_json::Error),
     /// The candidate payload could not be serialized to or reloaded from JSON.
@@ -514,7 +497,7 @@ pub enum ReplayError<ReaderError, FoldError> {
     Fold {
         /// Position of the rejected event.
         position: EventPosition,
-        /// Model-specific fold failure.
+        /// Projection-specific fold failure.
         #[source]
         source: FoldError,
     },
@@ -608,23 +591,20 @@ mod tests {
         }
     }
 
-    struct SumProjection;
+    #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct SumProjection(i64);
 
     impl Dependent for SumProjection {
         type Dependencies = deps![Counter];
     }
 
     impl Projection for SumProjection {
-        type Payload = i64;
         type Error = Overflow;
 
-        fn apply(
-            &self,
-            current: i64,
-            event: <Self::Dependencies as EntityList>::Event,
-        ) -> Result<i64, Overflow> {
+        fn apply(self, event: <Self::Dependencies as EntityList>::Event) -> Result<Self, Overflow> {
             let (_, CounterEvent::Added(delta)) = event.into_inner();
-            current.checked_add(delta).ok_or(Overflow)
+            let Self(total) = self;
+            total.checked_add(delta).map(Self).ok_or(Overflow)
         }
     }
 
@@ -654,7 +634,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(3)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             limit,
         )
@@ -731,7 +711,7 @@ mod tests {
                 },
             }),
             Some(pos(3)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             limit,
         );
@@ -744,7 +724,7 @@ mod tests {
         let mut driver = ReplayDriver::rebuild::<Never, Never>(
             Some(original),
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             limit,
         )
@@ -803,7 +783,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             Some(row),
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &[],
             NonZeroUsize::MIN,
         )
@@ -835,7 +815,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &[],
             NonZeroUsize::new(2).unwrap(),
         )
@@ -877,7 +857,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &[],
             NonZeroUsize::MIN,
         )
@@ -905,28 +885,21 @@ mod tests {
     async fn skipped_fold_state_cannot_advance_a_checkpoint() {
         use CatchUpError::{LossyPayload, RestartRequired};
 
-        #[derive(Default, PartialEq, serde::Serialize, serde::Deserialize)]
-        struct Payload {
+        #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Remember {
             #[serde(skip)]
             seen: bool,
         }
-
-        struct Remember;
 
         impl Dependent for Remember {
             type Dependencies = deps![Counter];
         }
 
         impl Projection for Remember {
-            type Payload = Payload;
             type Error = Overflow;
 
-            fn apply(
-                &self,
-                _: Payload,
-                _: <Self::Dependencies as EntityList>::Event,
-            ) -> Result<Payload, Overflow> {
-                Ok(Payload { seen: true })
+            fn apply(self, _: <Self::Dependencies as EntityList>::Event) -> Result<Self, Overflow> {
+                Ok(Self { seen: true })
             }
         }
 
@@ -945,7 +918,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             Some(row),
             Some(pos(2)),
-            &Remember,
+            &Remember { seen: false },
             &[],
             NonZeroUsize::MIN,
         )
@@ -965,22 +938,18 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_final_candidate_cannot_complete_with_the_old_row() {
-        struct InvalidPayload;
+        #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct InvalidPayload(f64);
 
         impl Dependent for InvalidPayload {
             type Dependencies = deps![Counter];
         }
 
         impl Projection for InvalidPayload {
-            type Payload = f64;
             type Error = Overflow;
 
-            fn apply(
-                &self,
-                _: f64,
-                _: <Self::Dependencies as EntityList>::Event,
-            ) -> Result<f64, Overflow> {
-                Ok(f64::NAN)
+            fn apply(self, _: <Self::Dependencies as EntityList>::Event) -> Result<Self, Overflow> {
+                Ok(Self(f64::NAN))
             }
         }
 
@@ -999,7 +968,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             Some(row),
             Some(pos(2)),
-            &InvalidPayload,
+            &InvalidPayload(0.0),
             &[],
             NonZeroUsize::MIN,
         )
@@ -1025,7 +994,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(1)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             NonZeroUsize::MIN,
         )
@@ -1051,6 +1020,100 @@ mod tests {
                     if *stream == StreamIdentity::new("Counter", "a") && event_version == "99"
             )
         ));
+    }
+
+    #[tokio::test]
+    async fn first_event_after_restart_extends_saved_zero_instead_of_genesis() {
+        let store = crate::TestStore::<Counter>::new();
+        let id = "a".to_owned();
+        store.send(&id, ()).await.unwrap();
+        let events = store.history(&id).await;
+        let saved = PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: None,
+                payload: json!(0),
+            },
+        };
+
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            Some(saved),
+            Some(pos(1)),
+            &SumProjection(42),
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected the first page after the saved genesis row");
+        };
+
+        driver
+            .apply_page::<Never, Never>(page, vec![(pos(1), events[0].clone())])
+            .unwrap();
+        let ReplayStep::Publish { candidate, .. } = driver.next_step::<Never, Never>().unwrap()
+        else {
+            panic!("expected publication after folding the first event");
+        };
+
+        assert_eq!(
+            candidate.payload,
+            json!(3),
+            "must add 3 to saved zero, not genesis 42"
+        );
+    }
+
+    #[test]
+    fn only_missing_rows_and_rebuilds_start_from_genesis() {
+        let genesis = SumProjection(42);
+        let saved = PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: None,
+                payload: json!(0),
+            },
+        };
+
+        let mut resumed = ReplayDriver::catch_up::<Never, Never>(
+            Some(saved.clone()),
+            None,
+            &genesis,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::Complete(row) = resumed.next_step::<Never, Never>().unwrap() else {
+            panic!("an empty saved state at head must not be replaced");
+        };
+
+        assert_eq!(row.state.payload, saved.state.payload);
+
+        let fresh =
+            ReplayDriver::catch_up::<Never, Never>(None, None, &genesis, &[], NonZeroUsize::MIN)
+                .unwrap();
+
+        let rebuilt = ReplayDriver::rebuild::<Never, Never>(
+            Some(PublishedCheckpoint {
+                version: saved.version,
+                checkpoint: None,
+            }),
+            None,
+            &genesis,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        for mut replay in [fresh, rebuilt] {
+            let ReplayStep::Publish { candidate, .. } = replay.next_step::<Never, Never>().unwrap()
+            else {
+                panic!("empty history must publish the supplied genesis");
+            };
+
+            assert_eq!(candidate.payload, json!(42));
+        }
     }
 
     #[test]

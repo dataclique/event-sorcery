@@ -14,12 +14,14 @@ use event_sorcery::{
 
 use aggregates::{Badge, BadgeAwarded, BadgeId, Member, MemberId, MemberRegistered};
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct BadgeDirectory {
+    #[serde(flatten)]
+    config: DirectoryConfig,
     members: BTreeMap<MemberId, BTreeMap<BadgeId, String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "version")]
 enum DirectoryConfig {
     #[serde(rename = "1")]
@@ -33,27 +35,34 @@ struct UnregisteredMember {
     badge_id: BadgeId,
 }
 
-deps!(DirectoryConfig, [Member, Badge]);
+deps!(BadgeDirectory, [Member, Badge]);
 
-impl Projection for DirectoryConfig {
-    type Payload = BadgeDirectory;
+impl BadgeDirectory {
+    fn genesis(config: DirectoryConfig) -> Self {
+        Self {
+            config,
+            members: BTreeMap::new(),
+        }
+    }
+}
+
+impl Projection for BadgeDirectory {
     type Error = UnregisteredMember;
 
     fn apply(
-        &self,
-        mut current: Self::Payload,
+        mut self,
         event: <Self::Dependencies as EntityList>::Event,
-    ) -> Result<Self::Payload, Self::Error> {
-        let Self::V1 { badge_label } = self;
+    ) -> Result<Self, Self::Error> {
+        let DirectoryConfig::V1 { badge_label } = &self.config;
 
         event
             .sync()
             .on(|member_id, MemberRegistered| {
-                current.members.entry(member_id).or_default();
+                self.members.entry(member_id).or_default();
                 Ok(())
             })
             .on(|badge_id, BadgeAwarded { member_id }| {
-                let Some(badges) = current.members.get_mut(&member_id) else {
+                let Some(badges) = self.members.get_mut(&member_id) else {
                     return Err(UnregisteredMember {
                         member_id,
                         badge_id,
@@ -65,11 +74,11 @@ impl Projection for DirectoryConfig {
             })
             .exhaustive()?;
 
-        Ok(current)
+        Ok(self)
     }
 }
 
-type DirectoryEvent = <<DirectoryConfig as Dependent>::Dependencies as EntityList>::Event;
+type DirectoryEvent = <<BadgeDirectory as Dependent>::Dependencies as EntityList>::Event;
 
 fn registration() -> DirectoryEvent {
     <deps![Member, Badge] as HasEntity<Member>>::inject(MemberId("riley".into()), MemberRegistered)
@@ -90,15 +99,15 @@ fn replay_uses_supplied_order_and_immutable_versioned_configuration() {
     let first: DirectoryConfig = serde_json::from_str(recorded_config).unwrap();
     let rebuilt: DirectoryConfig = serde_json::from_str(recorded_config).unwrap();
 
-    let replay = |projection: &DirectoryConfig| {
-        [registration(), award(BadgeId(7))]
-            .into_iter()
-            .try_fold(BadgeDirectory::default(), |current, event| {
-                projection.apply(current, event)
-            })
+    let replay = |config: &DirectoryConfig| {
+        [registration(), award(BadgeId(7))].into_iter().try_fold(
+            BadgeDirectory::genesis(config.clone()),
+            BadgeDirectory::apply,
+        )
     };
 
     let expected = BadgeDirectory {
+        config: first.clone(),
         members: BTreeMap::from([(
             MemberId("riley".into()),
             BTreeMap::from([(BadgeId(7), "mentor".into())]),
@@ -112,6 +121,7 @@ fn replay_uses_supplied_order_and_immutable_versioned_configuration() {
     assert_eq!(
         replay(&alternate).unwrap(),
         BadgeDirectory {
+            config: alternate,
             members: BTreeMap::from([(
                 MemberId("riley".into()),
                 BTreeMap::from([(BadgeId(7), "guide".into())])
@@ -121,27 +131,33 @@ fn replay_uses_supplied_order_and_immutable_versioned_configuration() {
 }
 
 #[test]
-fn empty_input_keeps_the_default_directory() {
-    let projection = DirectoryConfig::V1 {
+fn checkpoint_restores_the_configured_directory_before_the_first_event() {
+    let genesis = BadgeDirectory::genesis(DirectoryConfig::V1 {
         badge_label: "mentor".into(),
-    };
-    let empty = std::iter::empty::<DirectoryEvent>()
-        .try_fold(BadgeDirectory::default(), |current, event| {
-            projection.apply(current, event)
-        });
+    });
 
-    assert_eq!(empty.unwrap(), BadgeDirectory::default());
+    let stored = serde_json::to_value(&genesis).unwrap();
+    let restored: BadgeDirectory = serde_json::from_value(stored).unwrap();
+    assert_eq!(restored, genesis);
+
+    let directory = restored
+        .apply(registration())
+        .unwrap()
+        .apply(award(BadgeId(7)))
+        .unwrap();
+    assert_eq!(
+        directory.members[&MemberId("riley".into())][&BadgeId(7)],
+        "mentor"
+    );
 }
 
 #[test]
 fn awarding_before_registration_stops_the_fold() {
-    let projection = DirectoryConfig::V1 {
+    let config = DirectoryConfig::V1 {
         badge_label: "mentor".into(),
     };
     let mut reversed = [award(BadgeId(7)), registration()].into_iter();
-    let result = reversed.try_fold(BadgeDirectory::default(), |current, event| {
-        projection.apply(current, event)
-    });
+    let result = reversed.try_fold(BadgeDirectory::genesis(config), BadgeDirectory::apply);
 
     assert_eq!(
         result,
@@ -155,7 +171,7 @@ fn awarding_before_registration_stops_the_fold() {
 
 #[test]
 fn irrelevant_stored_events_do_not_reach_the_fold() {
-    let projection: DirectoryConfig =
+    let config: DirectoryConfig =
         serde_json::from_str(r#"{"version":"1","badge_label":"mentor"}"#).unwrap();
     let stored = SerializedEvent::new(
         "not-a-badge-id".into(),
@@ -171,12 +187,12 @@ fn irrelevant_stored_events_do_not_reach_the_fold() {
     let result = <deps![Member, Badge] as EntityList>::decode(stored, &[])
         .unwrap()
         .into_iter()
-        .try_fold(BadgeDirectory::default(), |current, event| {
+        .try_fold(BadgeDirectory::genesis(config.clone()), |current, event| {
             calls += 1;
-            projection.apply(current, event)
+            current.apply(event)
         });
 
-    assert_eq!(result.unwrap(), BadgeDirectory::default());
+    assert_eq!(result.unwrap(), BadgeDirectory::genesis(config));
     assert_eq!(calls, 0);
 }
 
@@ -189,20 +205,21 @@ enum StoredReplayError {
 }
 
 fn replay(
-    projection: &DirectoryConfig,
+    config: &DirectoryConfig,
     stored: &mut impl Iterator<Item = SerializedEvent>,
 ) -> Result<BadgeDirectory, StoredReplayError> {
-    stored.try_fold(BadgeDirectory::default(), |current, envelope| {
-        match <deps![Member, Badge] as EntityList>::decode(envelope, &[])? {
-            Some(event) => Ok(projection.apply(current, event)?),
+    stored.try_fold(
+        BadgeDirectory::genesis(config.clone()),
+        |current, envelope| match <deps![Member, Badge] as EntityList>::decode(envelope, &[])? {
+            Some(event) => Ok(current.apply(event)?),
             None => Ok(current),
-        }
-    })
+        },
+    )
 }
 
 #[test]
 fn stored_replay_applies_both_dependencies_and_preserves_failures() {
-    let projection: DirectoryConfig =
+    let config: DirectoryConfig =
         serde_json::from_str(r#"{"version":"1","badge_label":"mentor"}"#).unwrap();
 
     // The iterator supplies cross-stream order; both streams start at sequence 1.
@@ -227,8 +244,9 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
 
     let mut ordered = [member.clone(), badge.clone()].into_iter();
     assert_eq!(
-        replay(&projection, &mut ordered).unwrap(),
+        replay(&config, &mut ordered).unwrap(),
         BadgeDirectory {
+            config: config.clone(),
             members: BTreeMap::from([(
                 MemberId("riley".into()),
                 BTreeMap::from([(BadgeId(7), "mentor".into())])
@@ -237,7 +255,7 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
     );
 
     let mut reversed = [badge.clone(), member].into_iter();
-    let StoredReplayError::Fold(error) = replay(&projection, &mut reversed).unwrap_err() else {
+    let StoredReplayError::Fold(error) = replay(&config, &mut reversed).unwrap_err() else {
         panic!("expected the award to fail before registration");
     };
     assert_eq!(error.badge_id, BadgeId(7));
@@ -251,7 +269,7 @@ fn stored_replay_applies_both_dependencies_and_preserves_failures() {
 
     // Without the registration, the trailing badge would fail the fold.
     let mut stored = [unsupported, badge].into_iter();
-    let StoredReplayError::Decode(error) = replay(&projection, &mut stored).unwrap_err() else {
+    let StoredReplayError::Decode(error) = replay(&config, &mut stored).unwrap_err() else {
         panic!("expected decoding to fail before folding the award");
     };
     assert!(matches!(

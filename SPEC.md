@@ -155,10 +155,9 @@ rename MUST include a package version bump without compatibility aliases, while
 preserving physical table names and stored data.
 
 General multi-aggregate projections MUST use a synchronous deterministic fold
-with an associated serializable payload and typed error, separate from the
-asynchronous `Reactor` trait. The empty payload comes from `Default`, not a
-separate initialization method. Replay MUST NOT perform external effects or
-query present-day state as a substitute for recorded inputs. Typed dependency
+over serializable state with a typed error, separate from the asynchronous
+`Reactor` trait. The caller supplies the initial state. Replay MUST NOT perform
+external effects or query present-day state as a substitute for recorded inputs. Typed dependency
 events MUST support exhaustive synchronous dispatch in `deps!` order. Only the
 selected handler runs, and its result is returned directly. Asynchronous reactor
 dispatch remains available.
@@ -486,22 +485,24 @@ aggregate-state type is renamed to `MaterializedView` as specified above. The
 old aggregate-state `Projection` name does not remain as a compatibility alias.
 
 ```rust,ignore
-pub trait Projection: Dependent {
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
+pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn apply(
-        &self,
-        current: Self::Payload,
+        self,
         event: <Self::Dependencies as EntityList>::Event,
-    ) -> Result<Self::Payload, Self::Error>;
+    ) -> Result<Self, Self::Error>;
 }
 ```
 
-`Default` is the empty read model. `apply` takes ownership of the current
-payload so it can reuse allocations. A failed fold discards the candidate
-without publishing it. The fold uses only its payload, the typed event, and the
-registered immutable configuration. It must not read clocks, query current
+`Self` is the checkpointed projection state. `apply` consumes it and returns the next
+state so it can reuse allocations. The adapter retains a reproducible genesis
+value for the registered revision. It clones that value only when starting
+without a row or rebuilding. A saved state always wins on catch-up, even if it
+looks empty. Persist any configuration needed by later transitions in `Self`.
+Replay requires `Clone` for genesis and `PartialEq` to verify JSON round trips.
+A failed fold discards the candidate without publishing it. The fold uses only
+its state and the typed event. It must not read clocks, query current
 aggregates, dispatch commands or perform I/O. Ordinary reactors are not invoked
 during catch-up or rebuild. Reactor notifications may wake the processor but
 never determine order.
@@ -570,7 +571,7 @@ Store the payload as JSON (JSONB or validated JSON text); the caller receives
 the typed payload. The row's logical columns are `projection_id`,
 `schema_version`, `configuration_revision`, `write_version`, `feed_generation`,
 `checkpoint_position` and `payload`. Only `checkpoint_position` is nullable. A
-saved default is a real row, not an absent row.
+saved genesis state is a real row, not an absent row.
 
 Each schema version names one interpretation of the payload, dependency set,
 decoder/upcaster set and fold. The configuration identity is an immutable
@@ -635,21 +636,21 @@ JSON round-trip validation, and row-fence progression. Each concrete backend
 projection adapter binds a registered instance, verifies registration and
 configuration inputs, and drives `ReplayDriver` against its feed and checkpoint
 storage without separate adapter or registry-reader traits.
-`postgr_es::projection_checkpoint::PostgresProjectionAdapter` currently exposes `load`, `catch_up`, and
+`postgr_es::projection_checkpoint::ProjectionAdapter` exposes `load`, `catch_up`, and
 `rebuild`; `rebuild_with` and store-scoped `inspect_instance` remain
 specification requirements awaiting concrete adapter implementation.
 
 ```rust,ignore
-pub struct ProjectionDefinition<Model: Projection> {
+pub struct ProjectionDefinition<P: Projection> {
     /// Stable kind that must match the instance's registered kind.
     pub kind: ProjectionKind,
     /// Schema interpretation supplied by this fold and decoder.
     pub schema_version: ProjectionSchemaVersion,
     /// Revision identifying the durable inputs used to construct the fold and decoder.
     pub configuration: ProjectionConfigRevision,
-    /// Deterministic fold for this definition.
-    pub model: Model,
-    /// Ordered event upcasters configured for this model's declared events.
+    /// Initial projection state for a missing row or a rebuild.
+    pub genesis: P,
+    /// Ordered upcasters for the projection's declared events.
     pub upcasters: Vec<Box<dyn EventUpcaster>>,
 }
 
@@ -674,7 +675,7 @@ pub struct ProjectionState<Payload> {
     /// Last feed entry covered by this published state, including irrelevant entries.
     /// None means genesis.
     pub checkpoint: Option<CommittedPosition>,
-    /// Published read model at the checkpoint.
+    /// Published projection state at the checkpoint.
     pub payload: Payload,
 }
 ```
@@ -714,7 +715,7 @@ including when the caller's old handle is stale. An unknown key returns
 `RegistrationError::Retired`. For an active binding, `None` means no published
 row. Validate row identity, schema, configuration and cursor metadata against
 the binding and row generation; inconsistent metadata is an error. Decode the
-payload as JSON, not as either model's typed payload. This is a read-only
+payload as JSON, not as either projection's typed state. This is a read-only
 observation, not proof of commit attribution or a fence for future writes.
 
 Return typed errors distinguishing registration and table validation, missing
@@ -744,10 +745,10 @@ without ordering opaque cursors. The same rule applies to an empty target. An
 error, cancellation, unknown outcome, or different generation does not satisfy
 the barrier.
 
-Catch-up starts at the saved checkpoint or `Default` at genesis. Publish each
+Catch-up starts at the saved checkpoint or the supplied genesis state. Publish each
 complete nonempty page atomically with its last position. A page containing only
 irrelevant events still advances the checkpoint and write version. On an empty
-feed with no row, publish `Default` at genesis with the captured generation. A
+feed with no row, publish the supplied genesis state with the captured generation. A
 compatible row already at the head is returned unchanged, without a version
 bump. Each page uses the fence for the exact state it extends: the initially
 loaded row (or `Absent`), then the state and write version from the preceding
@@ -756,8 +757,8 @@ same checkpoint. Discard the candidate rather than refreshing its fence.
 Confirmed nonpublication leaves that page unpublished and earlier committed
 pages intact. An unknown outcome requires the durable reread described below.
 
-Rebuild folds privately from `Default` and genesis, using the same captured
-head, and publishes once. On an empty feed it publishes the default, subject to
+Rebuild folds privately from the supplied genesis state, using the same captured
+head, and publishes once. On an empty feed it publishes that state, subject to
 the same fence and non-regression checks. On confirmed failure, the rebuild
 publishes nothing. Keep the original fence across the entire rebuild: a newer
 row, even at the same checkpoint, invalidates the candidate. Do not refresh the

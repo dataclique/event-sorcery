@@ -32,26 +32,28 @@ use crate::{PostgresBackend, PostgresEventRepository, quote_identifier, storage_
 
 /// Catch-up and rebuild adapter for one deterministic [`Projection`] backed by
 /// a rebuildable PostgreSQL checkpoint table.
-pub struct PostgresProjectionAdapter<Model: Projection> {
+pub struct ProjectionAdapter<P: Projection> {
     pool: PgPool,
     table: Table,
     projection_id: ProjectionId,
     schema_version: NonZeroU64,
-    model: Model,
+    genesis: P,
     upcasters: Vec<Box<dyn EventUpcaster>>,
     limit: NonZeroUsize,
 }
 
-impl<Model: Projection> PostgresProjectionAdapter<Model> {
+impl<P: Projection> ProjectionAdapter<P> {
     /// Creates an adapter bound to `table` for `projection_id` at
     /// `schema_version`, reading committed events from `backend`.
+    /// Supply the same `genesis` on restart. Catch-up uses it only for a missing row;
+    /// rebuild always starts from it.
     #[must_use]
     pub fn new(
         backend: &PostgresBackend,
         table: Table,
         projection_id: ProjectionId,
         schema_version: NonZeroU64,
-        model: Model,
+        genesis: P,
         limit: NonZeroUsize,
     ) -> Self {
         Self {
@@ -59,14 +61,13 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
             table,
             projection_id,
             schema_version,
-            model,
+            genesis,
             upcasters: Vec::new(),
             limit,
         }
     }
 
-    /// Attaches event upcasters applied during replay before folding into
-    /// `Model`.
+    /// Configures the upcasters replay uses before applying events to the projection.
     #[must_use]
     pub fn with_upcasters(mut self, upcasters: Vec<Box<dyn EventUpcaster>>) -> Self {
         self.upcasters = upcasters;
@@ -108,9 +109,9 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
     /// failure.
     pub async fn catch_up(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, P::Error>>
     where
-        Model::Payload: PartialEq,
+        P: Clone + PartialEq,
     {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
@@ -118,7 +119,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
 
         let row = self.load().await.map_err(CatchUpError::Load)?;
         let head = reader.event_head().await.map_err(CatchUpError::Head)?;
-        let driver = ReplayDriver::catch_up(row, head, &self.model, &self.upcasters, self.limit)?;
+        let driver = ReplayDriver::catch_up(row, head, &self.genesis, &self.upcasters, self.limit)?;
 
         self.drive(driver, &reader).await
     }
@@ -133,9 +134,9 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
     /// failure.
     pub async fn rebuild(
         &self,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, P::Error>>
     where
-        Model::Payload: PartialEq,
+        P: Clone + PartialEq,
     {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
@@ -144,7 +145,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         let original = self.load_checkpoint().await.map_err(CatchUpError::Load)?;
         let head = reader.event_head().await.map_err(CatchUpError::Head)?;
         let driver =
-            ReplayDriver::rebuild(original, head, &self.model, &self.upcasters, self.limit)?;
+            ReplayDriver::rebuild(original, head, &self.genesis, &self.upcasters, self.limit)?;
 
         self.drive(driver, &reader).await
     }
@@ -169,11 +170,11 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
 
     async fn drive(
         &self,
-        mut driver: ReplayDriver<'_, Model>,
+        mut driver: ReplayDriver<'_, P>,
         reader: &PostgresEventRepository,
-    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
+    ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, P::Error>>
     where
-        Model::Payload: PartialEq,
+        P: Clone + PartialEq,
     {
         use ReplayStep::{Complete, Publish, ReadPage};
 
@@ -398,7 +399,7 @@ mod tests {
         StoreBuilder, Table,
     };
 
-    use super::{PostgresProjectionAdapter, PublishError};
+    use super::{ProjectionAdapter, PublishError};
     use crate::{MIGRATOR, PostgresBackend};
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,21 +462,18 @@ mod tests {
         total: i64,
     }
 
-    struct TotalProjection;
-
-    impl Dependent for TotalProjection {
+    impl Dependent for TotalPayload {
         type Dependencies = Cons<Counter, Nil>;
     }
 
-    impl Projection for TotalProjection {
-        type Payload = TotalPayload;
+    impl Projection for TotalPayload {
         type Error = CounterError;
 
         fn apply(
-            &self,
-            mut current: Self::Payload,
+            self,
             event: <Self::Dependencies as EntityList>::Event,
-        ) -> Result<Self::Payload, Self::Error> {
+        ) -> Result<Self, Self::Error> {
+            let mut current = self;
             let (_, CounterEvent::Added(amount)) = event.into_inner();
             current.total += amount;
             Ok(current)
@@ -515,12 +513,12 @@ mod tests {
         store.send(&"b".to_owned(), 5).await.unwrap();
 
         let id = ProjectionId::generate();
-        let adapter = PostgresProjectionAdapter::new(
+        let adapter = ProjectionAdapter::new(
             &backend,
             Table("totals_projection"),
             id,
             NonZeroU64::MIN,
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(1).unwrap(),
         );
 
@@ -551,12 +549,12 @@ mod tests {
         assert_eq!(payload.total, 22);
 
         // Schema mismatch fails closed on load.
-        let v2 = PostgresProjectionAdapter::new(
+        let v2 = ProjectionAdapter::new(
             &backend,
             Table("totals_projection"),
             id,
             NonZeroU64::new(2).unwrap(),
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(10).unwrap(),
         );
 
@@ -616,12 +614,12 @@ mod tests {
             .unwrap();
 
         let id = ProjectionId::generate();
-        let adapter = PostgresProjectionAdapter::new(
+        let adapter = ProjectionAdapter::new(
             &shadowed_backend,
             Table("totals_projection"),
             id,
             NonZeroU64::MIN,
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(10).unwrap(),
         );
 
@@ -657,12 +655,12 @@ mod tests {
         create_totals_table(&pool).await;
 
         let id = ProjectionId::generate();
-        let adapter = PostgresProjectionAdapter::new(
+        let adapter = ProjectionAdapter::new(
             &backend,
             Table("totals_projection"),
             id,
             NonZeroU64::MIN,
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(10).unwrap(),
         );
 
