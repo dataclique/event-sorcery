@@ -17,8 +17,10 @@ use crate::{DecodeError, Dependent, EntityList};
 /// configuration. Implementations must not consult mutable settings, the clock,
 /// or current aggregate state, and must not dispatch commands or invoke reactors.
 pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
+    /// Domain failure while applying one dependency event.
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// Consume the checkpointed state. A failed transition discards the candidate.
     fn apply(self, event: <Self::Dependencies as EntityList>::Event) -> Result<Self, Self::Error>;
 }
 
@@ -76,7 +78,7 @@ impl<'a, Model: Projection> ReplayDriver<'a, Model>
 where
     Model: Clone + PartialEq,
 {
-    /// Starts a bounded catch-up from the loaded row through `head`.
+    /// Resume the loaded row through `head`. Only a missing row uses `genesis`.
     pub fn catch_up<ReaderError, StorageError>(
         row: Option<PublishedRow>,
         head: Option<EventPosition>,
@@ -1000,6 +1002,58 @@ mod tests {
                     if *stream == StreamIdentity::new("Counter", "a") && event_version == "99"
             )
         ));
+    }
+
+    #[test]
+    fn only_missing_rows_and_rebuilds_start_from_genesis() {
+        let genesis = SumProjection(42);
+        let saved = PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: None,
+                payload: json!(0),
+            },
+        };
+
+        let mut resumed = ReplayDriver::catch_up::<Never, Never>(
+            Some(saved.clone()),
+            None,
+            &genesis,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::Complete(row) = resumed.next_step::<Never, Never>().unwrap() else {
+            panic!("an empty saved state at head must not be replaced");
+        };
+
+        assert_eq!(row.state.payload, saved.state.payload);
+
+        let fresh =
+            ReplayDriver::catch_up::<Never, Never>(None, None, &genesis, &[], NonZeroUsize::MIN)
+                .unwrap();
+
+        let rebuilt = ReplayDriver::rebuild::<Never, Never>(
+            Some(PublishedCheckpoint {
+                version: saved.version,
+                checkpoint: None,
+            }),
+            None,
+            &genesis,
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        for mut replay in [fresh, rebuilt] {
+            let ReplayStep::Publish { candidate, .. } = replay.next_step::<Never, Never>().unwrap()
+            else {
+                panic!("empty history must publish the supplied genesis");
+            };
+
+            assert_eq!(candidate.payload, json!(42));
+        }
     }
 
     #[test]
