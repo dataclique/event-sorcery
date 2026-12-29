@@ -3416,21 +3416,23 @@ mod tests {
         );
         unsafe { es_buf_free(&raw mut error) };
 
-        let mut version_request = encode_request(&(1_u8, "limit-test", "events"));
-        let version_buffer = caller_buffer(&mut version_request);
-        let mut version = u64::MAX;
-        assert_eq!(
-            unsafe {
-                es_current_version(
-                    &raw mut store,
-                    &raw const version_buffer,
-                    &raw mut version,
-                    &raw mut error,
-                )
-            },
-            ES_OK
-        );
-        assert_eq!(version, 0);
+        for id in ["events", "payload"] {
+            let mut version_request = encode_request(&(1_u8, "limit-test", id));
+            let version_buffer = caller_buffer(&mut version_request);
+            let mut version = u64::MAX;
+            assert_eq!(
+                unsafe {
+                    es_current_version(
+                        &raw mut store,
+                        &raw const version_buffer,
+                        &raw mut version,
+                        &raw mut error,
+                    )
+                },
+                ES_OK
+            );
+            assert_eq!(version, 0, "rejected commit modified {id}");
+        }
         assert_eq!(unsafe { es_close(&raw mut store) }, ES_OK);
     }
 
@@ -3598,32 +3600,33 @@ mod tests {
     fn stream_load_pages_a_stream_beyond_the_item_limit() {
         let mut store = ptr::null_mut();
         open_store(&mut store);
-        let Ok(lease) = EsStore::acquire(&raw mut store) else {
-            panic!("open store must be acquirable");
-        };
-        let stream = StreamIdentity::new("list-limit-test", "one");
-        let events = (1..=MAX_LIST_ITEMS + 1)
-            .map(|sequence| SerializedEvent {
-                aggregate_type: "list-limit-test".to_string(),
-                aggregate_id: "one".to_string(),
-                sequence,
-                event_type: "Created".to_string(),
-                event_version: "1.0".to_string(),
-                payload: serde_json::Value::Array(Vec::new()),
-                metadata: serde_json::json!({ "$event-sorcery-ffi": 1 }),
-            })
+        let mut error = empty_buffer();
+        let events = (0..=MAX_LIST_ITEMS)
+            .map(|_| ("Created", "1.0", OpaqueBytes(Vec::new())))
             .collect::<Vec<_>>();
-        lease
-            .inner
-            .runtime
-            .block_on(
-                lease
-                    .inner
-                    .engine
-                    .commit(CommitRequest::new(stream, &events)),
-            )
-            .unwrap();
-        drop(lease);
+
+        for batch in events.chunks(MAX_COMMIT_EVENTS) {
+            let mut version_request = encode_request(&(1_u8, "list-limit-test", "one"));
+            let version_buffer = caller_buffer(&mut version_request);
+            let mut version = u64::MAX;
+            assert_eq!(
+                unsafe {
+                    es_current_version(
+                        &raw mut store,
+                        &raw const version_buffer,
+                        &raw mut version,
+                        &raw mut error,
+                    )
+                },
+                ES_OK
+            );
+            let mut request = encode_request(&(1_u8, "list-limit-test", "one", version, batch));
+            let buffer = caller_buffer(&mut request);
+            assert_eq!(
+                unsafe { es_commit(&raw mut store, &raw const buffer, &raw mut error) },
+                ES_OK
+            );
+        }
 
         let first = load_page(&mut store, "list-limit-test", "one", None);
         assert_eq!(first.len(), MAX_LIST_ITEMS);
@@ -4023,7 +4026,7 @@ mod tests {
         let retained = claims.retained.get(&token).unwrap().handle.clone();
         (1..(MAX_ACTIVE_CLAIMS - 1)).for_each(|index| {
             let mut fabricated_token = [0_u8; 16];
-            fabricated_token[..8].copy_from_slice(&index.to_be_bytes());
+            fabricated_token[..8].copy_from_slice(&u64::try_from(index).unwrap().to_be_bytes());
             claims.retained.insert(
                 fabricated_token,
                 RetainedClaim {
@@ -4450,7 +4453,7 @@ mod tests {
         );
         (3..MAX_ACTIVE_CLAIMS).for_each(|index| {
             let mut fabricated_token = [0_u8; 16];
-            fabricated_token[..8].copy_from_slice(&index.to_be_bytes());
+            fabricated_token[..8].copy_from_slice(&u64::try_from(index).unwrap().to_be_bytes());
             claims.retained.insert(
                 fabricated_token,
                 RetainedClaim {
