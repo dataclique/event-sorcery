@@ -98,7 +98,7 @@ impl Aggregate for TestAggregate {
 async fn repository_rejects_a_snapshot_for_a_different_stream() {
     let pool = create_test_pool().await.unwrap();
     let repository = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
-    let events = covering_events("event-stream", 1);
+    let events = covering_events("event-stream", 1).await;
     let snapshot = SerializedSnapshot {
         aggregate_id: "snapshot-stream".to_owned(),
         aggregate: serde_json::json!({"events": ["Created"]}),
@@ -131,7 +131,7 @@ async fn repository_rejects_a_snapshot_for_a_different_stream() {
 async fn repository_rejects_gapped_appends_without_writing() {
     let pool = create_test_pool().await.unwrap();
     let repository = NativeRepository::new(pool, CompactionPolicy::Retain);
-    let events = covering_events("version-guard", 4);
+    let events = covering_events("version-guard", 4).await;
     for sequence in [2, 0] {
         let mut event = events[0].clone();
         event.sequence = sequence;
@@ -393,17 +393,18 @@ impl EventSourced for PreviousSnapshotAggregate {
     }
 }
 
-fn covering_events(aggregate_id: &str, through: usize) -> Vec<SerializedEvent> {
-    (1..=through)
-        .map(|sequence| SerializedEvent {
-            aggregate_type: TestAggregate::TYPE.to_string(),
-            aggregate_id: aggregate_id.to_string(),
-            sequence,
-            event_type: "Created".to_string(),
-            event_version: "1.0".to_string(),
-            payload: serde_json::json!("Created"),
-            metadata: serde_json::json!({}),
-        })
+async fn covering_events(aggregate_id: &str, through: usize) -> Vec<SerializedEvent> {
+    let store = cqrs_es::mem_store::MemStore::<PreviousSnapshotAggregate>::default();
+    let framework = CqrsFramework::new(store.clone(), vec![], ());
+    for _ in 0..through {
+        framework.execute(aggregate_id, ()).await.unwrap();
+    }
+    store
+        .load_events(aggregate_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| SerializedEvent::try_from(event).unwrap())
         .collect()
 }
 
@@ -421,7 +422,7 @@ async fn persist_with_pending_job(
         )
         .unwrap();
 
-        repo.persist::<TestAggregate>(&covering_events(aggregate_id, 1), None)
+        repo.persist::<TestAggregate>(&covering_events(aggregate_id, 1).await, None)
             .await
     })
     .await
@@ -570,7 +571,7 @@ async fn job_identity_conflict_rolls_back_the_aggregate_event() {
 async fn failed_commit_preserves_the_pending_job_for_retry() {
     let pool = create_test_pool().await.unwrap();
     let repo = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
-    repo.persist::<TestAggregate>(&covering_events("conflict", 1), None)
+    repo.persist::<TestAggregate>(&covering_events("conflict", 1).await, None)
         .await
         .unwrap();
     let job_id = JobId::new();
@@ -584,14 +585,14 @@ async fn failed_commit_preserves_the_pending_job_for_retry() {
         .unwrap();
 
         let failed = repo
-            .persist::<TestAggregate>(&covering_events("conflict", 1), None)
+            .persist::<TestAggregate>(&covering_events("conflict", 1).await, None)
             .await;
         assert!(matches!(failed, Err(PersistenceError::OptimisticLockError)));
         let persisted_id = job_id.to_string();
         assert_eq!(count_events(&pool, "job", &persisted_id).await, 0);
         assert_eq!(count_queue_rows(&pool, &persisted_id).await, 0);
 
-        repo.persist::<TestAggregate>(&covering_events("retry", 1), None)
+        repo.persist::<TestAggregate>(&covering_events("retry", 1).await, None)
             .await
             .unwrap();
     })
@@ -608,10 +609,10 @@ async fn failed_commit_preserves_the_pending_job_for_retry() {
 async fn event_replay_returns_only_the_requested_stream() {
     let pool = create_test_pool().await.unwrap();
     let repo = NativeRepository::new(pool, CompactionPolicy::Retain);
-    repo.persist::<TestAggregate>(&covering_events("requested", 1), None)
+    repo.persist::<TestAggregate>(&covering_events("requested", 1).await, None)
         .await
         .unwrap();
-    repo.persist::<TestAggregate>(&covering_events("other", 1), None)
+    repo.persist::<TestAggregate>(&covering_events("other", 1).await, None)
         .await
         .unwrap();
 
@@ -631,10 +632,10 @@ async fn event_replay_returns_only_the_requested_stream() {
 async fn event_replay_returns_all_streams_for_the_aggregate_type() {
     let pool = create_test_pool().await.unwrap();
     let repo = NativeRepository::new(pool, CompactionPolicy::Retain);
-    repo.persist::<TestAggregate>(&covering_events("one", 1), None)
+    repo.persist::<TestAggregate>(&covering_events("one", 1).await, None)
         .await
         .unwrap();
-    repo.persist::<TestAggregate>(&covering_events("two", 1), None)
+    repo.persist::<TestAggregate>(&covering_events("two", 1).await, None)
         .await
         .unwrap();
 
@@ -725,7 +726,7 @@ async fn incompatible_snapshot_returned_unchanged_for_retain_entity() {
     let repo = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
 
     repo.persist::<TestAggregate>(
-        &covering_events("agg-replayable", 3),
+        &covering_events("agg-replayable", 3).await,
         Some((
             "agg-replayable".to_string(),
             serde_json::json!({"events": "not-a-list"}),
@@ -761,7 +762,7 @@ async fn incompatible_snapshot_preserved_for_compactable_entity() {
         let repo = NativeRepository::new(pool.clone(), policy);
 
         repo.persist::<TestAggregate>(
-            &covering_events("agg-compacted", 3),
+            &covering_events("agg-compacted", 3).await,
             Some((
                 "agg-compacted".to_string(),
                 serde_json::json!({"events": "not-a-list"}),
@@ -873,7 +874,7 @@ async fn upcasters_chain_across_versions_on_load() {
 async fn no_upcasters_leaves_the_event_untouched() {
     let pool = create_test_pool().await.unwrap();
     let repo = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
-    repo.persist::<TestAggregate>(&covering_events("agg-plain", 1), None)
+    repo.persist::<TestAggregate>(&covering_events("agg-plain", 1).await, None)
         .await
         .unwrap();
 
@@ -889,7 +890,7 @@ async fn dropping_replay_releases_the_engine_connection() {
     let pool = create_test_pool().await.unwrap();
     let repository = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
     repository
-        .persist::<TestAggregate>(&covering_events("cancelled", 3), None)
+        .persist::<TestAggregate>(&covering_events("cancelled", 3).await, None)
         .await
         .unwrap();
     let started = Arc::new(Notify::new());
@@ -945,7 +946,7 @@ impl EventUpcaster for RenameLegacyEvent {
 async fn numeric_json_remains_readable_before_upcasting_and_after_checkpoints() {
     let pool = create_test_pool().await.unwrap();
     let repository = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
-    let mut events = covering_events("numeric", 2);
+    let mut events = covering_events("numeric", 2).await;
     events[1].payload = serde_json::json!(42);
     events[1].metadata = serde_json::json!(3.5);
     repository
@@ -1028,7 +1029,7 @@ async fn numeric_json_remains_readable_before_upcasting_and_after_checkpoints() 
 async fn upcasters_apply_to_suffix_and_both_replay_paths_without_rewriting_history() {
     let pool = create_test_pool().await.unwrap();
     let writer = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
-    let mut legacy = covering_events("legacy", 2);
+    let mut legacy = covering_events("legacy", 2).await;
     for event in &mut legacy {
         event.payload = serde_json::json!("LegacyCreated");
     }
@@ -1087,7 +1088,7 @@ async fn load_aggregate_rebuilds_after_discard_for_retain_entity() {
     let repo = NativeRepository::new(pool.clone(), CompactionPolicy::Retain);
 
     repo.persist::<TestAggregate>(
-        &covering_events("agg-load", 3),
+        &covering_events("agg-load", 3).await,
         Some((
             "agg-load".to_string(),
             serde_json::json!({"events": "not-a-list"}),
@@ -1132,7 +1133,7 @@ async fn load_aggregate_errors_for_compactable_entity_with_incompatible_snapshot
         let repo = NativeRepository::new(pool.clone(), policy);
 
         repo.persist::<TestAggregate>(
-            &covering_events("agg-compact-load", 3),
+            &covering_events("agg-compact-load", 3).await,
             Some((
                 "agg-compact-load".to_string(),
                 serde_json::json!({"events": "not-a-list"}),
