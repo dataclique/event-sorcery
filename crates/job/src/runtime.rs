@@ -70,6 +70,12 @@ impl JobClaimHandle {
         self.job_id.clone()
     }
 
+    /// Whether this claim was recorded later in the same job stream.
+    #[must_use]
+    pub fn supersedes(&self, other: &Self) -> bool {
+        self.job_id == other.job_id && self.claim_seq > other.claim_seq
+    }
+
     /// Recorded failures before this execution.
     #[must_use]
     pub fn attempt(&self) -> u32 {
