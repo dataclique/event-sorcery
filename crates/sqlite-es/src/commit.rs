@@ -3,6 +3,8 @@
 use cqrs_es::persist::{SerializedEvent, SerializedSnapshot};
 use sqlx::SqlitePool;
 
+use event_sorcery::PreparedJob;
+
 use crate::job_queue::seed_job_projection;
 use crate::{
     SqliteAggregateError, committed_stream_version, insert_serialized_events_batch, load_snapshot,
@@ -34,8 +36,7 @@ pub(crate) async fn commit_atomic<Snapshot, Job, Error>(
     pool: &SqlitePool,
     commit: Commit<'_, Snapshot, Job>,
     prepare_snapshot: impl FnOnce(Snapshot) -> Result<SerializedSnapshot, Error> + Send,
-    prepare_event: impl Fn(&Job) -> Result<SerializedEvent, Error> + Send,
-    prepare_payload: impl Fn(Job) -> Result<String, Error> + Send,
+    prepare_job: impl Fn(&Job) -> Result<PreparedJob, Error> + Send,
 ) -> Result<(), Error>
 where
     Snapshot: Send,
@@ -81,12 +82,16 @@ where
     }
 
     for job in jobs {
-        let event = prepare_event(&job)?;
+        let PreparedJob {
+            event,
+            queue_payload,
+            ..
+        } = prepare_job(&job)?;
+
         insert_serialized_events_batch(&mut transaction, "events", std::slice::from_ref(&event))
             .await?;
 
-        let payload = prepare_payload(job)?;
-        seed_job_projection(&mut transaction, &event.aggregate_id, 1, &payload).await?;
+        seed_job_projection(&mut transaction, &event.aggregate_id, 1, &queue_payload).await?;
     }
 
     transaction.commit().await?;
@@ -98,6 +103,9 @@ mod tests {
     //! Durable invariants at the atomic SQLite write boundary.
 
     use serde_json::json;
+    use std::cell::Cell;
+
+    use event_sorcery::{CommitRequest, JobId, PendingJob, pending_job};
 
     use super::*;
     use crate::testing::create_test_pool;
@@ -131,10 +139,29 @@ mod tests {
                 jobs: vec![event("job", "receipt", 1)],
             },
             Ok,
-            |job| Ok(job.clone()),
-            |_| Ok(r#"{"Live":{"Pending":{"kind":"receipt","run_at":0}}}"#.to_owned()),
+            |job| {
+                Ok(PreparedJob::new(
+                    job.clone(),
+                    r#"{"Live":{"Pending":{"kind":"receipt","run_at":0}}}"#.to_owned(),
+                ))
+            },
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_job_event_and_queue_row_share_one_preparation() {
+        let pool = create_test_pool().await.unwrap();
+        let job = pending_job(JobId::new(), "receipt", json!({}), 0);
+        let prepared = Cell::new(Some(job.prepare().unwrap()));
+        let once = PendingJob::from_builder(job.stream(), move || {
+            prepared.take().ok_or_else(|| "job prepared twice".into())
+        });
+
+        crate::Engine::new(pool)
+            .commit(CommitRequest::for_job(once))
+            .await
+            .expect("a single preparation supplies both durable representations");
     }
 
     #[tokio::test]
@@ -224,7 +251,6 @@ mod tests {
             },
             |()| panic!("stale writer must not prepare a snapshot"),
             |&()| panic!("stale writer must not prepare a job"),
-            |()| panic!("stale writer must not prepare a queue payload"),
         )
         .await;
         assert!(matches!(
