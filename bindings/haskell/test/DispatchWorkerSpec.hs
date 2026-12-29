@@ -1,5 +1,6 @@
 module DispatchWorkerSpec (spec) where
 
+import Control.Exception (bracket)
 import Data.ByteString qualified as ByteString
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List.NonEmpty (NonEmpty ((:|)))
@@ -28,9 +29,11 @@ import Event.Sorcery.Dispatch (
 import Event.Sorcery.Dispatch.TestSupport (confirmedOutcome)
 import Event.Sorcery.Dispatch.Worker (
   DeliveryPolicy,
+  OriginDeliveryError (OriginUnavailable),
   OriginJob (..),
   deliveryPolicy,
   dispatchWorker,
+  originPort,
   runDispatchJobOnce,
   storeOriginPort,
  )
@@ -46,9 +49,12 @@ import Event.Sorcery.Job (
   JobDecodeError (JobDecodeError),
   JobId,
   JobInstant (JobInstant),
+  JobKind (JobKind),
   LeaseDuration (LeaseDuration),
+  PollLimit (PollLimit),
   WorkerId (WorkerId),
   mkJobId,
+  pollJobs,
  )
 import Event.Sorcery.Job.Execution (
   DurableJob (..),
@@ -74,6 +80,7 @@ import Prelude (
   Bool (False, True),
   Either (Left, Right),
   Eq,
+  IO,
   Maybe (Just, Nothing),
   Show,
   error,
@@ -212,37 +219,67 @@ instance EventSourced Account where
 
 
 spec :: Spec
-spec = it "delivers a sealed dispatch verdict before acknowledging" $ do
-  opened <- openStore (OpenOptions "sqlite::memory:" 5000 1 1)
+spec = do
+  it "defers acknowledgement when the origin is unavailable" $ withEngine $ \engine -> do
+    let originStore = mkStore engine (pure jobIdentifier)
+        unavailable = originPort (\_ _ -> pure (Left (OriginUnavailable ())))
+        due = pollJobs engine (JobKind "charge-card")
+    calls <- newIORef []
+    opened <- executeCommand originStore accountKey OpenAccount
+    dispatched <- executeCommand originStore accountKey StartCharge
+    fmap isIdle opened `shouldBe` Right True
+    fmap isInFlight dispatched `shouldBe` Right True
 
-  case opened of
+    result <-
+      runDispatchJobOnce
+        (dispatchWorker (runner engine calls) unavailable policy)
+        jobIdentifier
+        now
+    pending <- loadEntity originStore accountKey
+    early <- due now (PollLimit 1)
+    retry <- due later (PollLimit 1)
+    recorded <- readIORef calls
+
+    result `shouldBe` Right (JobDeferredUntil later)
+    fmap (fmap isInFlight) pending `shouldBe` Right (Just True)
+    early `shouldBe` Right []
+    retry `shouldBe` Right [jobIdentifier]
+    recorded `shouldBe` ["submit"]
+
+  it "delivers a sealed dispatch verdict before acknowledging" $ withEngine $ \engine -> do
+    let originStore = mkStore engine (pure jobIdentifier)
+    calls <- newIORef []
+
+    openedAccount <- executeCommand originStore accountKey OpenAccount
+    dispatched <- executeCommand originStore accountKey StartCharge
+    result <-
+      runDispatchJobOnce
+        ( dispatchWorker
+            (runner engine calls)
+            (storeOriginPort originStore)
+            policy
+        )
+        jobIdentifier
+        now
+    settled <- loadEntity originStore accountKey
+    recorded <- readIORef calls
+
+    fmap isIdle openedAccount `shouldBe` Right True
+    fmap isInFlight dispatched `shouldBe` Right True
+    result `shouldBe` Right (JobSucceeded "charged")
+    fmap (fmap settledOutputOf) settled `shouldBe` Right (Just "charged")
+    recorded `shouldBe` ["submit"]
+
+
+withEngine :: (Store -> IO ()) -> IO ()
+withEngine run = do
+  let release (Left _) = pure ()
+      release (Right engine) = do
+        closed <- closeStore engine
+        closed `shouldBe` Right ()
+  bracket (openStore (OpenOptions "sqlite::memory:" 5000 1 1)) release $ \case
     Left _ -> expectationFailure "failed to open the shared engine"
-    Right engine -> do
-      let originStore = mkStore engine (pure jobIdentifier)
-      calls <- newIORef []
-
-      openedAccount <- executeCommand originStore accountKey OpenAccount
-      dispatched <- executeCommand originStore accountKey StartCharge
-      result <-
-        runDispatchJobOnce
-          ( dispatchWorker
-              (runner engine calls)
-              (storeOriginPort originStore)
-              policy
-          )
-          jobIdentifier
-          now
-      settled <- loadEntity originStore accountKey
-      recorded <- readIORef calls
-
-      fmap isIdle openedAccount `shouldBe` Right True
-      fmap isInFlight dispatched `shouldBe` Right True
-      result `shouldBe` Right (JobSucceeded "charged")
-      fmap (fmap settledOutputOf) settled `shouldBe` Right (Just "charged")
-      recorded `shouldBe` ["submit"]
-
-      closed <- closeStore engine
-      closed `shouldBe` Right ()
+    Right engine -> run engine
 
 
 runner
