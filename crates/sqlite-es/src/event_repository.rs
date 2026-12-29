@@ -2,7 +2,6 @@ use cqrs_es::Aggregate;
 use cqrs_es::persist::{
     PersistedEventRepository, PersistenceError, ReplayStream, SerializedEvent, SerializedSnapshot,
 };
-use futures_util::TryStreamExt;
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, FromRow, Pool, Row, Sqlite, SqliteConnection, SqlitePool};
@@ -432,8 +431,10 @@ where
 
 /// Feeds an ordered, incremental replay of one stream or all streams of an aggregate type.
 ///
-/// Conversion happens before the transform, which can apply ordered upcasters. The
-/// feed stops on the first error or when its receiver is dropped.
+/// Pages release the pool connection before waiting on the consumer. The initial
+/// row count and last inserted event bound the replay. Compaction that removes
+/// unread history interrupts replay instead of silently shortening it.
+/// Conversion happens before the transform, which can apply ordered upcasters.
 pub fn replay_events<EventRow>(
     pool: &SqlitePool,
     aggregate_type: &'static str,
@@ -446,37 +447,90 @@ where
         for<'row> FromRow<'row, SqliteRow> + Send + Unpin + TryInto<SerializedEvent> + 'static,
     EventRow::Error: Into<PersistenceError>,
 {
-    let factory = SqlQueryFactory::native_event_rows();
     let (mut feed, stream) = ReplayStream::new(channel_size);
     let pool = pool.clone();
     tokio::spawn(async move {
-        let sql = match &aggregate_id {
-            Some(_) => factory.select_events(),
-            None => factory.all_events(),
-        };
-        let query = sqlx::query_as::<_, EventRow>(AssertSqlSafe(sql)).bind(aggregate_type);
-        let query = match aggregate_id {
-            Some(id) => query.bind(id),
-            None => query,
-        };
-        let mut rows = query.fetch(&pool);
-        loop {
-            let event = match rows.try_next().await {
-                Ok(Some(row)) => row.try_into().map_err(Into::into),
-                Ok(None) => return,
-                Err(source) => Err(PersistenceError::ConnectionError(Box::new(source))),
+        let sender = &mut feed;
+        let result: Result<(), PersistenceError> = async move {
+            let scope = if aggregate_id.is_some() {
+                "aggregate_type = ?1 AND aggregate_id = ?2"
+            } else {
+                "aggregate_type = ?1"
             };
-            match event {
-                Ok(event) => {
-                    if feed.push(Ok(transform(event))).await.is_err() {
-                        return;
+            let bounds = format!(
+                "SELECT rowid, aggregate_id, sequence, COUNT(*) OVER () FROM events
+                 WHERE {scope} ORDER BY rowid DESC LIMIT 1"
+            );
+
+            let query = sqlx::query_as::<_, (i64, String, i64, i64)>(AssertSqlSafe(bounds))
+                .bind(aggregate_type);
+            let query = match &aggregate_id {
+                Some(id) => query.bind(id),
+                None => query,
+            };
+            let Some((end, last_id, last_sequence, mut remaining)) = query
+                .fetch_optional(&pool)
+                .await
+                .map_err(SqliteAggregateError::from)?
+            else {
+                return Ok(());
+            };
+
+            // SQLite can reuse deleted rowids. Check the upper-bound identity
+            // in the same statement as each page, not in a separate snapshot.
+            let sql = format!(
+                "SELECT aggregate_type, aggregate_id, sequence, event_type, event_version,
+                        CAST(payload AS TEXT) AS payload, CAST(metadata AS TEXT) AS metadata
+                 FROM events WHERE {scope} AND rowid <= ?3
+                   AND EXISTS (SELECT 1 FROM events WHERE rowid = ?3 AND aggregate_type = ?1
+                               AND aggregate_id = ?4 AND sequence = ?5)
+                   AND (?6 IS NULL OR (sequence, aggregate_id) > (?6, ?7))
+                 ORDER BY sequence, aggregate_id LIMIT ?8"
+            );
+
+            let mut after = None::<i64>;
+            let mut after_id = String::new();
+            while remaining > 0 {
+                let rows = sqlx::query(AssertSqlSafe(sql.as_str()))
+                    .bind(aggregate_type)
+                    .bind(aggregate_id.as_deref())
+                    .bind(end)
+                    .bind(&last_id)
+                    .bind(last_sequence)
+                    .bind(after)
+                    .bind(&after_id)
+                    .bind(remaining.min(256))
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(SqliteAggregateError::from)?;
+
+                let last = rows.last().ok_or(PersistenceError::OptimisticLockError)?;
+                after = Some(
+                    last.try_get("sequence")
+                        .map_err(SqliteAggregateError::from)?,
+                );
+                after_id = last
+                    .try_get("aggregate_id")
+                    .map_err(SqliteAggregateError::from)?;
+                let count = i64::try_from(rows.len()).map_err(SqliteAggregateError::from)?;
+                remaining = remaining
+                    .checked_sub(count)
+                    .ok_or(PersistenceError::OptimisticLockError)?;
+                for row in &rows {
+                    let event = EventRow::from_row(row)
+                        .map_err(SqliteAggregateError::from)?
+                        .try_into()
+                        .map_err(Into::into)?;
+                    if sender.push(Ok(transform(event))).await.is_err() {
+                        return Ok(());
                     }
                 }
-                Err(error) => {
-                    let _ = feed.push(Err(error)).await;
-                    return;
-                }
             }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = feed.push(Err(error)).await;
         }
     });
     stream
