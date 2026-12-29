@@ -16,6 +16,27 @@ use crate::{DecodeError, Dependent, EntityList};
 /// Replay must use the same ordered inputs and equivalent immutable, versioned
 /// configuration. Implementations must not consult mutable settings, the clock,
 /// or current aggregate state, and must not dispatch commands or invoke reactors.
+///
+/// Direct folds do not require `Clone` or `PartialEq`. Only replay needs those bounds.
+///
+/// ```
+/// use event_sorcery_core::{Dependent, Never, Nil, Projection};
+///
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// struct Directory;
+///
+/// impl Dependent for Directory {
+///     type Dependencies = Nil;
+/// }
+///
+/// impl Projection for Directory {
+///     type Error = Never;
+///
+///     fn apply(self, event: Never) -> Result<Self, Never> {
+///         match event {}
+///     }
+/// }
+/// ```
 pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
     /// Domain failure while applying one dependency event.
     type Error: std::error::Error + Send + Sync + 'static;
@@ -999,6 +1020,48 @@ mod tests {
                     if *stream == StreamIdentity::new("Counter", "a") && event_version == "99"
             )
         ));
+    }
+
+    #[tokio::test]
+    async fn first_event_after_restart_extends_saved_zero_instead_of_genesis() {
+        let store = crate::TestStore::<Counter>::new();
+        let id = "a".to_owned();
+        store.send(&id, ()).await.unwrap();
+        let events = store.history(&id).await;
+        let saved = PublishedRow {
+            version: WriteVersion(NonZeroU64::MIN),
+            state: Candidate {
+                checkpoint: None,
+                payload: json!(0),
+            },
+        };
+
+        let mut driver = ReplayDriver::catch_up::<Never, Never>(
+            Some(saved),
+            Some(pos(1)),
+            &SumProjection(42),
+            &[],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+
+        let ReplayStep::ReadPage(page) = driver.next_step::<Never, Never>().unwrap() else {
+            panic!("expected the first page after the saved genesis row");
+        };
+
+        driver
+            .apply_page::<Never, Never>(page, vec![(pos(1), events[0].clone())])
+            .unwrap();
+        let ReplayStep::Publish { candidate, .. } = driver.next_step::<Never, Never>().unwrap()
+        else {
+            panic!("expected publication after folding the first event");
+        };
+
+        assert_eq!(
+            candidate.payload,
+            json!(3),
+            "must add 3 to saved zero, not genesis 42"
+        );
     }
 
     #[test]
