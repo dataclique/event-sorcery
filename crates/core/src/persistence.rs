@@ -21,7 +21,8 @@ use crate::{
 /// Storage required to execute, reconcile, and reload native aggregates.
 ///
 /// Repositories must atomically persist command events, snapshots and dispatched
-/// jobs. Applications apply SQL migrations directly with `sqlx::migrate!`.
+/// jobs. Pass the combined adapter and application migrations to the backend's
+/// `bootstrap` method as `&sqlx::migrate!()`.
 ///
 /// ```
 /// use event_sorcery_core::*;
@@ -297,13 +298,16 @@ mod tests {
         });
 
         let failed = register_schema::<SchemaProbe<2, false>, _>(repository).await;
-        assert!(matches!(
-            failed,
-            Err(ReconcileError::Aggregate {
-                source: crate::AggregateError::AggregateConflict,
-                ..
-            })
-        ));
+        assert!(
+            matches!(
+                failed,
+                Err(ReconcileError::Aggregate {
+                    source: crate::AggregateError::AggregateConflict,
+                    ..
+                })
+            ),
+            "expected a registration conflict, got {failed:?}"
+        );
 
         register_schema::<SchemaProbe<2, false>, _>(StubEventRepo(|_| Ok(())))
             .await
