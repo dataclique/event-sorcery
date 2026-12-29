@@ -156,8 +156,8 @@ preserving physical table names and stored data.
 
 General multi-aggregate projections MUST use a synchronous deterministic fold
 over serializable state with a typed error, separate from the asynchronous
-`Reactor` trait. The caller supplies the initial state. Replay MUST NOT perform external effects or
-query present-day state as a substitute for recorded inputs. Typed dependency
+`Reactor` trait. The caller supplies the initial state. Replay MUST NOT perform
+external effects or query present-day state as a substitute for recorded inputs. Typed dependency
 events MUST support exhaustive synchronous dispatch in `deps!` order. Only the
 selected handler runs, and its result is returned directly. Asynchronous reactor
 dispatch remains available.
@@ -499,9 +499,10 @@ pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
 state so it can reuse allocations. The adapter retains a reproducible genesis
 value for the registered revision. It clones that value only when starting
 without a row or rebuilding. A saved state always wins on catch-up, even if it
-looks empty. Persist any configuration needed by later transitions in `Self`. A failed fold discards the candidate
-without publishing it. The fold uses only its payload, the typed event, and the
-registered immutable configuration. It must not read clocks, query current
+looks empty. Persist any configuration needed by later transitions in `Self`.
+Replay requires `Clone` for genesis and `PartialEq` to verify JSON round trips.
+A failed fold discards the candidate without publishing it. The fold uses only
+its state and the typed event. It must not read clocks, query current
 aggregates, dispatch commands or perform I/O. Ordinary reactors are not invoked
 during catch-up or rebuild. Reactor notifications may wake the processor but
 never determine order.
@@ -635,7 +636,7 @@ JSON round-trip validation, and row-fence progression. Each concrete backend
 projection adapter binds a registered instance, verifies registration and
 configuration inputs, and drives `ReplayDriver` against its feed and checkpoint
 storage without separate adapter or registry-reader traits.
-`postgr_es::projection_checkpoint::PostgresProjectionAdapter` currently exposes `load`, `catch_up`, and
+`postgr_es::projection_checkpoint::ProjectionAdapter` exposes `load`, `catch_up`, and
 `rebuild`; `rebuild_with` and store-scoped `inspect_instance` remain
 specification requirements awaiting concrete adapter implementation.
 

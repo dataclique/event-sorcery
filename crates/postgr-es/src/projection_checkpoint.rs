@@ -32,7 +32,7 @@ use crate::{PostgresBackend, PostgresEventRepository, quote_identifier, storage_
 
 /// Catch-up and rebuild adapter for one deterministic [`Projection`] backed by
 /// a rebuildable PostgreSQL checkpoint table.
-pub struct PostgresProjectionAdapter<Model: Projection> {
+pub struct ProjectionAdapter<Model: Projection> {
     pool: PgPool,
     table: Table,
     projection_id: ProjectionId,
@@ -42,9 +42,11 @@ pub struct PostgresProjectionAdapter<Model: Projection> {
     limit: NonZeroUsize,
 }
 
-impl<Model: Projection> PostgresProjectionAdapter<Model> {
+impl<Model: Projection> ProjectionAdapter<Model> {
     /// Creates an adapter bound to `table` for `projection_id` at
     /// `schema_version`, reading committed events from `backend`.
+    /// Supply the same `genesis` on restart. Catch-up uses it only for a missing row;
+    /// rebuild always starts from it.
     #[must_use]
     pub fn new(
         backend: &PostgresBackend,
@@ -398,7 +400,7 @@ mod tests {
         StoreBuilder, Table,
     };
 
-    use super::{PostgresProjectionAdapter, PublishError};
+    use super::{ProjectionAdapter, PublishError};
     use crate::{MIGRATOR, PostgresBackend};
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,7 +514,7 @@ mod tests {
         store.send(&"b".to_owned(), 5).await.unwrap();
 
         let id = ProjectionId::generate();
-        let adapter = PostgresProjectionAdapter::new(
+        let adapter = ProjectionAdapter::new(
             &backend,
             Table("totals_projection"),
             id,
@@ -548,7 +550,7 @@ mod tests {
         assert_eq!(payload.total, 22);
 
         // Schema mismatch fails closed on load.
-        let v2 = PostgresProjectionAdapter::new(
+        let v2 = ProjectionAdapter::new(
             &backend,
             Table("totals_projection"),
             id,
@@ -613,7 +615,7 @@ mod tests {
             .unwrap();
 
         let id = ProjectionId::generate();
-        let adapter = PostgresProjectionAdapter::new(
+        let adapter = ProjectionAdapter::new(
             &shadowed_backend,
             Table("totals_projection"),
             id,
@@ -654,7 +656,7 @@ mod tests {
         create_totals_table(&pool).await;
 
         let id = ProjectionId::generate();
-        let adapter = PostgresProjectionAdapter::new(
+        let adapter = ProjectionAdapter::new(
             &backend,
             Table("totals_projection"),
             id,
