@@ -1,17 +1,12 @@
 //! Schema version registry for detecting stale snapshots.
 //!
 //! Tracks the last-known [`SCHEMA_VERSION`] for each aggregate type
-//! in the event store. Startup reconciliation is a two-step contract:
-//! [`Reconciler::reconcile`] compares the stored version against the
-//! current code version and clears snapshots when they diverge, then
-//! the caller runs any further version-change recovery it owns (for
-//! projected entities, a view rebuild) and finally calls
-//! [`Reconciler::record_version`] to mark the version handled.
-//! Recording is deferred to the end so a crash mid-recovery re-runs the
-//! whole idempotent sequence on restart instead of stranding
-//! half-reconciled state behind an already-advanced version. The
-//! `StoreBuilder` wires this sequence; callers driving [`Reconciler`]
-//! directly must follow the same order.
+//! in the event store. During startup, [`crate::reconcile_schema`] compares
+//! the registered version with the code version and checks the retention
+//! policy. It does not delete snapshots. The backend must verify that the
+//! retained events cover any snapshots it clears and recover affected views
+//! before calling [`crate::register_schema`]. Recording the version last
+//! lets startup retry recovery after a crash.
 //!
 //! This is itself an event-sourced aggregate whose state is rebuilt
 //! from the full event log on every startup -- no views, no

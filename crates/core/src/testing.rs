@@ -46,7 +46,7 @@ pub fn replay<Entity: EventSourced>(
 ///     .given(vec![PositionEvent::Initialized { .. }])
 ///     .when(PositionCommand::AcknowledgeFill { .. })
 ///     .await
-///     .then_expect_events(vec![PositionEvent::FillAcknowledged { .. }]);
+///     .then_expect_events(&[PositionEvent::FillAcknowledged { .. }]);
 /// ```
 pub struct TestHarness<Entity: EventSourced> {
     events: Vec<Entity::Event>,

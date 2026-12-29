@@ -30,7 +30,7 @@ name; a new wire format gets a new corpus file next to this one.
 
 ## Consumers
 
-- The Rust ABI tests in `crates/event-sorcery-ffi` include this file at compile
+- The Rust ABI tests in `crates/ffi` include this file at compile
   time, relative to that crate's manifest directory.
 - The Haskell `WireSpec` module reads it at test time as
   `conformance/encoding-v1.vectors`, relative to the package root that Cabal
