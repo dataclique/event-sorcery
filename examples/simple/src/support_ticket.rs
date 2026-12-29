@@ -188,8 +188,8 @@ impl Job for NotifyClosed {
         _ctx: &JobContext,
         _input: &Notifier,
     ) -> impl Future<Output = Result<JobStatus<()>, JobFailure<Never>>> + Send {
-        // A duplicate notification is tolerable; treat an unknown fate as
-        // settled rather than double-checking an email provider.
+        // This demo assumes a reclaimed notification was sent. If the first
+        // worker crashed before sending, the customer gets no notification.
         ready(Ok(JobStatus::Completed(())))
     }
 }
