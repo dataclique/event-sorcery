@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::time::Duration;
+use tokio::time::timeout;
 
 use event_sorcery::DispatchResult::{Created, Existing};
 use event_sorcery::{
@@ -161,9 +163,42 @@ async fn independent_runtimes_share_one_dispatch(pool: PgPool) {
         .await
         .unwrap();
 
+    // Allow both reads, but hold both inserts until they have observed an absent job.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE events IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+
+    let unblock = async {
+        loop {
+            let writers: i64 = sqlx::query_scalar(
+                "SELECT count(DISTINCT pid) FROM pg_locks
+                 WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND relation = 'events'::regclass AND mode = 'RowExclusiveLock' AND NOT granted",
+            )
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+
+            if writers == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        gate.rollback().await.unwrap();
+    };
+
     let report = Report(JobId::new());
-    let (left_result, right_result) =
-        tokio::join!(left.dispatch(1, report.clone()), right.dispatch(1, report));
+    let (left_result, right_result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            left.dispatch(1, report.clone()),
+            right.dispatch(1, report),
+            unblock
+        )
+    })
+    .await
+    .expect("both runtimes must contend for the same absent job and finish dispatch");
 
     let ((Created(winner), Existing(retry)) | (Existing(retry), Created(winner))) =
         (left_result.unwrap(), right_result.unwrap())
