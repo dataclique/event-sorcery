@@ -1217,8 +1217,8 @@ pub(crate) mod tests {
         }
     }
 
-    type TestConflictingRepo = ConflictingRepo<Lifecycle<TestEntity>, Lifecycle<TestEntity>>;
-    type TestConflictingView = MaterializedView<TestEntity, ConflictingViewBackend>;
+    type TestConflictingRepo = ConflictingRepo<Lifecycle<Counter>, Lifecycle<Counter>>;
+    type TestConflictingView = MaterializedView<Counter, ConflictingViewBackend>;
 
     /// Minimal `sqlx::error::DatabaseError` impl so tests don't need real
     /// SQLite lock contention -- just a stand-in with a controllable
@@ -1490,72 +1490,51 @@ pub(crate) mod tests {
     type CounterBusyRepo = BusyRepo<Lifecycle<Counter>, Lifecycle<Counter>>;
     type CounterBusyView = MaterializedView<Counter, BusyViewBackend>;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn react_retries_on_optimistic_lock_conflict() {
-        let entity = TestEntity {
-            name: "original".to_string(),
-        };
         let repo: TestConflictingRepo =
-            ConflictingRepo::new(2).with_view("id-1", Lifecycle::Live(entity));
+            ConflictingRepo::new(2).with_view("id-1", Lifecycle::Live(Counter { value: 0 }));
+
         let view: TestConflictingView = MaterializedView::new(Arc::new(repo));
+        let id = "id-1".to_string();
 
-        let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
+        view.react(OneOf::Here((id.clone(), CounterEvent::Incremented)))
+            .await
+            .unwrap();
 
-        view.react(event).await.unwrap();
-
-        // evolve clones the entity unchanged, but the update was persisted
-        let result = view.load(&"id-1".to_string()).await.unwrap();
-        assert_eq!(
-            result,
-            Some(TestEntity {
-                name: "original".to_string(),
-            })
-        );
+        assert_eq!(view.load(&id).await.unwrap(), Some(Counter { value: 1 }));
     }
 
     #[tokio::test(start_paused = true)]
     async fn react_gives_up_after_max_retries() {
-        // 11 conflicts exceeds the max of 10 retries (attempts 0..=10)
-        let entity = TestEntity {
-            name: "original".to_string(),
-        };
-        let repo: Arc<TestConflictingRepo> =
-            Arc::new(ConflictingRepo::new(11).with_view("id-1", Lifecycle::Live(entity.clone())));
+        let repo: Arc<TestConflictingRepo> = Arc::new(
+            ConflictingRepo::new(11).with_view("id-1", Lifecycle::Live(Counter { value: 0 })),
+        );
+
         let view: TestConflictingView = MaterializedView::new(Arc::clone(&repo));
+        let id = "id-1".to_string();
 
-        let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
+        view.react(OneOf::Here((id.clone(), CounterEvent::Incremented)))
+            .await
+            .unwrap();
 
-        // Should not panic -- react swallows the error
-        view.react(event).await.unwrap();
-
-        // All 11 attempts were made (counter decremented from 11 to 0)
         assert_eq!(repo.remaining_conflicts.load(Ordering::SeqCst), 0);
-
-        // View should still have the original entity (update never succeeded)
-        let result = view.load(&"id-1".to_string()).await.unwrap();
-        assert_eq!(result, Some(entity));
+        assert_eq!(view.load(&id).await.unwrap(), Some(Counter { value: 0 }));
     }
 
     #[tokio::test]
     async fn react_succeeds_without_conflict() {
-        let entity = TestEntity {
-            name: "original".to_string(),
-        };
         let repo: TestConflictingRepo =
-            ConflictingRepo::new(0).with_view("id-1", Lifecycle::Live(entity));
+            ConflictingRepo::new(0).with_view("id-1", Lifecycle::Live(Counter { value: 0 }));
+
         let view: TestConflictingView = MaterializedView::new(Arc::new(repo));
+        let id = "id-1".to_string();
 
-        let event: OneOf<(String, TestEvent), Never> = OneOf::Here(("id-1".to_string(), TestEvent));
+        view.react(OneOf::Here((id.clone(), CounterEvent::Incremented)))
+            .await
+            .unwrap();
 
-        view.react(event).await.unwrap();
-
-        let result = view.load(&"id-1".to_string()).await.unwrap();
-        assert_eq!(
-            result,
-            Some(TestEntity {
-                name: "original".to_string(),
-            })
-        );
+        assert_eq!(view.load(&id).await.unwrap(), Some(Counter { value: 1 }));
     }
 
     #[tokio::test(start_paused = true)]
