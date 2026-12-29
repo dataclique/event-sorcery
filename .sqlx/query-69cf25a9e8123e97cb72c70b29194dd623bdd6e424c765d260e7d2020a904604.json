@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM snapshots WHERE aggregate_type = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "69cf25a9e8123e97cb72c70b29194dd623bdd6e424c765d260e7d2020a904604"
+}
