@@ -37,7 +37,7 @@ pub struct PostgresProjectionAdapter<Model: Projection> {
     table: Table,
     projection_id: ProjectionId,
     schema_version: NonZeroU64,
-    model: Model,
+    genesis: Model,
     upcasters: Vec<Box<dyn EventUpcaster>>,
     limit: NonZeroUsize,
 }
@@ -51,7 +51,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         table: Table,
         projection_id: ProjectionId,
         schema_version: NonZeroU64,
-        model: Model,
+        genesis: Model,
         limit: NonZeroUsize,
     ) -> Self {
         Self {
@@ -59,7 +59,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
             table,
             projection_id,
             schema_version,
-            model,
+            genesis,
             upcasters: Vec::new(),
             limit,
         }
@@ -110,7 +110,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         &self,
     ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
     where
-        Model::Payload: PartialEq,
+        Model: Clone + PartialEq,
     {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
@@ -118,7 +118,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
 
         let row = self.load().await.map_err(CatchUpError::Load)?;
         let head = reader.event_head().await.map_err(CatchUpError::Head)?;
-        let driver = ReplayDriver::catch_up(row, head, &self.model, &self.upcasters, self.limit)?;
+        let driver = ReplayDriver::catch_up(row, head, &self.genesis, &self.upcasters, self.limit)?;
 
         self.drive(driver, &reader).await
     }
@@ -135,7 +135,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         &self,
     ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
     where
-        Model::Payload: PartialEq,
+        Model: Clone + PartialEq,
     {
         let reader = PostgresEventRepository {
             pool: self.pool.clone(),
@@ -144,7 +144,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         let original = self.load_checkpoint().await.map_err(CatchUpError::Load)?;
         let head = reader.event_head().await.map_err(CatchUpError::Head)?;
         let driver =
-            ReplayDriver::rebuild(original, head, &self.model, &self.upcasters, self.limit)?;
+            ReplayDriver::rebuild(original, head, &self.genesis, &self.upcasters, self.limit)?;
 
         self.drive(driver, &reader).await
     }
@@ -173,7 +173,7 @@ impl<Model: Projection> PostgresProjectionAdapter<Model> {
         reader: &PostgresEventRepository,
     ) -> Result<PublishedRow, CatchUpError<sqlx::Error, PublishError, Model::Error>>
     where
-        Model::Payload: PartialEq,
+        Model: Clone + PartialEq,
     {
         use ReplayStep::{Complete, Publish, ReadPage};
 
