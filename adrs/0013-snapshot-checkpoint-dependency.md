@@ -19,8 +19,9 @@ compacted history.
 
 ## Decision
 
-Consume the maintained [CQRS fork](https://github.com/0xgleb/cqrs) as a Git
-package pinned to `d61e05290bc7b24af1f615bc828a74ae6fc22f25`. Preserve upstream
+Consume the maintained [CQRS fork](https://github.com/dataclique/cqrs) as a Git
+package. The original pin was `d61e05290bc7b24af1f615bc828a74ae6fc22f25`.
+[Cargo.toml](../Cargo.toml) pins the current revision. Preserve upstream
 licensing and provenance; do not vendor or relabel its source.
 
 The additive `persist_with_snapshot` hook carries the existing

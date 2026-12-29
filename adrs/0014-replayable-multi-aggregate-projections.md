@@ -36,12 +36,12 @@ The intended caller-facing shape is:
 
 ```rust,ignore
 pub trait Projection: Dependent {
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
-    type Error: std::error::Error + Send + Sync;
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
+    type Error: std::error::Error + Send + Sync + 'static;
 
     fn apply(
         &self,
-        current: &Self::Payload,
+        current: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error>;
 }
