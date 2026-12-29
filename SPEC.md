@@ -944,6 +944,13 @@ foreign workers MUST use the same engine operations for claims, renewal and
 settlement as the Apalis backend. See [Routed jobs](#routed-jobs) for the
 current binding limitation.
 
+A typed Haskell worker accepting a job ID must match the durable job kind inside
+the claim transaction before consuming a claim or abandoning the job. A mismatch is skipped without
+invoking the worker. ABI 0.7 adds `es_job_claim_kind` with the CBOR request
+`[1, expected_kind, claim_request]`, nesting the unchanged `es_job_claim`
+request and returning its existing outcomes. The Haskell binding requires
+minor 7 for this check.
+
 #### Enqueue and execution
 
 `Effect::Dispatch` commits the job's `Enqueued` event and initial queue row with

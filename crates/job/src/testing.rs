@@ -24,9 +24,15 @@ pub fn plan_test_claim(
     use ClaimDecision::{Abandon, Claim, Skip};
 
     let worker = WorkerId::new(WorkerName::new("conformance"));
-    match plan_claim(job_id, read, &worker, now_ms, lease_ms, max_claims, |_| {
-        true
-    }) {
+    match plan_claim(
+        job_id,
+        read,
+        &worker,
+        now_ms,
+        lease_ms,
+        max_claims,
+        |_, _| true,
+    ) {
         Claim {
             event,
             payload,

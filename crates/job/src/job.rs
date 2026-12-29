@@ -737,7 +737,7 @@ pub(crate) fn plan_claim(
     now_ms: i64,
     lease_ms: i64,
     max_claims: u32,
-    accepts: impl FnOnce(Option<&Route>) -> bool,
+    accepts: impl FnOnce(&JobKind, Option<&Route>) -> bool,
 ) -> ClaimDecision<WonClaim> {
     use JobState::{Claimed, Dead, Done, Pending};
 
@@ -784,7 +784,7 @@ pub(crate) fn plan_claim(
         Done { .. } | Dead { .. } => return ClaimDecision::Skip,
     };
 
-    if !accepts(route.as_ref()) {
+    if !accepts(kind, route.as_ref()) {
         return ClaimDecision::Skip;
     }
 
@@ -1413,7 +1413,7 @@ mod tests {
                 101_000,
                 1,
                 2,
-                accepts,
+                |_, route| accepts(route),
             )
         };
 
@@ -1449,7 +1449,7 @@ mod tests {
                 101_000 + version * 10,
                 1,
                 1,
-                Route::for_entity,
+                |_, route| Route::for_entity(route),
             )
             else {
                 panic!("delivery remains runnable past the execution cap");

@@ -9,6 +9,7 @@ module Event.Sorcery.Engine.Internal.FFI (
   esCurrentVersion,
   esJobAcknowledge,
   esJobClaim,
+  esJobClaimKind,
   esJobDeadLetter,
   esJobDefer,
   esJobEnqueue,
@@ -132,6 +133,11 @@ foreign import capi safe "event_sorcery.h es_job_poll"
 
 foreign import capi safe "event_sorcery.h es_job_claim"
   esJobClaim
+    :: Ptr (Ptr EsStore) -> Ptr EsBuf -> Ptr EsBuf -> Ptr EsBuf -> IO CInt
+
+
+foreign import capi safe "event_sorcery.h es_job_claim_kind"
+  esJobClaimKind
     :: Ptr (Ptr EsStore) -> Ptr EsBuf -> Ptr EsBuf -> Ptr EsBuf -> IO CInt
 
 
