@@ -16,43 +16,10 @@ use crate::{DecodeError, Dependent, EntityList};
 /// Replay must use the same ordered inputs and equivalent immutable, versioned
 /// configuration. Implementations must not consult mutable settings, the clock,
 /// or current aggregate state, and must not dispatch commands or invoke reactors.
-pub trait Projection: Dependent {
-    /// Read model payload; `Default` represents its empty state.
-    ///
-    /// A storage-free fold does not need payload equality:
-    ///
-    /// ```
-    /// use event_sorcery_core::{Dependent, Never, Nil, Projection};
-    ///
-    /// #[derive(Default, serde::Serialize, serde::Deserialize)]
-    /// struct Payload;
-    ///
-    /// struct Fold;
-    ///
-    /// impl Dependent for Fold {
-    ///     type Dependencies = Nil;
-    /// }
-    ///
-    /// impl Projection for Fold {
-    ///     type Payload = Payload;
-    ///     type Error = Never;
-    ///
-    ///     fn apply(&self, _: Payload, event: Never) -> Result<Payload, Never> {
-    ///         match event {}
-    ///     }
-    /// }
-    /// ```
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
-
-    /// Domain failure when a dependency event cannot be folded.
+pub trait Projection: Dependent + Serialize + DeserializeOwned + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Return the next payload or a typed failure for this dependency event.
-    fn apply(
-        &self,
-        current: Self::Payload,
-        event: <Self::Dependencies as EntityList>::Event,
-    ) -> Result<Self::Payload, Self::Error>;
+    fn apply(self, event: <Self::Dependencies as EntityList>::Event) -> Result<Self, Self::Error>;
 }
 
 /// Immutable global position of a persisted event across all streams.
@@ -95,26 +62,25 @@ impl EventPosition {
 pub struct ReplayDriver<'a, Model: Projection> {
     mode: ReplayMode,
     head: Option<EventPosition>,
-    model: &'a Model,
     upcasters: &'a [Box<dyn EventUpcaster>],
     limit: NonZeroUsize,
     row: Option<PublishedRow>,
     fence: RowFence,
     checkpoint: Option<EventPosition>,
-    payload: Option<Model::Payload>,
+    payload: Option<Model>,
     finished_pages: bool,
     pending_publish: Option<Candidate>,
 }
 
 impl<'a, Model: Projection> ReplayDriver<'a, Model>
 where
-    Model::Payload: PartialEq,
+    Model: Clone + PartialEq,
 {
     /// Starts a bounded catch-up from the loaded row through `head`.
     pub fn catch_up<ReaderError, StorageError>(
         row: Option<PublishedRow>,
         head: Option<EventPosition>,
-        model: &'a Model,
+        genesis: &Model,
         upcasters: &'a [Box<dyn EventUpcaster>],
         limit: NonZeroUsize,
     ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
@@ -126,7 +92,7 @@ where
         let payload = row
             .as_ref()
             .map_or_else(
-                || Ok(Model::Payload::default()),
+                || Ok(genesis.clone()),
                 |row| serde_json::from_value(row.state.payload.clone()),
             )
             .map_err(CatchUpError::DecodePayload)?;
@@ -140,7 +106,6 @@ where
         Ok(Self {
             mode: ReplayMode::CatchUp,
             head,
-            model,
             upcasters,
             limit,
             row,
@@ -157,7 +122,7 @@ where
     pub fn rebuild<ReaderError, StorageError>(
         original: Option<PublishedCheckpoint>,
         head: Option<EventPosition>,
-        model: &'a Model,
+        genesis: &Model,
         upcasters: &'a [Box<dyn EventUpcaster>],
         limit: NonZeroUsize,
     ) -> Result<Self, CatchUpError<ReaderError, StorageError, Model::Error>> {
@@ -173,13 +138,12 @@ where
         Ok(Self {
             mode: ReplayMode::Rebuild,
             head,
-            model,
             upcasters,
             limit,
             row: None,
             fence,
             checkpoint: None,
-            payload: Some(Model::Payload::default()),
+            payload: Some(genesis.clone()),
             finished_pages,
             pending_publish: None,
         })
@@ -277,9 +241,8 @@ where
             |payload, (position, event)| {
                 match event {
                     None => Ok(payload),
-                    Some(event) => self
-                        .model
-                        .apply(payload, event)
+                    Some(event) => payload
+                        .apply(event)
                         .map_err(|source| Fold { position, source }),
                 }
             },
@@ -313,7 +276,7 @@ where
     ) -> Result<Candidate, CatchUpError<ReaderError, StorageError, Model::Error>> {
         let payload = self.payload.as_ref().ok_or(CatchUpError::RestartRequired)?;
         let encoded = serde_json::to_value(payload).map_err(CatchUpError::EncodePayload)?;
-        let reloaded: Model::Payload =
+        let reloaded: Model =
             serde_json::from_value(encoded.clone()).map_err(CatchUpError::EncodePayload)?;
         let reencoded = serde_json::to_value(&reloaded).map_err(CatchUpError::EncodePayload)?;
         if &reloaded != payload || reencoded != encoded {
@@ -456,7 +419,7 @@ pub enum CatchUpError<ReaderError, StorageError, FoldError> {
     /// The saved checkpoint is ahead of the captured event head.
     #[error("published checkpoint is ahead of the captured event head")]
     IncompatibleCheckpoint,
-    /// The saved payload JSON could not be decoded into `Model::Payload`.
+    /// The saved payload JSON could not be decoded into `Model`.
     #[error("cannot decode projection payload")]
     DecodePayload(#[source] serde_json::Error),
     /// The candidate payload could not be serialized to or reloaded from JSON.
@@ -608,23 +571,20 @@ mod tests {
         }
     }
 
-    struct SumProjection;
+    #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct SumProjection(i64);
 
     impl Dependent for SumProjection {
         type Dependencies = deps![Counter];
     }
 
     impl Projection for SumProjection {
-        type Payload = i64;
         type Error = Overflow;
 
-        fn apply(
-            &self,
-            current: i64,
-            event: <Self::Dependencies as EntityList>::Event,
-        ) -> Result<i64, Overflow> {
+        fn apply(self, event: <Self::Dependencies as EntityList>::Event) -> Result<Self, Overflow> {
             let (_, CounterEvent::Added(delta)) = event.into_inner();
-            current.checked_add(delta).ok_or(Overflow)
+            let Self(total) = self;
+            total.checked_add(delta).map(Self).ok_or(Overflow)
         }
     }
 
@@ -654,7 +614,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(3)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             limit,
         )
@@ -731,7 +691,7 @@ mod tests {
                 },
             }),
             Some(pos(3)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             limit,
         );
@@ -744,7 +704,7 @@ mod tests {
         let mut driver = ReplayDriver::rebuild::<Never, Never>(
             Some(original),
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             limit,
         )
@@ -803,7 +763,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             Some(row),
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &[],
             NonZeroUsize::MIN,
         )
@@ -835,7 +795,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &[],
             NonZeroUsize::new(2).unwrap(),
         )
@@ -877,7 +837,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(2)),
-            &SumProjection,
+            &SumProjection(0),
             &[],
             NonZeroUsize::MIN,
         )
@@ -905,28 +865,21 @@ mod tests {
     async fn skipped_fold_state_cannot_advance_a_checkpoint() {
         use CatchUpError::{LossyPayload, RestartRequired};
 
-        #[derive(Default, PartialEq, serde::Serialize, serde::Deserialize)]
-        struct Payload {
+        #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Remember {
             #[serde(skip)]
             seen: bool,
         }
-
-        struct Remember;
 
         impl Dependent for Remember {
             type Dependencies = deps![Counter];
         }
 
         impl Projection for Remember {
-            type Payload = Payload;
             type Error = Overflow;
 
-            fn apply(
-                &self,
-                _: Payload,
-                _: <Self::Dependencies as EntityList>::Event,
-            ) -> Result<Payload, Overflow> {
-                Ok(Payload { seen: true })
+            fn apply(self, _: <Self::Dependencies as EntityList>::Event) -> Result<Self, Overflow> {
+                Ok(Self { seen: true })
             }
         }
 
@@ -945,7 +898,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             Some(row),
             Some(pos(2)),
-            &Remember,
+            &Remember { seen: false },
             &[],
             NonZeroUsize::MIN,
         )
@@ -965,22 +918,18 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_final_candidate_cannot_complete_with_the_old_row() {
-        struct InvalidPayload;
+        #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct InvalidPayload(f64);
 
         impl Dependent for InvalidPayload {
             type Dependencies = deps![Counter];
         }
 
         impl Projection for InvalidPayload {
-            type Payload = f64;
             type Error = Overflow;
 
-            fn apply(
-                &self,
-                _: f64,
-                _: <Self::Dependencies as EntityList>::Event,
-            ) -> Result<f64, Overflow> {
-                Ok(f64::NAN)
+            fn apply(self, _: <Self::Dependencies as EntityList>::Event) -> Result<Self, Overflow> {
+                Ok(Self(f64::NAN))
             }
         }
 
@@ -999,7 +948,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             Some(row),
             Some(pos(2)),
-            &InvalidPayload,
+            &InvalidPayload(0.0),
             &[],
             NonZeroUsize::MIN,
         )
@@ -1025,7 +974,7 @@ mod tests {
         let mut driver = ReplayDriver::catch_up::<Never, Never>(
             None,
             Some(pos(1)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             NonZeroUsize::MIN,
         )
