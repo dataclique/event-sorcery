@@ -45,6 +45,28 @@ mkDerivation {
     transformers
   ];
   testToolDepends = [ hspec-discover ];
+  postCheck = ''
+    cat > StreamKeyRole.hs <<'EOF'
+    module StreamKeyRole where
+    import Data.Coerce (coerce)
+    import Event.Sorcery.Stream (StreamKey)
+    data Ticket = Ticket
+    data Account = Account
+    changeEntity :: StreamKey Ticket -> StreamKey Account
+    changeEntity = coerce
+    EOF
+    unit=$(ghc-pkg --package-db=dist/package.conf.inplace find-module Event.Sorcery.Stream --simple-output --show-unit-ids)
+    if ghc -fno-code -package-db "$TMPDIR"/*/package.conf.d -package-db dist/package.conf.inplace \
+      -package-id "$unit" StreamKeyRole.hs > role.log 2>&1; then
+      echo 'StreamKey permits coercion between different entities' >&2
+      exit 1
+    fi
+    if ! grep -q 'arising from a use of .*coerce' role.log ||
+       ! grep -Eq 'match type .*Ticket.* with .*Account|match type .*Account.* with .*Ticket' role.log; then
+      cat role.log >&2
+      exit 1
+    fi
+  '';
   benchmarkHaskellDepends = [
     base
     bytestring

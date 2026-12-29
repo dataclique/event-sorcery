@@ -159,6 +159,9 @@ newtype ActualSequence = ActualSequence StreamPosition
   deriving stock (Eq, Show)
 
 
+type role StreamKey nominal
+
+
 newtype StreamKey entity = StreamKey StreamIdentity
   deriving stock (Eq, Show)
 
