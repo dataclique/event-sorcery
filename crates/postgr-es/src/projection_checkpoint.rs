@@ -461,21 +461,18 @@ mod tests {
         total: i64,
     }
 
-    struct TotalProjection;
-
-    impl Dependent for TotalProjection {
+    impl Dependent for TotalPayload {
         type Dependencies = Cons<Counter, Nil>;
     }
 
-    impl Projection for TotalProjection {
-        type Payload = TotalPayload;
+    impl Projection for TotalPayload {
         type Error = CounterError;
 
         fn apply(
-            &self,
-            mut current: Self::Payload,
+            self,
             event: <Self::Dependencies as EntityList>::Event,
-        ) -> Result<Self::Payload, Self::Error> {
+        ) -> Result<Self, Self::Error> {
+            let mut current = self;
             let (_, CounterEvent::Added(amount)) = event.into_inner();
             current.total += amount;
             Ok(current)
@@ -520,7 +517,7 @@ mod tests {
             Table("totals_projection"),
             id,
             NonZeroU64::MIN,
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(1).unwrap(),
         );
 
@@ -556,7 +553,7 @@ mod tests {
             Table("totals_projection"),
             id,
             NonZeroU64::new(2).unwrap(),
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(10).unwrap(),
         );
 
@@ -621,7 +618,7 @@ mod tests {
             Table("totals_projection"),
             id,
             NonZeroU64::MIN,
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(10).unwrap(),
         );
 
@@ -662,7 +659,7 @@ mod tests {
             Table("totals_projection"),
             id,
             NonZeroU64::MIN,
-            TotalProjection,
+            TotalPayload::default(),
             NonZeroUsize::new(10).unwrap(),
         );
 
