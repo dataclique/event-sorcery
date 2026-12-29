@@ -131,16 +131,24 @@ fn replay_uses_supplied_order_and_immutable_versioned_configuration() {
 }
 
 #[test]
-fn empty_input_keeps_the_default_directory() {
-    let projection = DirectoryConfig::V1 {
+fn checkpoint_restores_the_configured_directory_before_the_first_event() {
+    let genesis = BadgeDirectory::genesis(DirectoryConfig::V1 {
         badge_label: "mentor".into(),
-    };
-    let empty = std::iter::empty::<DirectoryEvent>()
-        .try_fold(BadgeDirectory::default(), |current, event| {
-            projection.apply(current, event)
-        });
+    });
 
-    assert_eq!(empty.unwrap(), BadgeDirectory::default());
+    let stored = serde_json::to_value(&genesis).unwrap();
+    let restored: BadgeDirectory = serde_json::from_value(stored).unwrap();
+    assert_eq!(restored, genesis);
+
+    let directory = restored
+        .apply(registration())
+        .unwrap()
+        .apply(award(BadgeId(7)))
+        .unwrap();
+    assert_eq!(
+        directory.members[&MemberId("riley".into())][&BadgeId(7)],
+        "mentor"
+    );
 }
 
 #[test]
