@@ -3805,7 +3805,12 @@ mod tests {
             // joiner is provably inside its wait, so the joiner can
             // never race past a completed teardown into the idempotent
             // ES_OK path instead of observing the close outcome.
+            let started = std::time::Instant::now();
             while store_for_join.joiners_waiting.load(Ordering::Acquire) == 0 {
+                if started.elapsed() >= Duration::from_secs(5) {
+                    drop(lease);
+                    panic!("second closer did not register before the deadline");
+                }
                 std::thread::yield_now();
             }
             assert!(matches!(
@@ -3859,7 +3864,12 @@ mod tests {
             // joiner is provably inside its wait, so the joiner can
             // never race past a completed teardown into the idempotent
             // ES_OK path instead of observing the close outcome.
+            let started = std::time::Instant::now();
             while store_for_join.joiners_waiting.load(Ordering::Acquire) == 0 {
+                if started.elapsed() >= Duration::from_secs(5) {
+                    drop(lease);
+                    panic!("second closer did not register before the deadline");
+                }
                 std::thread::yield_now();
             }
             assert!(matches!(
