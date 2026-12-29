@@ -330,9 +330,22 @@ mod tests {
             .unwrap();
         let mut competitor = pool.acquire().await.unwrap();
         let (started, wait_for_start) = tokio::sync::oneshot::channel();
+        let (executing, wait_for_execution) = tokio::sync::oneshot::channel();
         let (finished, mut wait_for_finish) = tokio::sync::oneshot::channel();
         let writer = tokio::spawn(async move {
             wait_for_start.await.unwrap();
+            // Observe SQLite executing the competing BEGIN, not just the task being scheduled.
+            let mut executing = Some(executing);
+            competitor
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    if let Some(signal) = executing.take() {
+                        let _ = signal.send(());
+                    }
+                    true
+                });
             let transaction = competitor.begin_with("BEGIN IMMEDIATE").await.unwrap();
             let _ = finished.send(());
             transaction.rollback().await.unwrap();
@@ -344,6 +357,10 @@ mod tests {
             |_, _| {
                 Box::pin(async move {
                     started.send(()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), wait_for_execution)
+                        .await
+                        .expect("SQLite never started the competing transaction")
+                        .unwrap();
                     let pending_writer =
                         tokio::time::timeout(Duration::from_millis(200), &mut wait_for_finish)
                             .await;

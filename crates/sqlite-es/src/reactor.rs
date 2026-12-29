@@ -105,12 +105,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::*;
-
     use event_sorcery::{
         CompactionPolicy, Effect, EventSourced, MaterializedViewError, Never, Nil, OneOf, deps,
         uneventful,
     };
+
+    use super::*;
 
     /// Minimal [`DatabaseError`] impl so tests don't need real SQLite lock
     /// contention -- just a stand-in with a controllable extended result code.
@@ -202,11 +202,6 @@ mod tests {
         Sqlx(#[from] sqlx::Error),
     }
 
-    /// Counter for unique real-SQLite-file paths across concurrently running
-    /// tests in this process (nextest runs tests from one binary as threads,
-    /// not separate processes, so a shared fixed path would race).
-    static REAL_BUSY_TEST_DB_COUNTER: AtomicU32 = AtomicU32::new(0);
-
     /// Provokes a genuine `SQLITE_BUSY` (extended code `"5"`) from real sqlx
     /// against a real SQLite file, then wraps it in the transparent shape
     /// above and asserts `is_retryable_sqlite_busy` still classifies it.
@@ -219,11 +214,13 @@ mod tests {
     /// the hand-built `TestDatabaseError` used by the other tests here.
     #[tokio::test]
     async fn is_retryable_sqlite_busy_true_for_real_busy_through_transparent_wrapper() {
+        // Reserve a fresh file across both nextest processes and concurrent Cargo runs.
         let db_path = std::env::temp_dir().join(format!(
-            "event_sorcery_reactor_real_busy_test_{}.sqlite3",
-            REAL_BUSY_TEST_DB_COUNTER.fetch_add(1, Ordering::SeqCst)
+            "event_sorcery_reactor_{}.sqlite3",
+            event_sorcery::JobId::new()
         ));
-        let _ = std::fs::remove_file(&db_path);
+
+        std::fs::File::create_new(&db_path).unwrap();
 
         let connect_options = SqliteConnectOptions::new()
             .filename(&db_path)
@@ -258,9 +255,11 @@ mod tests {
 
         let downstream_error = DownstreamTransparentError::from(real_busy_error);
 
-        assert!(is_retryable_sqlite_busy(&downstream_error));
+        holder_connection.close().await.unwrap();
+        contender_connection.close().await.unwrap();
+        std::fs::remove_file(&db_path).unwrap();
 
-        let _ = std::fs::remove_file(&db_path);
+        assert!(is_retryable_sqlite_busy(&downstream_error));
     }
 
     #[derive(Debug, thiserror::Error)]
