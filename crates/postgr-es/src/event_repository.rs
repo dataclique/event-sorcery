@@ -151,7 +151,7 @@ impl PostgresEventRepository {
         let schema = storage_schema(&mut connection).await?;
         let events_table = storage_table(&schema, "events");
         let row: Option<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT txid::text, id FROM {events_table}
+            "SELECT txid::text AS txid_text, id FROM {events_table}
              WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
              ORDER BY txid DESC, id DESC
              LIMIT 1"
