@@ -225,6 +225,10 @@
                 ];
 
                 languages = {
+                  # Rust enables C tools, which already include clangd. ccls fails with LLVM 23.
+                  c.lsp.enable = false;
+                  # The Darwin LLDB build requires codesign outside the Nix sandbox.
+                  c.debugger = pkgs.lib.mkIf pkgs.stdenv.hostPlatform.isDarwin null;
                   nix.enable = true;
 
                   rust = {
