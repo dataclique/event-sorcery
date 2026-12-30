@@ -565,6 +565,68 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn projections_advance_when_transaction_ids_gain_a_digit(pool: PgPool) {
+        let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
+            .await
+            .unwrap();
+
+        let store = StoreBuilder::<Counter, _>::with_backend(backend.clone())
+            .build()
+            .await
+            .unwrap();
+
+        // Give the reader a deterministic decimal boundary without changing stored events.
+        // Even a fresh cluster has passed transaction 100, but not necessarily 1000.
+        sqlx::raw_sql(
+            "CREATE SCHEMA replay;
+             CREATE VIEW replay.events AS
+             SELECT CASE WHEN id <= 3 THEN '99'::xid8 ELSE '100'::xid8 END AS txid,
+                    id, aggregate_type, aggregate_id, sequence, event_type, event_version,
+                    payload, metadata FROM public.events",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", "replay")]);
+
+        let mut adapter = ProjectionAdapter::new(
+            &backend,
+            Table("totals_projection"),
+            ProjectionId::generate(),
+            NonZeroU64::MIN,
+            TotalPayload::default(),
+            NonZeroUsize::MIN,
+        );
+
+        adapter.pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+        create_totals_table(&adapter.pool).await;
+
+        let id = "counter".to_owned();
+        store.send(&id, 10).await.unwrap();
+        store.send(&id, 5).await.unwrap();
+        let first = adapter.catch_up().await.unwrap();
+        assert_eq!(
+            first.state.checkpoint.unwrap().into_storage(),
+            Some((99, 3))
+        );
+        assert_eq!(first.state.payload, json!({"total": 15}));
+
+        store.send(&id, 7).await.unwrap();
+        let second = adapter.catch_up().await.unwrap();
+        assert_eq!(
+            second.state.checkpoint.unwrap().into_storage(),
+            Some((100, 4))
+        );
+        assert_eq!(second.state.payload, json!({"total": 22}));
+        assert_eq!(adapter.catch_up().await.unwrap(), second);
+        assert_eq!(adapter.rebuild().await.unwrap().state, second.state);
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn adapter_qualifies_checkpoint_table_with_storage_schema(pool: PgPool) {
         let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
             .await

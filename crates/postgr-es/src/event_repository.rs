@@ -144,13 +144,14 @@ impl PostgresEventRepository {
         )
     }
 
-    /// Returns the highest globally visible event position below `pg_snapshot_xmin`.
+    /// Returns the greatest numeric `(txid, id)` below `pg_snapshot_xmin`, or `None`
+    /// when no event is visible. The order matches [`Self::read_events`].
     pub async fn event_head(&self) -> Result<Option<EventPosition>, sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
         let schema = storage_schema(&mut connection).await?;
         let events_table = storage_table(&schema, "events");
         let row: Option<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT txid::text, id FROM {events_table}
+            "SELECT txid::text AS txid_text, id FROM {events_table}
              WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
              ORDER BY txid DESC, id DESC
              LIMIT 1"
