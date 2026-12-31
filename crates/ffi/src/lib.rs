@@ -835,15 +835,18 @@ pub unsafe extern "C" fn es_job_claim(
                         ));
                     }
                 };
-                reservation.issue(token, claimed.handle, lease_until_ms);
-                (
-                    1,
-                    0,
-                    Some(OpaqueBytes(token.to_vec())),
-                    Some(attempt),
-                    Some(has_prior_execution),
-                    Some(OpaqueBytes(payload)),
-                )
+                if reservation.issue(token, claimed.handle, lease_until_ms) {
+                    (
+                        1,
+                        0,
+                        Some(OpaqueBytes(token.to_vec())),
+                        Some(attempt),
+                        Some(has_prior_execution),
+                        Some(OpaqueBytes(payload)),
+                    )
+                } else {
+                    (1, 2, None, None, None, None)
+                }
             }
             JobClaimResult::Abandoned => {
                 lease.inner.retire_expired_claims(&job_id, now_ms);
@@ -1284,19 +1287,22 @@ struct ClaimReservation<'store> {
 }
 
 impl ClaimReservation<'_> {
-    /// Retains `token` as the job's only settleable claim and consumes the
-    /// reservation.
-    ///
-    /// Infallible by construction: the token is minted before the durable claim
-    /// is taken, so nothing between winning a claim and handing out its token
-    /// can fail and strand the claim.
-    fn issue(mut self, token: ClaimToken, handle: JobClaimHandle, lease_until_ms: i64) {
+    /// Returns false if a replacement claim already reached the registry first.
+    fn issue(mut self, token: ClaimToken, handle: JobClaimHandle, lease_until_ms: i64) -> bool {
         let job_id = handle.job_id();
         let mut registry = self
             .inner
             .claims
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry
+            .retained
+            .values()
+            .any(|existing| existing.handle.supersedes(&handle))
+        {
+            drop(registry);
+            return false;
+        }
         registry.retained.retain(|_, existing| {
             existing.state != ClaimState::Available || existing.handle.job_id() != job_id
         });
@@ -1311,6 +1317,7 @@ impl ClaimReservation<'_> {
         registry.release_reservation();
         drop(registry);
         self.state = ClaimOperationState::Completed;
+        true
     }
 }
 
@@ -4413,6 +4420,51 @@ mod tests {
         );
         assert_eq!(settlement, 0);
         assert!(error.ptr.is_null());
+        assert_eq!(unsafe { es_close(&raw mut store) }, ES_OK);
+    }
+
+    #[test]
+    fn delayed_claim_registration_preserves_the_replacement_token() {
+        let mut store = ptr::null_mut();
+        open_store(&mut store);
+        let job_id = JobId::new().to_string();
+        enqueue_test_job(&mut store, &job_id, 1_000);
+        let first = ClaimToken::try_from(claim_test_job(&mut store, &job_id, 1_000, 0, 0)).unwrap();
+        let Ok(lease) = EsStore::acquire(&raw mut store) else {
+            panic!("open store must be acquirable");
+        };
+        let old = lease
+            .inner
+            .claims
+            .lock()
+            .unwrap()
+            .retained
+            .remove(&first)
+            .unwrap();
+        let delayed = lease.inner.prepare_claim(1_000).unwrap();
+        let current = claim_test_job(&mut store, &job_id, 31_001, 0, 1);
+        assert!(!delayed.issue(first, old.handle, old.lease_until_ms));
+        assert_eq!(lease.inner.claims.lock().unwrap().reservations, 0);
+        drop(lease);
+
+        let mut encoded = encode_request(&(1_u8, OpaqueBytes(current)));
+        let ack = caller_buffer(&mut encoded);
+        let mut settlement = u8::MAX;
+        let mut error = empty_buffer();
+        assert_eq!(
+            // SAFETY: The open store and encoded request outlive the call; outputs are disjoint and writable.
+            unsafe {
+                es_job_ack(
+                    &raw mut store,
+                    &raw const ack,
+                    &raw mut settlement,
+                    &raw mut error,
+                )
+            },
+            ES_OK
+        );
+        assert_eq!(settlement, 0);
+        // SAFETY: The store slot is live, exclusively owned and all leases have been released.
         assert_eq!(unsafe { es_close(&raw mut store) }, ES_OK);
     }
 
