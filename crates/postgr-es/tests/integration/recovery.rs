@@ -190,13 +190,13 @@ async fn independent_runtimes_share_one_dispatch(pool: PgPool) {
     };
 
     let report = Report(JobId::new());
-    let (left_result, right_result, ()) = timeout(Duration::from_secs(10), async {
+    let (left_result, right_result, ()) = Box::pin(timeout(Duration::from_secs(10), async {
         tokio::join!(
             left.dispatch(1, report.clone()),
             right.dispatch(1, report),
             unblock
         )
-    })
+    }))
     .await
     .expect("both runtimes must contend for the same absent job and finish dispatch");
 
