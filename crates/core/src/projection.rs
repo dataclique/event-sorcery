@@ -1016,7 +1016,7 @@ mod tests {
     async fn first_event_after_restart_extends_saved_zero_instead_of_genesis() {
         let store = crate::TestStore::<Counter>::new();
         let id = "a".to_owned();
-        store.send(&id, ()).await.unwrap();
+        store.send(&id, vec![3]).await.unwrap();
         let events = store.history(&id).await;
         let saved = PublishedRow {
             version: WriteVersion(NonZeroU64::MIN),
