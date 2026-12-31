@@ -440,7 +440,7 @@ mod tests {
         for (total, amount) in [(i64::MAX, 1), (i64::MIN, -1)] {
             let event = event_sorcery::OneOf::Here(("id".to_owned(), CounterEvent::Added(amount)));
             assert!(matches!(
-                TotalProjection.apply(TotalPayload { total }, event),
+                TotalPayload { total }.apply(event),
                 Err(CounterError)
             ));
         }
