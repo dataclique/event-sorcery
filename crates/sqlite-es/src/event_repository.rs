@@ -434,6 +434,9 @@ where
 /// Pages release the pool connection before waiting on the consumer. The initial
 /// row count and last inserted event bound the replay. Compaction that removes
 /// unread history interrupts replay instead of silently shortening it.
+/// For all-stream replay, each page recounts the bounded history to detect
+/// compaction across streams. This can make total scan work quadratic in the
+/// event count. Pass an aggregate ID when only one stream is needed.
 /// Conversion happens before the transform, which can apply ordered upcasters.
 pub fn replay_events<EventRow>(
     pool: &SqlitePool,
