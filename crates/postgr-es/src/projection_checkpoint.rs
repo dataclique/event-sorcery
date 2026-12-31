@@ -421,8 +421,30 @@ mod tests {
     }
 
     #[derive(Clone, Debug, Serialize, Deserialize, thiserror::Error)]
-    #[error("counter error")]
+    #[error("counter overflow")]
     struct CounterError;
+
+    #[test]
+    fn counter_rejects_overflow_in_both_directions() {
+        for (total, amount) in [(i64::MAX, 1), (i64::MIN, -1)] {
+            let event = CounterEvent::Added(amount);
+            assert!(matches!(
+                Counter::evolve(&Counter(total), &event),
+                Err(CounterError)
+            ));
+        }
+    }
+
+    #[test]
+    fn projection_rejects_overflow_in_both_directions() {
+        for (total, amount) in [(i64::MAX, 1), (i64::MIN, -1)] {
+            let event = event_sorcery::OneOf::Here(("id".to_owned(), CounterEvent::Added(amount)));
+            assert!(matches!(
+                TotalProjection.apply(TotalPayload { total }, event),
+                Err(CounterError)
+            ));
+        }
+    }
 
     impl EventSourced for Counter {
         type Id = String;
@@ -445,7 +467,9 @@ mod tests {
 
         fn evolve(entity: &Self, event: &Self::Event) -> Result<Option<Self>, Self::Error> {
             let CounterEvent::Added(amount) = *event;
-            Ok(Some(Self(entity.0 + amount)))
+            Ok(Some(Self(
+                entity.0.checked_add(amount).ok_or(CounterError)?,
+            )))
         }
 
         fn initialize(command: Self::Command) -> Result<Effect<Self>, Self::Error> {
@@ -475,7 +499,7 @@ mod tests {
         ) -> Result<Self, Self::Error> {
             let mut current = self;
             let (_, CounterEvent::Added(amount)) = event.into_inner();
-            current.total += amount;
+            current.total = current.total.checked_add(amount).ok_or(CounterError)?;
             Ok(current)
         }
     }

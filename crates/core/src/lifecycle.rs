@@ -443,8 +443,24 @@ pub(super) mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-    #[error("domain error")]
-    pub(crate) struct CounterError;
+    /// Domain failures exercised by the lifecycle fixture.
+    pub(crate) enum CounterError {
+        /// The fixture rejected a command or broken event.
+        #[error("domain error")]
+        Rejected,
+        /// The increment exceeds the counter range.
+        #[error("counter overflow")]
+        Overflow,
+    }
+
+    #[test]
+    fn counter_rejects_increment_overflow() {
+        let counter = Counter { value: u32::MAX };
+        assert!(matches!(
+            Counter::evolve(&counter, &CounterEvent::Incremented),
+            Err(CounterError::Overflow)
+        ));
+    }
 
     pub(crate) enum CounterCommand {
         Create {
@@ -482,10 +498,10 @@ pub(super) mod tests {
         fn evolve(entity: &Self, event: &CounterEvent) -> Result<Option<Self>, CounterError> {
             use CounterEvent::*;
             match event {
-                Broken => Err(CounterError),
+                Broken => Err(CounterError::Rejected),
                 Created { .. } | Invalid => Ok(None),
                 Incremented => Ok(Some(Self {
-                    value: entity.value + 1,
+                    value: entity.value.checked_add(1).ok_or(CounterError::Overflow)?,
                 })),
             }
         }
@@ -499,7 +515,7 @@ pub(super) mod tests {
                     CounterEvent::Created { initial: 1 },
                     crate::JobIntent::new(|_| unreachable!("only resolved at commit")),
                 ))),
-                Fail => Err(CounterError),
+                Fail => Err(CounterError::Rejected),
                 BrokenBatch => Ok(Effect::Events(vec![
                     CounterEvent::Incremented,
                     CounterEvent::Incremented,
@@ -511,7 +527,7 @@ pub(super) mod tests {
             match command {
                 CounterCommand::Create { .. } => uneventful(),
                 CounterCommand::Increment => Ok(Effect::Events(vec![CounterEvent::Incremented])),
-                CounterCommand::Dispatch | CounterCommand::Fail => Err(CounterError),
+                CounterCommand::Dispatch | CounterCommand::Fail => Err(CounterError::Rejected),
                 CounterCommand::BrokenBatch => Ok(Effect::Events(vec![
                     CounterEvent::Invalid,
                     CounterEvent::Incremented,
@@ -532,7 +548,7 @@ pub(super) mod tests {
         let counter = Counter::originate(&events[0]).unwrap();
         assert!(matches!(
             counter.transition(CounterCommand::Fail),
-            Err(CounterError)
+            Err(CounterError::Rejected)
         ));
     }
 
@@ -628,7 +644,7 @@ pub(super) mod tests {
 
         match lifecycle {
             Lifecycle::Failed {
-                error: LifecycleError::Apply(CounterError),
+                error: LifecycleError::Apply(CounterError::Rejected),
                 last_valid_entity: Some(last),
             } => assert_eq!(*last, Counter { value: 5 }),
             other => panic!("expected Failed with Apply, got {other:?}"),
@@ -737,7 +753,10 @@ pub(super) mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, LifecycleError::Apply(CounterError)));
+        assert!(matches!(
+            error,
+            LifecycleError::Apply(CounterError::Rejected)
+        ));
         // Error paths must also leave `self` at its pre-command state.
         assert!(matches!(lifecycle, Lifecycle::Live(Counter { value: 0 })));
     }
