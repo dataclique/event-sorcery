@@ -7,9 +7,11 @@ use cqrs_es::persist::SerializedEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
+use event_sorcery::projection::{ReplayDriver, ReplayStep, RowFence};
 use event_sorcery::{
-    DecodeError, Dependent, EntityList, HasEntity, Projection, StreamIdentity, deps,
+    DecodeError, Dependent, EntityList, HasEntity, Never, Projection, StreamIdentity, deps,
 };
 
 use aggregates::{Badge, BadgeAwarded, BadgeId, Member, MemberId, MemberRegistered};
@@ -136,8 +138,18 @@ fn checkpoint_restores_the_configured_directory_before_the_first_event() {
         badge_label: "mentor".into(),
     });
 
-    let stored = serde_json::to_value(&genesis).unwrap();
-    let restored: BadgeDirectory = serde_json::from_value(stored).unwrap();
+    let mut driver =
+        ReplayDriver::rebuild::<Never, Never>(None, None, &genesis, &[], NonZeroUsize::MIN)
+            .unwrap();
+
+    let ReplayStep::Publish { fence, candidate } = driver.next_step::<Never, Never>().unwrap()
+    else {
+        panic!("empty history must publish the configured directory without reading a page");
+    };
+
+    assert_eq!(fence, RowFence::Absent);
+    assert_eq!(candidate.checkpoint, None);
+    let restored: BadgeDirectory = serde_json::from_value(candidate.payload).unwrap();
     assert_eq!(restored, genesis);
 
     let directory = restored
