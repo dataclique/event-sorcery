@@ -1572,12 +1572,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let query = ViewQuery { view: view.clone() };
-        let batch = [3, 4].map(|sequence| EventEnvelope {
-            aggregate_id: id.clone(),
-            sequence,
-            payload: CounterEvent::Incremented,
-            metadata: HashMap::new(),
-        });
+        let store = crate::TestStore::<Counter>::new();
+        for _ in 0..4 {
+            store.send(&id, ()).await.unwrap();
+        }
+        // Skip the creation and first increment so dispatch sees a gap after version one.
+        let batch = store.envelopes(&id).await.split_off(2);
 
         let started_at = tokio::time::Instant::now();
         query.dispatch(&id, &batch).await;
@@ -1918,12 +1918,12 @@ pub(crate) mod tests {
             }
         }
 
-        fn initialize(_command: ()) -> Result<Effect<Self>, Self::Error> {
-            uneventful()
+        fn initialize((): ()) -> Result<Effect<Self>, Self::Error> {
+            Ok(Effect::Events(vec![CounterEvent::Created { initial: 0 }]))
         }
 
-        fn transition(&self, _command: ()) -> Result<Effect<Self>, Self::Error> {
-            uneventful()
+        fn transition(&self, (): ()) -> Result<Effect<Self>, Self::Error> {
+            Ok(Effect::Events(vec![CounterEvent::Incremented]))
         }
     }
 }

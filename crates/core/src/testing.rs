@@ -345,12 +345,19 @@ impl<Entity: EventSourced> TestStore<Entity> {
 }
 
 impl<Entity: EventSourced> TestStore<Entity> {
+    /// Read the envelopes assigned by the framework for dispatch and view tests.
+    #[cfg(test)]
+    pub(crate) async fn envelopes(
+        &self,
+        id: &Entity::Id,
+    ) -> Vec<cqrs_es::EventEnvelope<Lifecycle<Entity>>> {
+        self.mem_store.load_events(&id.to_string()).await.unwrap()
+    }
+
     #[cfg(test)]
     pub(crate) async fn history(&self, id: &Entity::Id) -> Vec<cqrs_es::persist::SerializedEvent> {
-        self.mem_store
-            .load_events(&id.to_string())
+        self.envelopes(id)
             .await
-            .unwrap()
             .iter()
             .map(|event| cqrs_es::persist::SerializedEvent::try_from(event).unwrap())
             .collect()

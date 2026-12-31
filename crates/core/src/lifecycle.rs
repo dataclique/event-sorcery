@@ -407,7 +407,6 @@ pub(super) mod tests {
     use cqrs_es::event_sink::EventSink;
     use cqrs_es::{Aggregate, DomainEvent, EventEnvelope, View};
     use serde::{Deserialize, Serialize};
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -780,15 +779,20 @@ pub(super) mod tests {
         assert!(matches!(error, LifecycleError::EventCantOriginate { .. }));
     }
 
-    #[test]
-    fn view_update_applies_event_to_lifecycle() {
+    async fn creation(initial: u32) -> EventEnvelope<Lifecycle<Counter>> {
+        let store = crate::TestStore::<Counter>::new();
+        let id = "counter-1".to_owned();
+        store
+            .send(&id, CounterCommand::Create { initial })
+            .await
+            .unwrap();
+        store.envelopes(&id).await.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn view_update_applies_event_to_lifecycle() {
         let mut lifecycle = Lifecycle::<Counter>::default();
-        let envelope = EventEnvelope {
-            aggregate_id: "test".to_string(),
-            sequence: 1,
-            payload: CounterEvent::Created { initial: 7 },
-            metadata: HashMap::new(),
-        };
+        let envelope = creation(7).await;
 
         lifecycle.update(&envelope);
 
@@ -830,12 +834,7 @@ pub(super) mod tests {
         let bridge = ReactorBridge {
             reactor: Arc::clone(&reactor),
         };
-        let envelope: EventEnvelope<Lifecycle<Counter>> = EventEnvelope {
-            aggregate_id: "counter-1".to_string(),
-            sequence: 1,
-            payload: CounterEvent::Created { initial: 1 },
-            metadata: HashMap::new(),
-        };
+        let envelope = creation(1).await;
 
         bridge.dispatch("counter-1", &[envelope]).await;
 
@@ -883,16 +882,10 @@ pub(super) mod tests {
         let bridge = ReactorBridge {
             reactor: Arc::clone(&reactor),
         };
-        let invalid: EventEnvelope<Lifecycle<Counter>> = EventEnvelope {
-            aggregate_id: "counter-1".to_string(),
+        let valid = creation(2).await;
+        let invalid = EventEnvelope {
             sequence: 0,
-            payload: CounterEvent::Created { initial: 1 },
-            metadata: HashMap::new(),
-        };
-        let valid = EventEnvelope {
-            sequence: 1,
-            payload: CounterEvent::Created { initial: 2 },
-            ..invalid.clone()
+            ..creation(1).await
         };
         bridge.dispatch("counter-1", &[invalid, valid]).await;
         assert_eq!(
