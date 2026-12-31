@@ -148,10 +148,12 @@ where
         )?;
     }
 
-    sqlx::query("DELETE FROM snapshots WHERE aggregate_type = ?1")
-        .bind(aggregate_type)
-        .execute(&mut *transaction)
-        .await?;
+    sqlx::query!(
+        "DELETE FROM snapshots WHERE aggregate_type = ?1",
+        aggregate_type
+    )
+    .execute(&mut *transaction)
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -161,20 +163,20 @@ pub(crate) async fn snapshot_histories(
     aggregate_type: &str,
     aggregate_id: Option<&str>,
 ) -> Result<Vec<SnapshotHistory>, sqlx::Error> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT s.aggregate_id, s.last_sequence,
-                (SELECT COUNT(*) FROM events e
-                 WHERE e.aggregate_type = s.aggregate_type
-                   AND e.aggregate_id = s.aggregate_id
-                   AND e.sequence BETWEEN 1 AND s.last_sequence)
-         FROM snapshots s
-         WHERE s.aggregate_type = ?1 AND (?2 IS NULL OR s.aggregate_id = ?2)",
+    sqlx::query_as!(
+        SnapshotHistory,
+        r#"SELECT s.aggregate_id, s.last_sequence AS covered_sequence,
+                  (SELECT COUNT(*) FROM events e
+                   WHERE e.aggregate_type = s.aggregate_type
+                     AND e.aggregate_id = s.aggregate_id
+                     AND e.sequence BETWEEN 1 AND s.last_sequence) AS "retained_events!: i64"
+           FROM snapshots s
+           WHERE s.aggregate_type = ?1 AND (?2 IS NULL OR s.aggregate_id = ?2)"#,
+        aggregate_type,
+        aggregate_id,
     )
-    .bind(aggregate_type)
-    .bind(aggregate_id)
     .fetch_all(connection)
-    .await?;
-    Ok(rows.into_iter().map(SnapshotHistory::from).collect())
+    .await
 }
 
 /// Deletes the snapshot for one stream, without changing its events.

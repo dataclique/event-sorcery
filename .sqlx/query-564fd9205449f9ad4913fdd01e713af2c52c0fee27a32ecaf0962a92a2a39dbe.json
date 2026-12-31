@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.aggregate_id, s.last_sequence AS covered_sequence,\n                  (SELECT COUNT(*) FROM events e\n                   WHERE e.aggregate_type = s.aggregate_type\n                     AND e.aggregate_id = s.aggregate_id\n                     AND e.sequence BETWEEN 1 AND s.last_sequence) AS \"retained_events!: i64\"\n           FROM snapshots s\n           WHERE s.aggregate_type = ?1 AND (?2 IS NULL OR s.aggregate_id = ?2)",
+  "describe": {
+    "columns": [
+      {
+        "name": "aggregate_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "aggregate_id"
+          }
+        }
+      },
+      {
+        "name": "covered_sequence",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "last_sequence"
+          }
+        }
+      },
+      {
+        "name": "retained_events!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "564fd9205449f9ad4913fdd01e713af2c52c0fee27a32ecaf0962a92a2a39dbe"
+}
