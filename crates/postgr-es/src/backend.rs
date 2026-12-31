@@ -1680,29 +1680,39 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let before = projected_state(&pool).await;
-        sqlx::query(
-            "ALTER TABLE events ADD CONSTRAINT reject_projected_registration CHECK (
-                aggregate_type <> 'SchemaRegistry' OR sequence = 1
-             )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        // Let recovery read history and rebuild the view, but block the registry append.
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE events IN SHARE MODE")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+
+        let writer = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                pool.connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("lock_timeout", "250ms")]),
+            )
+            .await
+            .unwrap();
+
         let result =
             StoreBuilder::<ProjectedNote<2>, PostgresBackend>::with_backend(PostgresBackend {
-                pool: pool.clone(),
+                pool: writer,
             })
             .build()
             .await;
         let Err(error) = result else {
             panic!("registry rejection must prevent projected startup");
         };
-        assert!(matches!(error, ReconcileError::Aggregate { .. }));
+        gate.rollback().await.unwrap();
+        assert!(
+            matches!(error, ReconcileError::Aggregate { .. }),
+            "{error:?}"
+        );
         assert_eq!(projected_state(&pool).await, before);
-        sqlx::query("ALTER TABLE events DROP CONSTRAINT reject_projected_registration")
-            .execute(&pool)
-            .await
-            .unwrap();
         let (_, projection) =
             StoreBuilder::<ProjectedNote<2>, PostgresBackend>::with_backend(PostgresBackend {
                 pool,

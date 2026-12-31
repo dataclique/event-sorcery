@@ -3654,93 +3654,104 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn queue_reconstructs_retried_deferred_and_terminal_jobs(pool: PgPool) {
-        MIGRATOR.run(&pool).await.unwrap();
-        let repository = PostgresEventRepository { pool: pool.clone() };
+        use Outcome::{DeferAfterRetry, Reject, Retry, Succeed};
+
+        enum Outcome {
+            Retry,
+            DeferAfterRetry,
+            Succeed,
+            Reject,
+        }
+
         let backend = PostgresBackend::bootstrap(pool.clone(), &MIGRATOR)
             .await
             .unwrap();
 
+        let runtime = JobRuntime::build(backend.clone()).await.unwrap();
         let run_at = 1_700_000_000_000_i64;
-        let retry_at = run_at + 30_000;
-        let defer_at = retry_at + 60_000;
-        let retry = json!({"RetryScheduled": {
-            "run_at": retry_at, "attempt": 1, "error": "temporary"
-        }});
+        let retry_at = 1_700_000_030_000_i64;
+        let defer_at = 1_700_000_090_000_i64;
         let mut jobs = Vec::new();
-        for (outcomes, expected) in [
+        for (outcome, expected) in [
             (
-                vec![("JobRetryScheduled", retry.clone())],
+                Retry,
                 json!({"Pending": {
                     "kind": "standalone", "payload": {"value": "original"},
                     "run_at": retry_at, "attempt": 1, "claims": 1
                 }}),
             ),
             (
-                vec![
-                    ("JobRetryScheduled", retry),
-                    (
-                        "JobRescheduled",
-                        json!({"Rescheduled": {"run_at": defer_at}}),
-                    ),
-                ],
+                DeferAfterRetry,
                 json!({"Pending": {
                     "kind": "standalone", "payload": {"value": "original"},
                     "run_at": defer_at, "attempt": 1, "claims": 0
                 }}),
             ),
+            (Succeed, json!({"Done": {"kind": "standalone"}})),
             (
-                vec![("JobSucceeded", json!("Succeeded"))],
-                json!({"Done": {"kind": "standalone"}}),
-            ),
-            (
-                vec![(
-                    "JobDead",
-                    json!({"Dead": {"reason": "Rejected", "error": "terminal"}}),
-                )],
+                Reject,
                 json!({"Dead": {"kind": "standalone", "reason": "Rejected"}}),
             ),
         ] {
             let job_id = JobId::new();
-            repository
-                .enqueue(pending_job(
+            runtime
+                .enqueue_raw(
                     job_id.clone(),
-                    "standalone",
-                    json!({"value": "original"}),
+                    JobKind::new("standalone"),
+                    json!({"value":"original"}),
                     run_at,
-                ))
+                )
                 .await
                 .unwrap();
-            let mut events = Vec::new();
-            for (index, (event_type, payload)) in outcomes.into_iter().enumerate() {
-                let sequence = 2 + 2 * index;
-                let claim = json!({"Claimed": {
-                    "worker": "worker:01HF7YAT000000000000000001",
-                    "claim_id": format!("01HF7YAT00000000000000000{}", index + 2),
-                    "lease_until": defer_at + 10_000
-                }});
-                for (sequence, event_type, payload) in [
-                    (sequence, "JobClaimed", claim),
-                    (sequence + 1, event_type, payload),
-                ] {
-                    events.push(SerializedEvent {
-                        aggregate_id: job_id.to_string(),
-                        sequence,
-                        aggregate_type: "job".to_string(),
-                        event_type: event_type.to_string(),
-                        event_version: "1.0".to_string(),
-                        payload,
-                        metadata: json!({}),
-                    });
+
+            let claim = async |at| {
+                let result = runtime
+                    .claim_job(job_id.clone(), WorkerName::new("worker"), at, 10_000, 10)
+                    .await
+                    .unwrap();
+
+                let JobClaimResult::Claimed(job) = result else {
+                    panic!("expected a claim at {at}, got {result:?}");
+                };
+
+                job.handle
+            };
+
+            let handle = claim(run_at).await;
+            let settlement = match outcome {
+                Retry | DeferAfterRetry => {
+                    runtime
+                        .retry_job(handle, retry_at, "temporary".into())
+                        .await
                 }
+                Succeed => runtime.acknowledge_job(handle).await,
+                Reject => {
+                    runtime
+                        .dead_letter_job(
+                            handle,
+                            event_sorcery::DeadReason::Rejected,
+                            "terminal".into(),
+                        )
+                        .await
+                }
+            };
+
+            assert_eq!(settlement.unwrap(), JobSettlementResult::Applied);
+            if matches!(outcome, DeferAfterRetry) {
+                let deferred = runtime
+                    .defer_job(claim(retry_at).await, defer_at)
+                    .await
+                    .unwrap();
+
+                assert_eq!(deferred, JobSettlementResult::Applied);
             }
-            let checkpoint = i64::try_from(events.len()).unwrap() + 1;
-            let mut transaction = pool.begin().await.unwrap();
-            repository
-                .official()
-                .append_serialized_events_in(&mut transaction, "job", &events)
-                .await
-                .unwrap();
-            transaction.commit().await.unwrap();
+
+            // Enqueue, claim and settle, plus a second claim and deferral for the retry.
+            let checkpoint = match outcome {
+                DeferAfterRetry => 5,
+                Retry | Succeed | Reject => 3,
+            };
+
             jobs.push((job_id, checkpoint, expected));
         }
 
