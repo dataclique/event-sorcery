@@ -1,6 +1,7 @@
 module StoreSpec (spec) where
 
-import Data.Bits (shiftL, shiftR)
+import Control.Exception (bracket)
+import Data.Bits (finiteBitSize, shiftL, shiftR, (.|.))
 import Data.ByteString qualified as ByteString
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text.Encoding qualified as Text
@@ -47,23 +48,48 @@ import Prelude (
   Int,
   Maybe (..),
   Show,
+  div,
   error,
   fmap,
+  fromInteger,
   fromIntegral,
-  length,
+  maxBound,
+  minBound,
   otherwise,
   pure,
+  toInteger,
   ($),
   (+),
+  (-),
+  (<),
   (==),
+  (>),
+  (||),
  )
 
 
 spec :: Spec
-spec = it "executes typed commands against the shared engine" $ do
-  opened <- openStore (OpenOptions "sqlite::memory:" 5000 1 1)
+spec = do
+  it "round trips signed event amounts without truncation" $ do
+    let roundTrip amount = decodeEvent @Account (encodeEvent @Account (FundsDeposited amount))
+    roundTrip 256 `shouldBe` Right (FundsDeposited 256)
+    roundTrip minBound `shouldBe` Right (FundsDeposited minBound)
+    roundTrip maxBound `shouldBe` Right (FundsDeposited maxBound)
+    decodeEvent @Account (ByteString.pack [1, 42])
+      `shouldBe` Left invalidEventEncoding
+  it "rejects balance overflow in either direction" $ do
+    evolve (Account maxBound) (FundsDeposited 1) `shouldBe` Left BalanceOverflow
+    evolve (Account minBound) (FundsDeposited (-1)) `shouldBe` Left BalanceOverflow
+  sharedEngineSpec
 
-  case opened of
+
+sharedEngineSpec :: Spec
+sharedEngineSpec = it "executes typed commands against the shared engine" $ do
+  let release (Left _) = pure ()
+      release (Right engine) = do
+        closed <- closeStore engine
+        closed `shouldBe` Right ()
+  bracket (openStore (OpenOptions "sqlite::memory:" 5000 1 1)) release $ \case
     Left _ -> expectationFailure "failed to open the shared engine"
     Right engine -> do
       let store = mkStore engine (pure jobIdentifier)
@@ -118,9 +144,6 @@ spec = it "executes typed commands against the shared engine" $ do
       discarded `shouldBe` Right ()
       recovered `shouldBe` Right (Just (Account 22))
 
-      closed <- closeStore engine
-      closed `shouldBe` Right ()
-
 
 newtype Account = Account Int
   deriving stock (Eq, Show)
@@ -141,6 +164,7 @@ data AccountEvent
   = AccountOpened Int
   | FundsDeposited Int
   | WelcomeRequested JobId
+  deriving stock (Eq, Show)
 
 
 data AccountCommandError = AlreadyOpen
@@ -150,6 +174,7 @@ data AccountCommandError = AlreadyOpen
 data AccountApplyError
   = AccountAlreadyOpened
   | DepositBeforeOpen
+  | BalanceOverflow
   deriving stock (Eq, Show)
 
 
@@ -189,9 +214,9 @@ instance EventSourced Account where
   eventVersion _ = EventVersion "1"
   schemaVersion _ = SchemaVersion 1
   encodeEvent (AccountOpened amount) =
-    ByteString.pack [0, fromIntegral amount]
+    ByteString.cons 0 (encodeSnapshot (Account amount))
   encodeEvent (FundsDeposited amount) =
-    ByteString.pack [1, fromIntegral amount]
+    ByteString.cons 1 (encodeSnapshot (Account amount))
   encodeEvent (WelcomeRequested identifier) =
     ByteString.cons 2 (Text.encodeUtf8 (jobIdText identifier))
   decodeEvent bytes = case ByteString.uncons bytes of
@@ -208,8 +233,12 @@ instance EventSourced Account where
   originate (AccountOpened amount) = Right (Account amount)
   originate _ = Left DepositBeforeOpen
   evolve _ (AccountOpened _) = Left AccountAlreadyOpened
-  evolve (Account balance) (FundsDeposited amount) =
-    Right (Account (balance + amount))
+  evolve (Account balance) (FundsDeposited amount)
+    | total < toInteger (minBound :: Int) || total > toInteger (maxBound :: Int) =
+        Left BalanceOverflow
+    | otherwise = Right (Account (fromInteger total))
+    where
+      total = toInteger balance + toInteger amount
   evolve account (WelcomeRequested _) = Right account
   initialize (OpenAccount amount) = Right (Events (AccountOpened amount :| []))
   initialize _ = Left AlreadyOpen
@@ -222,11 +251,11 @@ instance EventSourced Account where
 
 -- | Bit offsets of the big-endian snapshot balance, most significant first.
 snapshotByteOffsets :: [Int]
-snapshotByteOffsets = [56, 48, 40, 32, 24, 16, 8, 0]
+snapshotByteOffsets = [finiteBitSize (0 :: Int) - 8, finiteBitSize (0 :: Int) - 16 .. 0]
 
 
 snapshotByteWidth :: Int
-snapshotByteWidth = length snapshotByteOffsets
+snapshotByteWidth = finiteBitSize (0 :: Int) `div` 8
 
 
 balanceByte :: Int -> Int -> Word8
@@ -234,16 +263,16 @@ balanceByte balance offset = fromIntegral (shiftR balance offset)
 
 
 appendBalanceByte :: Int -> Word8 -> Int
-appendBalanceByte accumulated byte = shiftL accumulated 8 + fromIntegral byte
+appendBalanceByte accumulated byte = shiftL accumulated 8 .|. fromIntegral byte
 
 
 decodeAmount
   :: (Int -> AccountEvent)
   -> ByteString.ByteString
   -> Either DecodeCause AccountEvent
-decodeAmount constructor bytes = case ByteString.unpack bytes of
-  [amount] -> Right (constructor (fromIntegral amount))
-  _ -> Left invalidEventEncoding
+decodeAmount constructor bytes = case decodeSnapshot @Account bytes of
+  Right (Account amount) -> Right (constructor amount)
+  Left _ -> Left invalidEventEncoding
 
 
 decodeWelcome :: ByteString.ByteString -> Either DecodeCause AccountEvent
