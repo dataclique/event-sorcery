@@ -18,7 +18,7 @@ sqlx = { workspace = true, features = [
   "tls-rustls",
 ] }
 thiserror.workspace = true
-tokio = { version = "1.52.3", features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 
 event-sorcery.workspace = true
@@ -31,7 +31,7 @@ workspace = true
 apalis-core.workspace = true
 chrono = "0.4.45"
 criterion = { version = "0.8.2", features = ["async_tokio"] }
-tokio = { version = "1.52.3", features = [
+tokio = { workspace = true, features = [
   "macros",
   "rt-multi-thread",
   "test-util",
