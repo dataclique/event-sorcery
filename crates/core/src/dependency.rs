@@ -538,7 +538,7 @@ macro_rules! deps {
 macro_rules! register_entities {
     // Single entity: blanket `HasEntity<E> for Cons<E, Nil>`
     // covers this case, so no macro-generated impl needed.
-    ($single:ty) => {};
+    ($single:ty $(,)?) => {};
 
     // Multiple entities: generate HasEntity impls.
     ($($entity:ty),+ $(,)?) => {
@@ -696,6 +696,8 @@ mod tests {
         }
     }
 
+    // A singleton with a trailing comma must still use the blanket implementation.
+    crate::register_entities!(Alpha,);
     crate::register_entities!(Alpha, Beta);
 
     type TwoEntityList = deps![Alpha, Beta];
