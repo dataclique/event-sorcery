@@ -725,7 +725,7 @@ mod tests {
         let rebuild = ReplayDriver::rebuild::<Never, Never>(
             Some(ahead),
             Some(pos(3)),
-            &SumProjection,
+            &SumProjection(0),
             &upcasters,
             limit,
         );
