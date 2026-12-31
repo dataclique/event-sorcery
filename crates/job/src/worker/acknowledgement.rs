@@ -21,7 +21,7 @@ use event_sorcery_core::{LifecycleError, SendError, Store};
 
 use super::{Clock, Job, JobScheduleError, WorkerConfig};
 use crate::job::{
-    DeadReason, FailureDetail, JobContext, JobFailure, JobId, JobOutcome, Route, VerdictCodecError,
+    DeadReason, FailureDetail, JobContext, JobFailure, JobId, JobOutcome, Route, UnencodedVerdict,
 };
 use crate::lifecycle::{JobCommand, JobError, JobState};
 use crate::{LeaseRenewal, PersistenceBackend, WorkerSettlementError};
@@ -153,10 +153,7 @@ where
             let plan = ack_plan::<J>(&result);
 
             let settlement = if lost.load(Ordering::Relaxed) {
-                warn!(
-                    job_id = %ctx.job_id,
-                    "lease lost during execution; re-claimer owns the outcome"
-                );
+                report_lost_claim(&ctx, &plan);
                 Ok(())
             } else {
                 ack(&jobs, &config, &clock, &ctx, plan).await
@@ -170,6 +167,31 @@ where
         }
         .boxed()
     }
+}
+
+fn report_lost_claim(ctx: &JobContext, plan: &AckPlan) {
+    use crate::job::Verdict::{Exhausted, Rejected, Success};
+    use AckPlan::{Deferred, Failed};
+    use Route::{Delivery, Entity, Independent};
+    use SettledOutcome::Unsuccessful;
+
+    let outcome = match ctx.route {
+        Some(Delivery(_)) => SettledOutcome::Delivery,
+        None | Some(Entity | Independent) => match ctx.verdict.get() {
+            Some(Ok(Success(_))) => SettledOutcome::Succeeded,
+            Some(Ok(Rejected(_) | Exhausted { .. })) => Unsuccessful,
+            Some(Err(error)) => match error.as_ref() {
+                UnencodedVerdict::Success(_) => SettledOutcome::Succeeded,
+                UnencodedVerdict::Rejected(_) => Unsuccessful,
+            },
+            None => match plan {
+                AckPlan::Succeeded => SettledOutcome::Succeeded,
+                Deferred(_) | Failed(_) | AckPlan::Rejected(_) => Unsuccessful,
+            },
+        },
+    };
+
+    report_fenced_settlement(&ctx.job_id, outcome);
 }
 
 /// What the worker decided to record for a finished attempt.
@@ -295,7 +317,7 @@ impl From<Elapsed> for SettlementDeadlineElapsed {
 struct VerdictEncodingError {
     job_id: JobId,
     #[source]
-    source: Arc<VerdictCodecError>,
+    source: Arc<UnencodedVerdict>,
 }
 
 /// Sends a fenced [`JobCommand`] and retries within the configured settlement
@@ -575,7 +597,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::job::{ClaimId, JobStatus, Verdict};
+    use crate::job::{ClaimId, JobStatus, Verdict, VerdictCodecError};
 
     #[test]
     fn delivery_failure_keeps_the_claim_fence_and_ignores_the_execution_budget() {
@@ -637,6 +659,117 @@ mod tests {
 
         assert!(matches!(verdict, SettlementVerdict::Fenced));
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn lost_claim_diagnostics_distinguish_execution_from_delivery() {
+        use AckPlan::{Deferred, Succeeded};
+        use Route::{Delivery, Entity, Independent};
+        use Verdict::{Rejected, Success};
+
+        for (route, verdict, plan, level, message) in [
+            (None, None, Succeeded, "ERROR", "DOUBLE-EXECUTION RISK"),
+            (
+                Some(Entity),
+                Some(Rejected(42.into())),
+                Succeeded,
+                "WARN",
+                "settlement fenced",
+            ),
+            (
+                Some(Independent),
+                Some(Success(42.into())),
+                Succeeded,
+                "ERROR",
+                "DOUBLE-EXECUTION RISK",
+            ),
+            (
+                Some(Independent),
+                None,
+                Deferred(Duration::ZERO),
+                "WARN",
+                "settlement fenced",
+            ),
+            (
+                Some(Delivery(Success(42.into()))),
+                None,
+                Succeeded,
+                "WARN",
+                "delivery fenced",
+            ),
+        ] {
+            let ctx = JobContext {
+                job_id: JobId::new(),
+                route,
+                ..JobContext::default()
+            };
+
+            if let Some(verdict) = verdict {
+                ctx.verdict.set(Ok(verdict)).unwrap();
+            }
+            report_lost_claim(&ctx, &plan);
+            logs_assert(|lines| {
+                let field = format!("job_id={}", ctx.job_id);
+                if lines.iter().any(|line| {
+                    line.contains(level) && line.contains(message) && line.contains(&field)
+                }) {
+                    Ok(())
+                } else {
+                    Err(format!("expected {level} {message} for {field}: {lines:?}"))
+                }
+            });
+        }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn lost_claim_preserves_outcome_when_verdict_encoding_fails() {
+        let lossy: Option<Option<u32>> = Some(None);
+        for (outcome, level, message) in [
+            (
+                Ok(JobOutcome::Done(lossy)),
+                "ERROR",
+                "DOUBLE-EXECUTION RISK",
+            ),
+            (
+                Err(JobFailure::Terminal(lossy)),
+                "WARN",
+                "settlement fenced",
+            ),
+        ] {
+            let ctx = JobContext {
+                job_id: JobId::new(),
+                route: Some(Route::Independent),
+                ..JobContext::default()
+            };
+
+            let succeeded = outcome.is_ok();
+            ctx.record(outcome).unwrap();
+            let error = ctx.verdict.get().unwrap().as_ref().unwrap_err();
+            if succeeded {
+                assert!(matches!(
+                    error.as_ref(),
+                    UnencodedVerdict::Success(VerdictCodecError::Lossy)
+                ));
+            } else {
+                assert!(matches!(
+                    error.as_ref(),
+                    UnencodedVerdict::Rejected(VerdictCodecError::Lossy)
+                ));
+            }
+            report_lost_claim(&ctx, &AckPlan::Succeeded);
+            logs_assert(|lines| {
+                let field = format!("job_id={}", ctx.job_id);
+                if lines.iter().any(|line| {
+                    line.contains(level) && line.contains(message) && line.contains(&field)
+                }) {
+                    Ok(())
+                } else {
+                    Err(format!("expected {level} {message} for {field}: {lines:?}"))
+                }
+            });
+        }
     }
 
     #[test]

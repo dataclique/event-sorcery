@@ -191,7 +191,18 @@ pub struct JobContext {
     pub(crate) route: Option<Route>,
     pub(crate) stream: Option<crate::StreamIdentity>,
     /// Handler result passed to the fenced acknowledgement layer.
-    pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<VerdictCodecError>>>>,
+    pub(crate) verdict: Arc<std::sync::OnceLock<Result<Verdict, Arc<UnencodedVerdict>>>>,
+}
+
+/// Preserve the external outcome even when its durable representation is unavailable.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UnencodedVerdict {
+    /// The external operation succeeded before its output failed to encode.
+    #[error(transparent)]
+    Success(VerdictCodecError),
+    /// The external operation rejected the request before its error failed to encode.
+    #[error(transparent)]
+    Rejected(VerdictCodecError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -266,8 +277,12 @@ impl JobContext {
         }
 
         let encoded = match outcome {
-            Ok(Done(output)) => encode(&output).map(Success),
-            Err(Terminal(error)) => encode(&error).map(Rejected),
+            Ok(Done(output)) => encode(&output)
+                .map(Success)
+                .map_err(UnencodedVerdict::Success),
+            Err(Terminal(error)) => encode(&error)
+                .map(Rejected)
+                .map_err(UnencodedVerdict::Rejected),
             Ok(Defer(delay)) => return Ok(Defer(delay)),
             Err(Transient(error)) => return Err(Transient(error)),
         };
@@ -1021,15 +1036,22 @@ mod tests {
             }
         }
 
-        for outcome in [
-            Ok(JobOutcome::Done(Response("ok".to_owned()))),
-            Err(JobFailure::Terminal(Response("rejected".to_owned()))),
-        ] {
-            let ctx = JobContext::default();
-            ctx.record(outcome).unwrap();
-            assert!(matches!(ctx.verdict.get(), Some(Err(error))
-                if matches!(error.as_ref(), VerdictCodecError::Json(source) if source.is_data())));
-        }
+        use UnencodedVerdict::{Rejected, Success};
+        use VerdictCodecError::Json;
+
+        let success = JobContext::default();
+        success
+            .record::<_, ()>(Ok(JobOutcome::Done(Response("ok".to_owned()))))
+            .unwrap();
+        assert!(matches!(success.verdict.get(), Some(Err(error))
+            if matches!(error.as_ref(), Success(Json(source)) if source.is_data())));
+
+        let rejection = JobContext::default();
+        rejection
+            .record::<(), _>(Err(JobFailure::Terminal(Response("rejected".to_owned()))))
+            .unwrap();
+        assert!(matches!(rejection.verdict.get(), Some(Err(error))
+            if matches!(error.as_ref(), Rejected(Json(source)) if source.is_data())));
     }
 
     #[test]
@@ -1039,7 +1061,7 @@ mod tests {
         ctx.record::<_, ()>(Ok(JobOutcome::Done(value))).unwrap();
 
         assert!(matches!(ctx.verdict.get(), Some(Err(error))
-            if matches!(error.as_ref(), VerdictCodecError::Lossy)));
+            if matches!(error.as_ref(), UnencodedVerdict::Success(VerdictCodecError::Lossy))));
     }
 
     #[test]
