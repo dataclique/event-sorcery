@@ -327,7 +327,7 @@ pub unsafe extern "C" fn es_load_stream(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_events.is_null() {
             return Err(AbiError::State("out_events is null"));
         }
@@ -383,7 +383,7 @@ pub unsafe extern "C" fn es_current_version(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_version.is_null() {
             return Err(AbiError::State("out_version is null"));
         }
@@ -421,7 +421,7 @@ pub unsafe extern "C" fn es_commit(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         let (version, aggregate_type, aggregate_id, expected, events): CommitWire =
             decode_validated(request, |wire: &CommitWire| {
                 require_commit_event_count(wire.4.observed)
@@ -449,7 +449,7 @@ pub unsafe extern "C" fn es_commit_with_job(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         let (version, aggregate_type, aggregate_id, expected, events, job): CommitWithJobWire =
             decode_validated(request, |wire: &CommitWithJobWire| {
                 require_commit_event_count(wire.4.observed)
@@ -493,7 +493,7 @@ pub unsafe extern "C" fn es_snapshot_load(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_snapshot.is_null() {
             return Err(AbiError::State("out_snapshot is null"));
         }
@@ -538,7 +538,7 @@ pub unsafe extern "C" fn es_snapshot_store(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_version.is_null() {
             return Err(AbiError::State("out_version is null"));
         }
@@ -583,7 +583,7 @@ pub unsafe extern "C" fn es_snapshot_discard(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         let (version, aggregate_type, aggregate_id): (u8, String, String) = decode(request)?;
         require_version(version)?;
         require_identifier_limit(aggregate_type.len())?;
@@ -621,7 +621,7 @@ pub unsafe extern "C" fn es_schema_reconcile(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_reconciliation.is_null() {
             return Err(AbiError::State("out_reconciliation is null"));
         }
@@ -657,7 +657,7 @@ pub unsafe extern "C" fn es_schema_record(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         let target = decode_schema_target(request)?;
         lease
             .inner
@@ -684,7 +684,7 @@ pub unsafe extern "C" fn es_job_enqueue(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         let (version, job_id, kind, OpaqueBytes(payload), run_at_ms): (
             u8,
             String,
@@ -734,7 +734,7 @@ pub unsafe extern "C" fn es_job_poll(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_jobs.is_null() {
             return Err(AbiError::State("out_jobs is null"));
         }
@@ -826,7 +826,7 @@ fn claim_decoded(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_claim.is_null() {
             return Err(AbiError::State("out_claim is null"));
         }
@@ -928,7 +928,7 @@ pub unsafe extern "C" fn es_job_renew(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_renewal.is_null() {
             return Err(AbiError::State("out_renewal is null"));
         }
@@ -1480,8 +1480,13 @@ struct StoreEntry {
 }
 
 struct StoreLease {
-    store: Arc<EsStore>,
+    // Fields drop in declaration order: release the engine before signalling drain.
     inner: Arc<StoreInner>,
+    call: ActiveCall,
+}
+
+struct ActiveCall {
+    store: Arc<EsStore>,
 }
 
 enum StoreState {
@@ -1696,7 +1701,10 @@ impl EsStore {
             .ok_or(AbiError::State("active call count overflow"))?;
         drop(state);
         drop(registry);
-        Ok(StoreLease { store, inner })
+        Ok(StoreLease {
+            inner,
+            call: ActiveCall { store },
+        })
     }
 
     fn close(&self, role: CloseRole) -> Result<(), AbiError> {
@@ -1764,7 +1772,7 @@ impl EsStore {
     }
 }
 
-impl Drop for StoreLease {
+impl Drop for ActiveCall {
     fn drop(&mut self) {
         let mut state = self
             .store
@@ -1797,12 +1805,14 @@ impl Drop for StoreLease {
 impl StoreLease {
     fn wait_until_closing(&self) {
         let mut state = self
+            .call
             .store
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while matches!(&*state, StoreState::Open { .. }) {
             state = self
+                .call
                 .store
                 .state_changed
                 .wait(state)
@@ -2327,7 +2337,7 @@ fn settle_claim_with<Decoded: DeserializeOwned + Serialize>(
         Ok(lease) => lease,
         Err(error) => return write_error(out_error, error),
     };
-    ffi_call(Some(&lease.store), out_error, || {
+    ffi_call(Some(&lease.call.store), out_error, || {
         if out_settlement.is_null() {
             return Err(AbiError::State("out_settlement is null"));
         }
@@ -3610,7 +3620,7 @@ mod tests {
         let Ok(lease) = EsStore::acquire(&raw mut store) else {
             panic!("open store must be acquirable");
         };
-        lease.store.poisoned.store(true, Ordering::Release);
+        lease.call.store.poisoned.store(true, Ordering::Release);
         drop(lease);
 
         output = EsBuf {
@@ -3741,6 +3751,34 @@ mod tests {
     }
 
     #[test]
+    fn the_last_lease_releases_the_engine_before_signalling_drain() {
+        let mut store = ptr::null_mut();
+        open_store(&mut store);
+        let Ok(lease) = EsStore::acquire(&raw mut store) else {
+            panic!("open store must be acquirable");
+        };
+
+        let owner = Arc::clone(&lease.call.store);
+        let engine = Arc::downgrade(&lease.inner);
+        let state = owner.state.lock().unwrap();
+        let dropping = std::thread::spawn(move || drop(lease));
+        let start = std::time::Instant::now();
+        while engine.strong_count() > 1 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        let before_drain = engine.strong_count();
+        drop(state);
+        dropping.join().unwrap();
+        // SAFETY: The live owner slot belongs to this thread; the lease has been released.
+        assert_eq!(unsafe { es_close(&raw mut store) }, ES_OK);
+        assert_eq!(
+            before_drain, 1,
+            "only the closing owner may retain the engine"
+        );
+        assert_eq!(engine.strong_count(), 0, "close must destroy the engine");
+    }
+
+    #[test]
     fn close_waits_for_acquired_calls_and_concurrent_closers() {
         let mut store = ptr::null_mut();
         open_store(&mut store);
@@ -3757,7 +3795,7 @@ mod tests {
                 first_tx.send(result).unwrap();
             });
             lease.wait_until_closing();
-            let store_for_join = Arc::clone(&lease.store);
+            let store_for_join = Arc::clone(&lease.call.store);
             scope.spawn(move || {
                 let result = unsafe { es_close(owner_address as *mut *mut EsStore) };
                 closed_tx.send(result).unwrap();
@@ -3767,7 +3805,12 @@ mod tests {
             // joiner is provably inside its wait, so the joiner can
             // never race past a completed teardown into the idempotent
             // ES_OK path instead of observing the close outcome.
+            let started = std::time::Instant::now();
             while store_for_join.joiners_waiting.load(Ordering::Acquire) == 0 {
+                if started.elapsed() >= Duration::from_secs(5) {
+                    drop(lease);
+                    panic!("second closer did not register before the deadline");
+                }
                 std::thread::yield_now();
             }
             assert!(matches!(
@@ -3796,7 +3839,11 @@ mod tests {
         let Ok(lease) = EsStore::acquire(&raw mut store) else {
             panic!("open store must be acquirable");
         };
-        lease.store.panic_on_close.store(true, Ordering::Release);
+        lease
+            .call
+            .store
+            .panic_on_close
+            .store(true, Ordering::Release);
         let owner_address = (&raw mut store) as usize;
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
 
@@ -3807,7 +3854,7 @@ mod tests {
                 first_tx.send(result).unwrap();
             });
             lease.wait_until_closing();
-            let store_for_join = Arc::clone(&lease.store);
+            let store_for_join = Arc::clone(&lease.call.store);
             scope.spawn(move || {
                 let result = unsafe { es_close(owner_address as *mut *mut EsStore) };
                 closed_tx.send(result).unwrap();
@@ -3817,7 +3864,12 @@ mod tests {
             // joiner is provably inside its wait, so the joiner can
             // never race past a completed teardown into the idempotent
             // ES_OK path instead of observing the close outcome.
+            let started = std::time::Instant::now();
             while store_for_join.joiners_waiting.load(Ordering::Acquire) == 0 {
+                if started.elapsed() >= Duration::from_secs(5) {
+                    drop(lease);
+                    panic!("second closer did not register before the deadline");
+                }
                 std::thread::yield_now();
             }
             assert!(matches!(
