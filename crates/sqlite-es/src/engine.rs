@@ -253,8 +253,7 @@ pub(crate) async fn commit_serialized(
                 current_snapshot: snapshot.snapshot_version,
             })
         },
-        PendingJob::event,
-        |job| job.queue_payload(),
+        PendingJob::prepare,
     )
     .await
 }
