@@ -1,6 +1,5 @@
 # 0021. Recover job dispatches and deliver recorded verdicts
 
-- Status: Proposed
 - Date: 2026-12-20
 
 ## Context

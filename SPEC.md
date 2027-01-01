@@ -589,7 +589,7 @@ a cutover. The framework checks definition identity, required inputs and state
 compatibility. Before replay, check the definition's identity and required
 inputs against the registry and reject missing inputs or incompatible state.
 Catch-up cannot mix interpretations. To change schema or configuration, rebuild
-from genesis using the proposed interpretation while the old registration and
+from genesis using the new interpretation while the old registration and
 row remain public. The cutover transaction installs both the new active
 registration and replacement row, or neither. Rebuild validates old row metadata
 without decoding its old payload. Each active registration has a non-reusable
@@ -608,10 +608,10 @@ schema version and configuration revision without rotating the registration
 token or writing a row. Use `rebuild` for the same identity. A cutover requires
 a higher schema version, a different configuration revision, or both.
 
-1. Ensure the proposed configuration revision and its immutable inputs are
+1. Ensure the target configuration revision and its immutable inputs are
    durable without changing the active binding. A schema-only change can reuse
    the revision if its inputs are unchanged. Build the replacement fold and
-   ordered decoder/upcasters for the registered kind and proposed schema from
+   ordered decoder/upcasters for the registered kind and target schema from
    those inputs, just as for reopen. Use the normal dependency decoder for its
    `deps!` list; the cutover has no separate decoder or event format.
 2. Call `adapter.rebuild_with(replacement).await` on the current handle. The
