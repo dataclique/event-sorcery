@@ -75,7 +75,7 @@ impl<Entity: EventSourced> TestHarness<Entity> {
     /// Set up with no prior events.
     #[must_use]
     pub fn given_no_previous_events(self) -> Self {
-        self
+        self.given(Vec::new())
     }
 
     /// Execute a command and return the result.
@@ -550,8 +550,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn harness_initialize_produces_genesis_event() {
+    async fn harness_reset_history_produces_genesis_event() {
         TestHarness::<Counter>::new()
+            .given(vec![CounterEvent::Created { initial: 5 }])
             .given_no_previous_events()
             .when(CounterCommand::Create { initial: 42 })
             .await
