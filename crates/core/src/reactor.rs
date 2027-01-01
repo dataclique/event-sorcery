@@ -193,10 +193,7 @@ mod tests {
         matches!(error, SyntheticError::Retryable)
     }
 
-    /// Tiny synthetic schedule (sub-millisecond) so exhaustion tests don't
-    /// pay the real ~4.3s production budget -- see the DRY decision in the
-    /// module doc comment on why the schedule is a parameter, not baked-in
-    /// consts, on this helper.
+    /// Retry after 1, 2 and 4 milliseconds instead of waiting for the production budget.
     const TEST_MAX_ATTEMPTS: u32 = 3;
     const TEST_BASE_DELAY_MS: u64 = 1;
     const TEST_MAX_DELAY_MS: u64 = 5;
@@ -309,17 +306,17 @@ mod tests {
     }
 
     /// Large retry budgets retain the configured cap without arithmetic overflow.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retry_with_backoff_caps_delay_without_overflow_at_high_attempt_counts() {
         const HIGH_MAX_ATTEMPTS: u32 = 70;
-        let call_count = AtomicU32::new(0);
+        let mut attempts = Vec::new();
 
         let result: Result<u32, SyntheticError> = retry_with_backoff(
             HIGH_MAX_ATTEMPTS,
             1,
-            1,
+            5,
             || {
-                call_count.fetch_add(1, Ordering::SeqCst);
+                attempts.push(tokio::time::Instant::now());
                 async { Err(SyntheticError::Retryable) }
             },
             is_synthetic_retryable,
@@ -327,6 +324,13 @@ mod tests {
         .await;
 
         assert_eq!(result.unwrap_err(), SyntheticError::Retryable);
-        assert_eq!(call_count.load(Ordering::SeqCst), HIGH_MAX_ATTEMPTS + 1);
+        let delays = attempts.windows(2).map(|pair| pair[1] - pair[0]);
+        let expected = [1, 2, 4]
+            .into_iter()
+            .chain(std::iter::repeat(5))
+            .take(usize::try_from(HIGH_MAX_ATTEMPTS).unwrap())
+            .map(Duration::from_millis);
+
+        assert_eq!(delays.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
     }
 }
