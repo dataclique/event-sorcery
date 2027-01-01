@@ -159,6 +159,7 @@ spec = it "settles and renews durable job executions" $ do
   bracket (openStore (OpenOptions "sqlite::memory:" 5000 1 1)) release $ \case
     Left _ -> expectationFailure "failed to open the shared engine"
     Right store -> do
+      wrongKindLeavesJobForItsWorker store
       successfulJobIsAcknowledged store
       transientFailureRetriesThenReconciles store
       terminalFailureIsDeadLettered store
@@ -166,6 +167,19 @@ spec = it "settles and renews durable job executions" $ do
       undecodableJobIsDeadLettered store
       completed <- timeout 10_000_000 (longExecutionRenewsItsLease store)
       completed `shouldBe` Just ()
+
+
+wrongKindLeavesJobForItsWorker :: Store -> IO ()
+wrongKindLeavesJobForItsWorker store = do
+  calls <- newIORef []
+  release <- newMVar ()
+  identifier <- enqueue store "01ARZ3NDEKTSV4RRFFQ69G5FB6" Succeeds
+  wrong <- runJobOnce (renewingProbeRunner store release) identifier now
+  wrong `shouldBe` Right JobRunSkipped
+  correct <- runJobOnce (runner store calls attemptLimit) identifier now
+  correct `shouldBe` Right (JobSucceeded "submitted")
+  recorded <- readIORef calls
+  recorded `shouldBe` ["submit"]
 
 
 successfulJobIsAcknowledged :: Store -> IO ()

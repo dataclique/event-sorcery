@@ -43,7 +43,7 @@ impl<Backend: PersistenceBackend> JobPoller<Backend> {
                 || self.clock.now().timestamp_millis(),
                 lease_ms,
                 self.config.max_claims,
-                self.accepts,
+                |_, route| (self.accepts)(route),
             )
             .await?;
 

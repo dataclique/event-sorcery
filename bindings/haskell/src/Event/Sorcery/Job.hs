@@ -44,6 +44,7 @@ module Event.Sorcery.Job (
   WorkerId (..),
   acknowledgeJob,
   claimJob,
+  claimJobKind,
   commitWithJob,
   deadLetterJob,
   decodeClaimResult,
@@ -129,6 +130,7 @@ import Event.Sorcery.Engine.Internal.FFI (
   esCommitWithJob,
   esJobAcknowledge,
   esJobClaim,
+  esJobClaimKind,
   esJobDeadLetter,
   esJobDefer,
   esJobEnqueue,
@@ -353,6 +355,26 @@ claimJob store identifier worker now lease budget useClaim =
     withInputBuffer
       (encodeClaim identifier worker now lease budget)
       (readClaim useClaim . esJobClaim handle)
+
+
+-- | Skip a mismatched job kind before consuming a claim or decoding the payload.
+claimJobKind
+  :: Store
+  -> JobKind
+  -> JobId
+  -> WorkerId
+  -> JobInstant
+  -> LeaseDuration
+  -> ClaimBudget
+  -> (JobClaimDetails -> ClaimedJob %1 -> Ur result)
+  -> IO (Either EngineError (JobClaimResult result))
+claimJobKind store (JobKind kind) identifier worker now lease budget useClaim =
+  withOpenStore store $ \handle ->
+    withInputBuffer
+      ( toStrictByteString (encodeListLen 3 <> encodeWord 1 <> encodeString kind)
+          <> encodeClaim identifier worker now lease budget
+      )
+      (readClaim useClaim . esJobClaimKind handle)
 
 
 -- | Mints the right to settle a claim out of the claim itself.

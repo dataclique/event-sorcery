@@ -206,6 +206,21 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
         lease_ms: i64,
         max_claims: u32,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
+        self.claim_job_matching(job_id, None, name, now_ms, lease_ms, max_claims)
+            .await
+    }
+
+    /// Claims a standalone job only if its durable kind matches the optional filter.
+    /// A mismatch skips the job without consuming a claim or abandoning it.
+    pub async fn claim_job_matching(
+        &self,
+        job_id: JobId,
+        expected: Option<&JobKind>,
+        name: WorkerName,
+        now_ms: i64,
+        lease_ms: i64,
+        max_claims: u32,
+    ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
         let worker = WorkerId::new(name);
         if !valid_claim_deadline(now_ms, lease_ms) {
             return Err(JobRuntimeError::InvalidClaimPolicy);
@@ -216,7 +231,9 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
             || now_ms,
             lease_ms,
             max_claims,
-            Route::for_standalone,
+            |kind, route| {
+                expected.is_none_or(|wanted| wanted == kind) && Route::for_standalone(route)
+            },
         )
         .await
     }
@@ -231,7 +248,7 @@ impl<Backend: PersistenceBackend> JobRuntime<Backend> {
         claim_time_ms: impl FnOnce() -> i64 + Send,
         lease_ms: i64,
         max_claims: u32,
-        accepts: fn(Option<&Route>) -> bool,
+        accepts: impl FnOnce(&JobKind, Option<&Route>) -> bool + Send,
     ) -> Result<JobClaimResult, JobRuntimeError<Backend::Error>> {
         use ClaimOutcome::{Abandoned, Contended, Skip, Won};
 

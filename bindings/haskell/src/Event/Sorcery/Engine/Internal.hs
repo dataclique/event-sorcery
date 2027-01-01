@@ -141,10 +141,9 @@ supportedAbiMajor = 0
 
 -- | The oldest ABI minor version whose calls this binding can make.
 --
--- The snapshot entry points this binding issues arrive in minor 4, so an
--- engine below that floor cannot serve every call the binding makes.
+-- Minor 7 adds the atomic kind check used by typed workers.
 minimumAbiMinor :: Word32
-minimumAbiMinor = 4
+minimumAbiMinor = 7
 
 
 -- | Decides whether a packed engine ABI version can serve this binding.

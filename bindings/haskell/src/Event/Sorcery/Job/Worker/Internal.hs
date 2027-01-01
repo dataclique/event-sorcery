@@ -25,13 +25,15 @@ import Event.Sorcery.Job (
   JobDecodeError (..),
   JobId,
   JobInstant,
+  JobKind (JobKind),
   JobLeaseResult (..),
   JobSettlement (..),
   JobSettlementToken,
   acknowledgeJob,
-  claimJob,
+  claimJobKind,
   deadLetterJob,
   deferJob,
+  jobType,
   renewJob,
   retryJob,
   settlementToken,
@@ -111,8 +113,9 @@ runJobOnceWith
   -> IO (Either JobRunError (JobRunResult (JobOutput job) (JobError job)))
 runJobOnceWith settlement runtime identifier now = do
   claimed <-
-    claimJob
+    claimJobKind
       runtime.store
+      (JobKind (jobType @job))
       identifier
       runtime.workerId
       now
