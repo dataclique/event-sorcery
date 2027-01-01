@@ -131,6 +131,43 @@ async fn queue_status(pool: &SqlitePool, job_id: &JobId) -> Option<String> {
 }
 
 #[tokio::test]
+async fn a_failed_claim_does_not_starve_the_next_due_job() {
+    let pool = create_test_pool().await.unwrap();
+    let backend = SqliteBackend::bootstrap(pool.clone(), &sqlite_es::MIGRATOR)
+        .await
+        .unwrap();
+    let runtime = JobRuntime::build(backend).await.unwrap();
+    let blocked = enqueue(&runtime, 1_000).await;
+    let healthy = enqueue(&runtime, 2_000).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_oldest BEFORE UPDATE ON job_queue_projection
+         WHEN OLD.run_at = 1000 BEGIN SELECT RAISE(ABORT, 'blocked claim'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut worker = test_job_poller::<TestJob, _>(
+        runtime,
+        WorkerConfig::default(),
+        Clock::from_fn(|| from_millis(2_000)),
+    );
+    let context = WorkerContext::new("claim-progress");
+    timeout(
+        Duration::from_secs(2),
+        poll_fn(|cx| worker.poll_next(cx, &context)),
+    )
+    .await
+    .expect("the second candidate must not starve")
+    .expect("worker stream ended")
+    .expect("worker rejected the schedule");
+    assert_eq!(event_types(&pool, &blocked).await, ["JobEnqueued"]);
+    assert_eq!(
+        event_types(&pool, &healthy).await,
+        ["JobEnqueued", "JobClaimed"]
+    );
+}
+
+#[tokio::test]
 async fn invalid_backoff_is_rejected_before_claiming() {
     let pool = create_test_pool().await.unwrap();
     let runtime = JobRuntime::build(
