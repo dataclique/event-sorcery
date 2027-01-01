@@ -84,13 +84,14 @@ reactors attached to the store handling a command see that dispatch.
   give you a store and a `MaterializedView`. The table name must match the
   application schema. Select `CompactionPolicy::Retain` for these entities.
 
-Given a prepared SQLite pool and the ID of an open ticket:
+Closing a ticket dispatches a notification job. Build the store through the job
+runtime so it can deliver the outcome to that same store. Given a prepared
+SQLite pool and the ID of an open ticket:
 
 ```rust
 let backend = sqlite_es::SqliteBackend::bootstrap(pool, &sqlx::migrate!()).await?;
-let (store, tickets) = StoreBuilder::<SupportTicket, _>::with_backend(backend)
-    .build()
-    .await?;
+let runtime = JobRuntime::build(backend).await?;
+let (store, tickets) = runtime.store::<SupportTicket>().build().await?;
 
 store.send(&id, SupportTicketCommand::Close { at: now }).await?;
 let closing = tickets.filter(STATUS, &Status::Closing).await?;

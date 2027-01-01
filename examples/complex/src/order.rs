@@ -181,8 +181,8 @@ impl Job for SendOrderConfirmation {
         _ctx: &JobContext,
         _input: &Confirmer,
     ) -> impl Future<Output = Result<JobStatus<()>, JobFailure<Never>>> + Send {
-        // A duplicate confirmation email is tolerable; treat an unknown fate
-        // as settled.
+        // This demo assumes a reclaimed confirmation was sent. If the first
+        // worker crashed before sending, the customer gets no confirmation.
         ready(Ok(JobStatus::Completed(())))
     }
 }

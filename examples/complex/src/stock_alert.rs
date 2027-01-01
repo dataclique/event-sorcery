@@ -1,6 +1,7 @@
 //! Multi-entity reactor: watches both `Order` and `Inventory` event
-//! streams, raising a `Notifier` alert when an order fills or stock falls
-//! to/under a low-water threshold.
+//! streams. It alerts when an order fills or inventory starts at or below
+//! the low-water threshold. It does not track balances after initialization,
+//! so consuming or restocking inventory never triggers an alert.
 //!
 //! The `deps!` macro declares the entity-list dependencies and generates
 //! the `Dependent` and `HasEntity` impls used by `ReactorHarness::receive`.

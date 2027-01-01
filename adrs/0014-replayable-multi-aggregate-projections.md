@@ -32,24 +32,27 @@ Reserve `Projection` for a separate synchronous, deterministic state-fold trait.
 Keep `Reactor` asynchronous for effectful reactions. Do not add an optional
 associated projection type or change the return type of `Reactor::react`.
 
-The intended caller-facing shape is:
+The [current API](../crates/core/src/projection.rs) uses the projection itself
+as checkpointed state. Callers supply an explicit genesis value. `apply` consumes
+`self` and returns the next `Self` or a typed failure.
+
+The original proposal used a separate payload:
 
 ```rust,ignore
 pub trait Projection: Dependent {
-    type Payload: Default + Serialize + DeserializeOwned + Send + Sync;
-    type Error: std::error::Error + Send + Sync;
+    type Payload: Default + Serialize + DeserializeOwned + Send + Sync + 'static;
+    type Error: std::error::Error + Send + Sync + 'static;
 
     fn apply(
         &self,
-        current: &Self::Payload,
+        current: Self::Payload,
         event: <Self::Dependencies as EntityList>::Event,
     ) -> Result<Self::Payload, Self::Error>;
 }
 ```
 
-`Default` defines the empty payload; no separate `initial` method is required.
-Payloads requiring initialization can represent that state explicitly. The fold
-returns the next payload or a typed failure. Its inputs must include all facts
+In that proposal, `Default` defined the empty payload. In both designs, the
+fold's inputs must include all facts
 needed to reproduce the result: no network calls, command dispatch, wall-clock
 reads or present-day aggregate queries during replay. Version any configuration
 that changes the fold's meaning.

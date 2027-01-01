@@ -46,7 +46,7 @@ pub fn replay<Entity: EventSourced>(
 ///     .given(vec![PositionEvent::Initialized { .. }])
 ///     .when(PositionCommand::AcknowledgeFill { .. })
 ///     .await
-///     .then_expect_events(vec![PositionEvent::FillAcknowledged { .. }]);
+///     .then_expect_events(&[PositionEvent::FillAcknowledged { .. }]);
 /// ```
 pub struct TestHarness<Entity: EventSourced> {
     events: Vec<Entity::Event>,
@@ -147,8 +147,7 @@ where
 ///
 /// Provides [`receive`](Self::receive) to send entity events to
 /// the reactor using concrete `(Id, Event)` pairs. The correct
-/// `OneOf` variant is constructed automatically via type inference
-/// on the id and event types.
+/// `OneOf` variant is constructed from the selected entity type.
 ///
 /// # Example
 ///
@@ -156,9 +155,9 @@ where
 /// let (sender, mut receiver) = broadcast::channel(16);
 /// let harness = ReactorHarness::new(EventBroadcaster::new(sender));
 ///
-/// // No manual OneOf nesting -- depth inferred from types
-/// harness.receive(mint_id, mint_event).await.unwrap();
-/// harness.receive(redemption_id, redemption_event).await.unwrap();
+/// // Name the entity to select the correct position in the dependency list.
+/// harness.receive::<Mint>(mint_id, mint_event).await.unwrap();
+/// harness.receive::<Redemption>(redemption_id, redemption_event).await.unwrap();
 ///
 /// // Assert on observable side effects
 /// let msg = receiver.recv().await.unwrap();
@@ -204,6 +203,15 @@ impl<R: Reactor> ReactorHarness<R> {
     }
 }
 
+type EventLog<Entity> = Arc<
+    Mutex<
+        Vec<(
+            <Entity as EventSourced>::Id,
+            <Entity as EventSourced>::Event,
+        )>,
+    >,
+>;
+
 /// Single-entity spy reactor that captures all dispatched events.
 ///
 /// Provides a generic event-capturing reactor so tests don't need
@@ -214,22 +222,13 @@ impl<R: Reactor> ReactorHarness<R> {
 ///
 /// ```ignore
 /// let spy = SpyReactor::<Shipment>::new();
-/// let store = TestStore::with_reactor(spy.clone());
+/// let store = TestStore::<Shipment>::with_reactor(Arc::new(spy.clone()));
 ///
 /// store.send(&id, SomeCommand).await.unwrap();
 ///
 /// let events = spy.events().await;
 /// assert_eq!(events.len(), 1);
 /// ```
-type EventLog<Entity> = Arc<
-    Mutex<
-        Vec<(
-            <Entity as EventSourced>::Id,
-            <Entity as EventSourced>::Event,
-        )>,
-    >,
->;
-
 pub struct SpyReactor<Entity: EventSourced> {
     events: EventLog<Entity>,
 }
