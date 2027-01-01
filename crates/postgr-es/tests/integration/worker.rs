@@ -822,8 +822,11 @@ async fn verify_settlement_failure_releases_slot(
         }
         SettlementFailure::TransactionAbort => {
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "CREATE FUNCTION abort_first_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+                // Sequence advances survive the rollback of each failed settlement.
+                "CREATE SEQUENCE settlement_attempts;
+                 CREATE FUNCTION abort_first_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN
+                     PERFORM nextval('settlement_attempts');
                      RAISE EXCEPTION 'retryable settlement abort' USING ERRCODE = '40001';
                  END;
                  $$;
@@ -868,6 +871,16 @@ async fn verify_settlement_failure_releases_slot(
         Box::pin(monitor.run_with_signal(completed_bodies)),
     )
     .await??;
+    if matches!(failure, SettlementFailure::TransactionAbort) {
+        let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM settlement_attempts")
+            .fetch_one(&pool)
+            .await?;
+
+        assert!(
+            attempts >= 2,
+            "expected settlement retries, got {attempts} attempts"
+        );
+    }
     assert_eq!(
         event_types(&pool, rejected).await?,
         ["JobEnqueued", "JobClaimed"]
