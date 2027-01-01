@@ -206,7 +206,9 @@ impl<'a, P: Projection + Clone + PartialEq> ReplayDriver<'a, P> {
     }
 
     /// Validates, decodes, and folds one page returned for `request`.
-    /// Ordering and decoding errors leave the page retryable. After a fold or candidate
+    /// A short page advances only to its last event. An empty page before the captured
+    /// head is unexpected. Ordering and decoding errors leave the page retryable.
+    /// After a fold or candidate
     /// encoding failure, restart from durable storage.
     pub fn apply_page<ReaderError, StorageError>(
         &mut self,
@@ -225,6 +227,7 @@ impl<'a, P: Projection + Clone + PartialEq> ReplayDriver<'a, P> {
             || self.head != Some(request.through)
             || self.checkpoint != request.after
             || self.limit != request.limit
+            || page_len == 0
             || page_len > self.limit.get()
         {
             return Err(CatchUpError::UnexpectedPage);
@@ -268,12 +271,8 @@ impl<'a, P: Projection + Clone + PartialEq> ReplayDriver<'a, P> {
             },
         )?);
 
-        if page_len < request.limit.get() || cursor == Some(request.through) {
-            self.checkpoint = Some(request.through);
-            self.finished_pages = true;
-        } else {
-            self.checkpoint = cursor;
-        }
+        self.checkpoint = cursor;
+        self.finished_pages = cursor == Some(request.through);
 
         if self.mode == ReplayMode::CatchUp || self.finished_pages {
             self.stage_candidate()
@@ -843,6 +842,10 @@ mod tests {
         };
 
         assert_eq!(retry.after, None);
+        assert!(matches!(
+            driver.apply_page::<Never, Never>(retry, Vec::new()),
+            Err(CatchUpError::UnexpectedPage)
+        ));
         driver
             .apply_page::<Never, Never>(retry, vec![(pos(1), event)])
             .unwrap();
@@ -851,6 +854,7 @@ mod tests {
         };
 
         assert_eq!(candidate.payload, json!(7));
+        assert_eq!(candidate.checkpoint, Some(pos(1)));
     }
 
     #[tokio::test]
